@@ -20,6 +20,8 @@ from identity_plan_kit.rbac.cache.permission_cache import (
     RedisRequiredError,
 )
 
+pytestmark = pytest.mark.anyio
+
 
 class TestCacheEntry:
     """Test suite for CacheEntry dataclass."""

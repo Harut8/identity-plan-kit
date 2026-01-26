@@ -19,6 +19,8 @@ from identity_plan_kit.rbac.domain.entities import Role
 from identity_plan_kit.rbac.domain.exceptions import PermissionDeniedError, RoleNotFoundError
 from identity_plan_kit.rbac.services.rbac_service import RBACService
 
+pytestmark = pytest.mark.anyio
+
 
 class TestGetUserPermissions:
     """Test suite for get_user_permissions method."""

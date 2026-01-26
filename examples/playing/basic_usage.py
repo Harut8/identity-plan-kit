@@ -15,7 +15,7 @@ Optional:
     IPK_ENABLE_METRICS: Enable Prometheus metrics (requires: pip install identity-plan-kit[metrics])
 
 Run:
-    IPK_ENV_FILE=examples/.env.local uv run examples/basic_usage.py
+    IPK_ENV_FILE=examples/playing/.env.local uv run examples/playing/basic_usage.py
 """
 
 from typing import Any

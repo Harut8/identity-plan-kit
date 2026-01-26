@@ -3,7 +3,7 @@
 from datetime import UTC, datetime
 from uuid import UUID
 
-from sqlalchemy import DateTime, ForeignKey, String, Text
+from sqlalchemy import DateTime, ForeignKey, Index, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from identity_plan_kit.shared.database import Base
@@ -19,6 +19,18 @@ class RefreshTokenModel(Base, UUIDPrimaryKeyMixin):
     """
 
     __tablename__ = "refresh_tokens"
+    __table_args__ = (
+        # Partial index for active token lookups (revoked_at IS NULL)
+        Index(
+            "ix_refresh_tokens_hash_active",
+            "token_hash",
+            postgresql_where="revoked_at IS NULL",
+        ),
+        # Index for token cleanup queries (finding expired tokens)
+        Index("ix_refresh_tokens_expires_at", "expires_at"),
+        # Composite index for cleanup queries filtering by expiry and revocation
+        Index("ix_refresh_tokens_cleanup", "expires_at", "revoked_at"),
+    )
 
     user_id: Mapped[UUID] = mapped_column(
         ForeignKey("users.id", ondelete="CASCADE"),

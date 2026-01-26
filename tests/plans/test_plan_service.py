@@ -28,6 +28,8 @@ from identity_plan_kit.plans.dto.usage import UsageInfo
 from identity_plan_kit.plans.repositories.usage_repo import QuotaExceededInRepoError
 from identity_plan_kit.plans.services.plan_service import PlanService
 
+pytestmark = pytest.mark.anyio
+
 
 class TestGetUserPlan:
     """Test suite for get_user_plan method."""

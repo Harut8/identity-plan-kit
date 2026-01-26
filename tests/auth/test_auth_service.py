@@ -24,6 +24,8 @@ from identity_plan_kit.auth.services.auth_service import AuthService
 from identity_plan_kit.config import IdentityPlanKitConfig
 from identity_plan_kit.shared.security import create_access_token, create_refresh_token, hash_token
 
+pytestmark = pytest.mark.anyio
+
 
 class TestGetUserFromToken:
     """Test suite for get_user_from_token method."""

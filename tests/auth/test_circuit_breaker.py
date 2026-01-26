@@ -10,6 +10,8 @@ from identity_plan_kit.shared.circuit_breaker import (
     CircuitState,
 )
 
+pytestmark = pytest.mark.anyio
+
 
 class TestCircuitBreaker:
     """Test suite for circuit breaker pattern."""

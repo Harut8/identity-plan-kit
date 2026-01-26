@@ -17,6 +17,8 @@ import pytest
 from identity_plan_kit.shared.lockout import AccountLockedError, LockoutConfig, LockoutManager
 from identity_plan_kit.shared.state_store import InMemoryStateStore
 
+pytestmark = pytest.mark.anyio
+
 
 class TestLockoutManager:
     """Test suite for LockoutManager brute-force protection."""

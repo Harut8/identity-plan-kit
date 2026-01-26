@@ -300,6 +300,8 @@ def upgrade() -> None:
         sa.Column("started_at", sa.Date(), nullable=False),
         sa.Column("ends_at", sa.Date(), nullable=False),
         sa.Column("custom_limits", postgresql.JSONB(), nullable=True),
+        sa.Column("is_cancelled", sa.Boolean(), nullable=False, server_default="false"),
+        sa.Column("cancelled_at", sa.DateTime(timezone=True), nullable=True),
         sa.ForeignKeyConstraint(
             ["user_id"],
             ["users.id"],
@@ -318,12 +320,20 @@ def upgrade() -> None:
         ["user_id"],
         unique=False,
     )
-    # P1 FIX: Composite index for active plan lookups (user_id + date range)
+    # P1 FIX: Composite index for active plan lookups (user_id + date range + not cancelled)
     op.create_index(
         "ix_user_plans_active_lookup",
         "user_plans",
         ["user_id", "started_at", "ends_at"],
         unique=False,
+    )
+    # Index for finding active (non-cancelled) plans
+    op.execute(
+        """
+        CREATE INDEX ix_user_plans_active_not_cancelled
+        ON user_plans (user_id, started_at, ends_at)
+        WHERE is_cancelled = false
+        """
     )
 
     # Feature usage table

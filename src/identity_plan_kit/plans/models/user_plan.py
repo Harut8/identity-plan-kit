@@ -1,10 +1,10 @@
 """UserPlan SQLAlchemy model."""
 
-from datetime import date
+from datetime import date, datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import Date, ForeignKey
+from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Index
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -20,6 +20,18 @@ class UserPlanModel(Base, UUIDPrimaryKeyMixin):
     """
 
     __tablename__ = "user_plans"
+    __table_args__ = (
+        # Composite index for active plan lookups (user_id + date range)
+        Index("ix_user_plans_active_lookup", "user_id", "started_at", "ends_at"),
+        # Partial index for finding active (non-cancelled) plans
+        Index(
+            "ix_user_plans_active_not_cancelled",
+            "user_id",
+            "started_at",
+            "ends_at",
+            postgresql_where="is_cancelled = false",
+        ),
+    )
 
     user_id: Mapped[UUID] = mapped_column(
         ForeignKey("users.id", ondelete="CASCADE"),
@@ -44,6 +56,15 @@ class UserPlanModel(Base, UUIDPrimaryKeyMixin):
         nullable=False,
         default=dict,
     )
+    is_cancelled: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+    )
+    cancelled_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
 
     # Relationships
     plan: Mapped["PlanModel"] = relationship(
@@ -53,9 +74,9 @@ class UserPlanModel(Base, UUIDPrimaryKeyMixin):
 
     @property
     def is_active(self) -> bool:
-        """Check if plan is currently active."""
+        """Check if plan is currently active (not expired and not cancelled)."""
         today = date.today()
-        return self.started_at <= today <= self.ends_at
+        return self.started_at <= today <= self.ends_at and not self.is_cancelled
 
     def __repr__(self) -> str:
         return f"<UserPlan user={self.user_id} plan={self.plan_id}>"

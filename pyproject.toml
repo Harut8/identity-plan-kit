@@ -57,6 +57,10 @@ dev = [
     "bump-my-version>=0.26.0",
     "testcontainers[postgres]>=4.0.0",
 ]
+loadtest = [
+    "locust>=2.29.0",
+    "faker>=28.0.0",
+]
 cli = [
     "python-dotenv>=1.0.0",
 ]

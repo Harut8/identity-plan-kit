@@ -15,6 +15,8 @@ from identity_plan_kit.auth.domain.exceptions import (
     UserNotFoundError,
 )
 
+pytestmark = pytest.mark.anyio
+
 
 class TestGetCurrentUser:
     """Test suite for get_current_user dependency."""

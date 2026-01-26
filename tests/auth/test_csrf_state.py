@@ -4,6 +4,8 @@ import pytest
 
 from identity_plan_kit.shared.state_store import InMemoryStateStore
 
+pytestmark = pytest.mark.anyio
+
 
 class TestCSRFStateValidation:
     """Test suite for OAuth CSRF state management."""

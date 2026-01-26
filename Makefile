@@ -11,6 +11,15 @@ PACKAGE_NAME := identity_plan_kit
 SRC_DIR := src/identity_plan_kit
 TESTS_DIR := tests
 
+# Environment file (override with: make test ENV_FILE=path/to/.env)
+# Searches: .env.local, .env, examples/playing/.env.local
+ENV_FILE ?= $(shell \
+	if [ -f .env.local ]; then echo ".env.local"; \
+	elif [ -f .env ]; then echo ".env"; \
+	elif [ -f examples/playing/.env.local ]; then echo "examples/playing/.env.local"; \
+	else echo ""; \
+	fi)
+
 help: ## Show this help message
 	@echo "Usage: make [target]"
 	@echo ""
@@ -51,17 +60,35 @@ typecheck: ## Run mypy type checker
 check: lint format-check typecheck ## Run all checks (lint, format, typecheck)
 	@echo "All checks passed!"
 
-test: ## Run tests with pytest
+test: ## Run tests with pytest (loads env from ENV_FILE)
 	@echo "Running tests..."
-	$(UV) run pytest $(TESTS_DIR) -v
-	
-test-integration: ## Run integration tests with pytest
-	@echo "Running integration tests..."
-	$(UV) run pytest $(TESTS_DIR)/integration -v
+ifneq ($(ENV_FILE),)
+	@echo "Loading environment from $(ENV_FILE)"
+	@set -a && . $(ENV_FILE) && set +a && $(UV) run pytest $(TESTS_DIR) -v
+else
+	@echo "No env file found, running without environment"
+	@$(UV) run pytest $(TESTS_DIR) -v
+endif
 
-test-cov: ## Run tests with coverage report
+test-integration: ## Run integration tests with pytest (loads env from ENV_FILE)
+	@echo "Running integration tests..."
+ifneq ($(ENV_FILE),)
+	@echo "Loading environment from $(ENV_FILE)"
+	@set -a && . $(ENV_FILE) && set +a && $(UV) run pytest $(TESTS_DIR)/integration -v
+else
+	@echo "No env file found, running without environment"
+	@$(UV) run pytest $(TESTS_DIR)/integration -v
+endif
+
+test-cov: ## Run tests with coverage report (loads env from ENV_FILE)
 	@echo "Running tests with coverage..."
-	$(UV) run pytest $(TESTS_DIR) --cov=$(SRC_DIR) --cov-report=html --cov-report=term
+ifneq ($(ENV_FILE),)
+	@echo "Loading environment from $(ENV_FILE)"
+	@set -a && . $(ENV_FILE) && set +a && $(UV) run pytest $(TESTS_DIR) --cov=$(SRC_DIR) --cov-report=html --cov-report=term
+else
+	@echo "No env file found, running without environment"
+	@$(UV) run pytest $(TESTS_DIR) --cov=$(SRC_DIR) --cov-report=html --cov-report=term
+endif
 
 clean: ## Clean up build artifacts and cache
 	@echo "Cleaning up..."

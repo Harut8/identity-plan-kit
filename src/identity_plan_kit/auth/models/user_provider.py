@@ -2,7 +2,7 @@
 
 from uuid import UUID
 
-from sqlalchemy import ForeignKey, String, Text, UniqueConstraint
+from sqlalchemy import ForeignKey, Index, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from identity_plan_kit.shared.database import Base
@@ -17,7 +17,10 @@ class UserProviderModel(Base, UUIDPrimaryKeyMixin):
     """
 
     __tablename__ = "user_providers"
-    __table_args__ = (UniqueConstraint("code", "external_user_id", name="uq_provider_external_id"),)
+    __table_args__ = (
+        # Unique composite index for provider + external user id
+        Index("ix_user_providers_unique", "code", "external_user_id", unique=True),
+    )
 
     user_id: Mapped[UUID] = mapped_column(
         ForeignKey("users.id", ondelete="CASCADE"),
