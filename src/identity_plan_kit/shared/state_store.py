@@ -517,6 +517,16 @@ def _get_default_manager() -> StateStoreManager:
     return _default_manager
 
 
+def get_state_store_manager() -> StateStoreManager:
+    """
+    Get the default state store manager instance.
+
+    Returns the singleton StateStoreManager, creating it if necessary.
+    Useful for checking initialization status and backend type.
+    """
+    return _get_default_manager()
+
+
 def get_state_store() -> StateStore:
     """
     Get the default state store instance.
