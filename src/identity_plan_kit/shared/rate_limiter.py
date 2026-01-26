@@ -14,7 +14,7 @@ logger = get_logger(__name__)
 # Global state with thread-safe initialization
 _limiter: Limiter | None = None
 _trust_proxy: bool = False
-_limiter_lock = threading.Lock()
+_limiter_lock = threading.RLock()
 
 
 def _get_client_ip_key(request: Request) -> str:

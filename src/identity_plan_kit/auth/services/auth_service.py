@@ -177,7 +177,13 @@ class AuthService:
 
         try:
             google_user = await self._google_oauth.authenticate(code)
-        except Exception:
+        except Exception as e:
+            # Log the OAuth failure for debugging (without exposing code)
+            logger.warning(
+                "google_oauth_authentication_failed",
+                error_type=type(e).__name__,
+                ip_address=ip_address,
+            )
             # Record failed attempt (OAuth code was invalid/expired)
             if ip_address:
                 await lockout.record_failure(
@@ -443,7 +449,7 @@ class AuthService:
 
             # Cache the actual tokens for idempotency
             # This ensures retries get the EXACT same tokens (true idempotency)
-            # Security note: Short TTL (30s) limits exposure window, and tokens
+            # Security note: Short TTL limits exposure window, and tokens
             # are already transmitted over network. State store should be secured.
             await state_store.set(
                 idempotency_key,
@@ -452,7 +458,7 @@ class AuthService:
                     "access_token": access_token,
                     "refresh_token": new_refresh_token,
                 },
-                ttl_seconds=TOKEN_REFRESH_IDEMPOTENCY_TTL,
+                ttl_seconds=self._config.token_refresh_idempotency_ttl_seconds,
             )
 
             return user, access_token, new_refresh_token

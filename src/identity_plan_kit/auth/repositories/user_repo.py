@@ -10,6 +10,7 @@ from sqlalchemy.orm import selectinload
 from identity_plan_kit.auth.domain.entities import User
 from identity_plan_kit.auth.models.user import UserModel
 from identity_plan_kit.auth.models.user_provider import UserProviderModel
+from identity_plan_kit.shared.audit import mask_email
 from identity_plan_kit.shared.logging import get_logger
 
 logger = get_logger(__name__)
@@ -237,7 +238,7 @@ class UserRepository:
             # Savepoint was automatically rolled back, session is still valid
             logger.warning(
                 "user_create_race_condition_handled",
-                email=email,
+                email=mask_email(email),
                 provider=provider_code,
             )
             # Fetch the existing user (created by concurrent request)

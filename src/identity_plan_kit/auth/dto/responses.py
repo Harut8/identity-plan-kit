@@ -104,6 +104,10 @@ class PlanInfoResponse(BaseResponse):
         ...,
         description="Whether plan is currently active",
     )
+    permissions: list[str] = Field(
+        default_factory=list,
+        description="List of plan-based permissions",
+    )
 
 
 class ProfileResponse(BaseResponse):
@@ -133,11 +137,11 @@ class ProfileResponse(BaseResponse):
         ...,
         description="Account creation timestamp",
     )
-    permissions: list[str] = Field(
+    user_permissions: list[str] = Field(
         default_factory=list,
-        description="List of user's role permissions",
+        description="List of user's role-based permissions",
     )
     plan: PlanInfoResponse | None = Field(
         default=None,
-        description="User's current plan (if any)",
+        description="User's current plan with plan-based permissions",
     )

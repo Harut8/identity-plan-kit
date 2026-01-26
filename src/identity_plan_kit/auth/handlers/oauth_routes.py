@@ -311,8 +311,8 @@ def create_auth_router(config: IdentityPlanKitConfig) -> APIRouter:  # noqa: PLR
         """Get complete user profile with permissions and plan."""
         kit = request.app.state.identity_plan_kit
 
-        # Get user permissions
-        permissions = await kit.rbac_service.get_user_permissions(
+        # Get user role-based permissions
+        user_permissions = await kit.rbac_service.get_user_permissions(
             user_id=user.id,
             role_id=user.role_id,
         )
@@ -328,6 +328,7 @@ def create_auth_router(config: IdentityPlanKitConfig) -> APIRouter:  # noqa: PLR
                 started_at=user_plan.started_at,
                 ends_at=user_plan.ends_at,
                 is_active=user_plan.is_active,
+                permissions=sorted(plan.permissions),
             )
         except UserPlanNotFoundError:
             pass  # User has no active plan
@@ -339,7 +340,7 @@ def create_auth_router(config: IdentityPlanKitConfig) -> APIRouter:  # noqa: PLR
             is_active=user.is_active,
             is_verified=user.is_verified,
             created_at=user.created_at,
-            permissions=sorted(permissions),
+            user_permissions=sorted(user_permissions),
             plan=plan_info,
         )
 

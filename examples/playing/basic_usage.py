@@ -22,12 +22,13 @@ from typing import Any
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from identity_plan_kit import IdentityPlanKit, IdentityPlanKitConfig
+from identity_plan_kit.admin import setup_admin
 from identity_plan_kit.auth import CurrentUser
 from identity_plan_kit.plans import requires_feature
 from identity_plan_kit.rbac import requires_permission
-
 
 # Load configuration from environment variables
 config = IdentityPlanKitConfig(
@@ -45,6 +46,8 @@ config = IdentityPlanKitConfig(
     # metrics_path="/metrics",
 )
 
+# Setup admin
+
 # Initialize IdentityPlanKit
 kit = IdentityPlanKit(config)
 
@@ -53,7 +56,24 @@ app = FastAPI(
     title="My App with IdentityPlanKit",
     lifespan=kit.lifespan,
 )
+engine = create_async_engine(
+    config.database_url,
+    echo=False,
+    pool_size=20,  # Your tuned pool size
+    max_overflow=10,
+    pool_pre_ping=True,
+    pool_recycle=3600,
+)
 
+# Your existing session factory
+session_factory = async_sessionmaker(
+    bind=engine,
+    class_=AsyncSession,
+    expire_on_commit=False,
+    autoflush=False,
+)
+
+setup_admin(app, engine)
 # Add CORS middleware
 app.add_middleware(
     CORSMiddleware,
