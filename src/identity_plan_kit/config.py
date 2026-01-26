@@ -142,6 +142,13 @@ class IdentityPlanKitConfig(BaseSettings):
         description="Application environment (development, staging, production)",
     )
 
+    # Logging
+    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] | None = Field(
+        default=None,
+        description="Log level override. If not set, defaults to DEBUG in development "
+        "and INFO in other environments.",
+    )
+
     # Database
     database_url: str = Field(
         ...,

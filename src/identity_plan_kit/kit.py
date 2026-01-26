@@ -158,10 +158,11 @@ class IdentityPlanKit:
         self._health_checker: HealthChecker | None = None
         self._metrics_manager: MetricsManager | None = None
 
-        # Configure logging based on environment
+        # Configure logging based on environment (config.log_level overrides default)
+        log_level = config.log_level or ("DEBUG" if config.is_development else "INFO")
         configure_logging(
             environment=config.environment,
-            log_level="DEBUG" if config.is_development else "INFO",
+            log_level=log_level,
         )
 
         logger.info(

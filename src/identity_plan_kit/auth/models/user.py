@@ -47,10 +47,12 @@ class UserModel(BaseModel):
     )
 
     # Relationships
+    # Note: providers uses lazy="noload" to avoid unnecessary queries on every auth check.
+    # Load explicitly with selectinload() when needed (e.g., admin views).
     providers: Mapped[list[UserProviderModel]] = relationship(
         "UserProviderModel",
         back_populates="user",
-        lazy="selectin",
+        lazy="noload",
     )
     refresh_tokens: Mapped[list[RefreshTokenModel]] = relationship(
         "RefreshTokenModel",

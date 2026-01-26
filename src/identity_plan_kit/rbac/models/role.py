@@ -28,10 +28,13 @@ class RoleModel(Base, UUIDPrimaryKeyMixin):
     )
 
     # Relationships
+    # Note: permissions uses lazy="noload" to avoid duplicate queries.
+    # RBAC service loads permissions separately with caching.
+    # Load explicitly with selectinload() when needed (e.g., rbac_repo, admin views).
     permissions: Mapped[list["RolePermissionModel"]] = relationship(
         "RolePermissionModel",
         back_populates="role",
-        lazy="selectin",
+        lazy="noload",
     )
 
     def __repr__(self) -> str:

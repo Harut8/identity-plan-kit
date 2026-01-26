@@ -114,6 +114,51 @@ class PlanRepository:
 
         return self._user_plan_to_entity(model)
 
+    async def get_user_active_plan_with_details(
+        self, user_id: UUID
+    ) -> tuple[UserPlan, Plan] | None:
+        """
+        Get user's active plan with full plan details (permissions and limits).
+
+        This is an optimized method that loads everything in a single query,
+        avoiding the N+1 problem of fetching user_plan then plan separately.
+
+        Args:
+            user_id: User UUID
+
+        Returns:
+            Tuple of (UserPlan, Plan) or None if no active plan
+        """
+        today = date.today()
+        stmt = (
+            select(UserPlanModel)
+            .options(
+                selectinload(UserPlanModel.plan).options(
+                    selectinload(PlanModel.permissions).selectinload(
+                        PlanPermissionModel.permission
+                    ),
+                    selectinload(PlanModel.limits).selectinload(PlanLimitModel.feature),
+                )
+            )
+            .where(
+                UserPlanModel.user_id == user_id,
+                UserPlanModel.started_at <= today,
+                UserPlanModel.ends_at >= today,
+            )
+            .order_by(UserPlanModel.ends_at.desc())
+            .limit(1)
+        )
+        result = await self._session.execute(stmt)
+        model = result.scalar_one_or_none()
+
+        if model is None:
+            return None
+
+        user_plan = self._user_plan_to_entity(model)
+        plan = self._plan_to_entity(model.plan)
+
+        return user_plan, plan
+
     async def get_plan_limit(
         self,
         plan_id: UUID,

@@ -67,6 +67,9 @@ def configure_logging(
         ]
 
     # Configure structlog
+    # Note: cache_logger_on_first_use=False ensures that loggers created before
+    # configure_logging() is called will pick up the correct log level.
+    # This fixes the issue where module-level loggers bypass level filtering.
     structlog.configure(
         processors=processors,
         wrapper_class=structlog.make_filtering_bound_logger(
@@ -74,7 +77,7 @@ def configure_logging(
         ),
         context_class=dict,
         logger_factory=structlog.PrintLoggerFactory(),
-        cache_logger_on_first_use=True,
+        cache_logger_on_first_use=False,
     )
 
     # Also configure standard logging to use structlog

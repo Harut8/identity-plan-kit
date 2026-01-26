@@ -21,7 +21,6 @@ from identity_plan_kit.auth.dto.responses import (
     TokenResponse,
     UserResponse,
 )
-from identity_plan_kit.plans.domain.exceptions import UserPlanNotFoundError
 from identity_plan_kit.config import IdentityPlanKitConfig
 from identity_plan_kit.shared.http_utils import get_client_ip, get_user_agent
 from identity_plan_kit.shared.logging import get_logger
@@ -317,11 +316,11 @@ def create_auth_router(config: IdentityPlanKitConfig) -> APIRouter:  # noqa: PLR
             role_id=user.role_id,
         )
 
-        # Get user plan (if any)
+        # Get user plan with full details in a single optimized query
         plan_info = None
-        try:
-            user_plan = await kit.plan_service.get_user_plan(user.id)
-            plan = await kit.plan_service.get_plan(user_plan.plan_code)
+        result = await kit.plan_service.get_user_plan_with_details(user.id)
+        if result:
+            user_plan, plan = result
             plan_info = PlanInfoResponse(
                 code=plan.code,
                 name=plan.name,
@@ -330,8 +329,6 @@ def create_auth_router(config: IdentityPlanKitConfig) -> APIRouter:  # noqa: PLR
                 is_active=user_plan.is_active,
                 permissions=sorted(plan.permissions),
             )
-        except UserPlanNotFoundError:
-            pass  # User has no active plan
 
         return ProfileResponse(
             id=user.id,

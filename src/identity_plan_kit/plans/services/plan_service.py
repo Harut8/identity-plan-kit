@@ -7,6 +7,7 @@ from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from identity_plan_kit.config import IdentityPlanKitConfig
+from identity_plan_kit.plans.cache.plan_cache import PlanCache
 from identity_plan_kit.plans.domain.entities import Plan, UserPlan
 from identity_plan_kit.plans.domain.exceptions import (
     FeatureNotAvailableError,
@@ -23,6 +24,9 @@ from identity_plan_kit.shared.logging import get_logger
 
 logger = get_logger(__name__)
 
+# Default plan cache TTL (5 minutes)
+DEFAULT_PLAN_CACHE_TTL_SECONDS = 300
+
 
 class PlanService:
     """Service for plan and usage operations."""
@@ -31,9 +35,11 @@ class PlanService:
         self,
         config: IdentityPlanKitConfig,
         session_factory: async_sessionmaker[AsyncSession],
+        plan_cache_ttl_seconds: int = DEFAULT_PLAN_CACHE_TTL_SECONDS,
     ) -> None:
         self._config = config
         self._session_factory = session_factory
+        self._plan_cache = PlanCache(ttl_seconds=plan_cache_ttl_seconds)
 
     def _create_uow(
         self,
@@ -77,17 +83,32 @@ class PlanService:
         """
         Get plan by code.
 
+        Results are cached to reduce database queries.
+
         Args:
             plan_code: Plan code
 
         Returns:
             Plan entity
         """
+        # Check cache first
+        cached = await self._plan_cache.get(plan_code)
+        if cached is not None:
+            return cached
+
         async with self._create_uow() as uow:
             plan = await uow.plans.get_plan_by_code(plan_code)
 
             if plan is None:
                 raise PlanNotFoundError(plan_code)
+
+            # Cache result
+            await self._plan_cache.set(plan_code, plan)
+
+            logger.debug(
+                "plan_loaded",
+                plan_code=plan_code,
+            )
 
             return plan
 
@@ -568,3 +589,58 @@ class PlanService:
         """
         async with self._create_uow(session=session) as uow:
             return await uow.plans.get_user_active_plan(user_id)
+
+    async def get_user_plan_with_details(
+        self,
+        user_id: UUID,
+        session: AsyncSession | None = None,
+    ) -> tuple[UserPlan, Plan] | None:
+        """
+        Get user's active plan with full plan details in a single query.
+
+        This is an optimized method that returns both the UserPlan and full Plan
+        (with permissions and limits) without making separate database calls.
+
+        Use this when you need both the user's subscription info AND the plan
+        details (e.g., for profile responses).
+
+        Args:
+            user_id: User UUID
+            session: Optional external session for transaction participation
+
+        Returns:
+            Tuple of (UserPlan, Plan) or None if no active plan
+
+        Example:
+            result = await kit.plan_service.get_user_plan_with_details(user.id)
+            if result:
+                user_plan, plan = result
+                # Access user_plan.started_at, user_plan.ends_at, etc.
+                # Access plan.permissions, plan.limits, etc.
+        """
+        async with self._create_uow(session=session) as uow:
+            return await uow.plans.get_user_active_plan_with_details(user_id)
+
+    # =========================================================================
+    # Cache Management
+    # =========================================================================
+
+    async def invalidate_plan_cache(self, plan_code: str) -> None:
+        """
+        Invalidate cached plan by code.
+
+        Call this when a plan's permissions or limits change.
+
+        Args:
+            plan_code: Plan code to invalidate
+        """
+        await self._plan_cache.invalidate(plan_code)
+        logger.debug("plan_cache_invalidated", plan_code=plan_code)
+
+    async def invalidate_all_plan_cache(self) -> None:
+        """
+        Invalidate all cached plans.
+
+        Call this when plans are modified globally.
+        """
+        await self._plan_cache.invalidate_all()
