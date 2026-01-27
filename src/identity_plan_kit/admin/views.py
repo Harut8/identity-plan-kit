@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from sqladmin import Admin, ModelView
+from starlette.responses import RedirectResponse
 
 from identity_plan_kit.shared.logging import get_logger
 
@@ -145,6 +146,34 @@ class BaseAdminView(ModelView):
             return auth_backend.is_superadmin(request)
         # If no auth backend, allow all (backwards compatibility)
         return True
+
+    async def edit(self, request: Request) -> Any:
+        """Override edit view to check permissions before rendering form."""
+        if not self._is_superadmin(request):
+            # Redirect to list view with permission denied
+            return RedirectResponse(
+                url=request.url_for("admin:list", identity=self.identity),
+                status_code=302,
+            )
+        return await super().edit(request)
+
+    async def create(self, request: Request) -> Any:
+        """Override create view to check permissions before rendering form."""
+        if not self._is_superadmin(request):
+            return RedirectResponse(
+                url=request.url_for("admin:list", identity=self.identity),
+                status_code=302,
+            )
+        return await super().create(request)
+
+    async def delete(self, request: Request) -> Any:
+        """Override delete view to check permissions before rendering form."""
+        if not self._is_superadmin(request):
+            return RedirectResponse(
+                url=request.url_for("admin:list", identity=self.identity),
+                status_code=302,
+            )
+        return await super().delete(request)
 
     async def on_model_change(
         self, data: dict[str, Any], model: Any, is_created: bool, request: Request
