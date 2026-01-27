@@ -25,6 +25,7 @@ from identity_plan_kit.config import IdentityPlanKitConfig
 from identity_plan_kit.shared.http_utils import get_client_ip, get_user_agent
 from identity_plan_kit.shared.logging import get_logger
 from identity_plan_kit.shared.rate_limiter import get_rate_limiter
+from identity_plan_kit.shared.schemas import ResponseModel
 from identity_plan_kit.shared.state_store import get_state_store
 
 logger = get_logger(__name__)
@@ -51,12 +52,12 @@ def create_auth_router(config: IdentityPlanKitConfig) -> APIRouter:  # noqa: PLR
 
     @router.get(
         "/google/login",
-        response_model=AuthURLResponse,
+        response_model=ResponseModel[AuthURLResponse],
         summary="Get Google OAuth URL",
         description="Get URL to redirect user for Google authentication",
     )
     @rate_limiter.limit(config.rate_limit_login)
-    async def google_login(request: Request) -> AuthURLResponse:
+    async def google_login(request: Request) -> ResponseModel[AuthURLResponse]:
         """Get Google OAuth authorization URL."""
         kit = request.app.state.identity_plan_kit
         oauth = kit.auth_service.google_oauth
@@ -81,11 +82,11 @@ def create_auth_router(config: IdentityPlanKitConfig) -> APIRouter:  # noqa: PLR
 
         logger.debug("oauth_state_stored")
 
-        return AuthURLResponse(url=url, state=state)
+        return ResponseModel.ok(data=AuthURLResponse(url=url, state=state))
 
     @router.get(
         "/google/callback",
-        response_model=TokenResponse,
+        response_model=ResponseModel[TokenResponse],
         summary="Google OAuth callback",
         description="Handle Google OAuth callback and authenticate user",
     )
@@ -96,7 +97,7 @@ def create_auth_router(config: IdentityPlanKitConfig) -> APIRouter:  # noqa: PLR
         code: Annotated[str, Query(description="Authorization code")],
         state: Annotated[str | None, Query(description="State parameter")] = None,
         error: Annotated[str | None, Query(description="Error code")] = None,
-    ) -> TokenResponse:
+    ) -> ResponseModel[TokenResponse]:
         """Handle Google OAuth callback."""
         if error:
             logger.warning("google_oauth_error", error=error)
@@ -189,15 +190,17 @@ def create_auth_router(config: IdentityPlanKitConfig) -> APIRouter:  # noqa: PLR
         # Set tokens in cookies
         _set_auth_cookies(response, access_token, refresh_token, config)
 
-        return TokenResponse(
-            access_token=access_token,
-            token_type="bearer",  # noqa: S106
-            expires_in=config.access_token_expire_minutes * 60,
+        return ResponseModel.ok(
+            data=TokenResponse(
+                access_token=access_token,
+                token_type="bearer",  # noqa: S106
+                expires_in=config.access_token_expire_minutes * 60,
+            )
         )
 
     @router.post(
         "/refresh",
-        response_model=TokenResponse,
+        response_model=ResponseModel[TokenResponse],
         summary="Refresh tokens",
         description="Get new access token using refresh token",
     )
@@ -209,7 +212,7 @@ def create_auth_router(config: IdentityPlanKitConfig) -> APIRouter:  # noqa: PLR
             str | None,
             Cookie(alias="refresh_token", description="Refresh token"),
         ] = None,
-    ) -> TokenResponse:
+    ) -> ResponseModel[TokenResponse]:
         """Refresh access token."""
         if not refresh_token:
             raise HTTPException(
@@ -248,10 +251,12 @@ def create_auth_router(config: IdentityPlanKitConfig) -> APIRouter:  # noqa: PLR
         # Update cookies with new tokens
         _set_auth_cookies(response, access_token, new_refresh_token, config)
 
-        return TokenResponse(
-            access_token=access_token,
-            token_type="bearer",  # noqa: S106
-            expires_in=config.access_token_expire_minutes * 60,
+        return ResponseModel.ok(
+            data=TokenResponse(
+                access_token=access_token,
+                token_type="bearer",  # noqa: S106
+                expires_in=config.access_token_expire_minutes * 60,
+            )
         )
 
     @router.post(
@@ -285,28 +290,30 @@ def create_auth_router(config: IdentityPlanKitConfig) -> APIRouter:  # noqa: PLR
 
     @router.get(
         "/me",
-        response_model=UserResponse,
+        response_model=ResponseModel[UserResponse],
         summary="Get current user",
         description="Get information about the authenticated user",
     )
-    async def get_me(user: CurrentUser) -> UserResponse:
+    async def get_me(user: CurrentUser) -> ResponseModel[UserResponse]:
         """Get current authenticated user."""
-        return UserResponse(
-            id=user.id,
-            email=user.email,
-            role_code=user.role_code,
-            is_active=user.is_active,
-            is_verified=user.is_verified,
-            created_at=user.created_at,
+        return ResponseModel.ok(
+            data=UserResponse(
+                id=user.id,
+                email=user.email,
+                role_code=user.role_code,
+                is_active=user.is_active,
+                is_verified=user.is_verified,
+                created_at=user.created_at,
+            )
         )
 
     @router.get(
         "/profile",
-        response_model=ProfileResponse,
+        response_model=ResponseModel[ProfileResponse],
         summary="Get user profile",
         description="Get complete user profile including role, permissions, and current plan",
     )
-    async def get_profile(request: Request, user: CurrentUser) -> ProfileResponse:
+    async def get_profile(request: Request, user: CurrentUser) -> ResponseModel[ProfileResponse]:
         """Get complete user profile with permissions and plan."""
         kit = request.app.state.identity_plan_kit
 
@@ -330,15 +337,17 @@ def create_auth_router(config: IdentityPlanKitConfig) -> APIRouter:  # noqa: PLR
                 permissions=sorted(plan.permissions),
             )
 
-        return ProfileResponse(
-            id=user.id,
-            email=user.email,
-            role_code=user.role_code,
-            is_active=user.is_active,
-            is_verified=user.is_verified,
-            created_at=user.created_at,
-            user_permissions=sorted(user_permissions),
-            plan=plan_info,
+        return ResponseModel.ok(
+            data=ProfileResponse(
+                id=user.id,
+                email=user.email,
+                role_code=user.role_code,
+                is_active=user.is_active,
+                is_verified=user.is_verified,
+                created_at=user.created_at,
+                user_permissions=sorted(user_permissions),
+                plan=plan_info,
+            )
         )
 
     return router

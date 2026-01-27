@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 import re
 import warnings
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from sqladmin import Admin, ModelView
@@ -121,8 +122,11 @@ class BaseAdminView(ModelView):
       - Admin: View-only access
 
     The permission checking uses the AdminAuthBackend from the request's
-    app state when available. Permissions are dynamically set in is_accessible()
-    based on the user's role stored in session.
+    app state when available.
+
+    Note: UI button visibility is controlled via custom templates that check
+    request.session['admin_role']. This is thread-safe because SQLAdmin
+    ModelView instances are singletons shared across requests.
     """
 
     def _get_auth_backend(self, request: Request) -> Any | None:
@@ -140,29 +144,6 @@ class BaseAdminView(ModelView):
         if auth_backend and hasattr(auth_backend, "is_superadmin"):
             return auth_backend.is_superadmin(request)
         # If no auth backend, allow all (backwards compatibility)
-        return True
-
-    def is_accessible(self, request: Request) -> bool:
-        """
-        Check if user can access this view and set dynamic permissions.
-
-        This method dynamically sets can_create, can_edit, can_delete
-        based on the user's role:
-        - Superadmin (env var admin): Full permissions
-        - Admin (DB admin): View-only (no create/edit/delete buttons shown)
-
-        This approach follows Flask-Admin best practices for role-based
-        permission control.
-        """
-        is_superadmin = self._is_superadmin(request)
-
-        # Dynamically set permissions based on role
-        # Superadmin gets full access, admin gets view-only
-        self.can_create = is_superadmin
-        self.can_edit = is_superadmin
-        self.can_delete = is_superadmin
-
-        # Everyone who is authenticated can access (view)
         return True
 
     async def on_model_change(
@@ -933,19 +914,35 @@ def setup_admin(
     if authentication_backend is not None:
         app.state._admin_auth_backend = authentication_backend
 
-    # Build kwargs, only including templates_dir if provided
+    # Use bundled templates for role-based permission UI if no custom templates_dir provided.
+    # These templates check is_superadmin_user(request) to hide edit/delete buttons for non-superadmin.
+    if templates_dir is None:
+        templates_dir = str(Path(__file__).parent / "templates")
+
+    # Build kwargs
     admin_kwargs: dict[str, Any] = {
         "app": app,
         "engine": engine,
         "title": title,
         "base_url": base_url,
+        "templates_dir": templates_dir,
     }
     if authentication_backend is not None:
         admin_kwargs["authentication_backend"] = authentication_backend
-    if templates_dir is not None:
-        admin_kwargs["templates_dir"] = templates_dir
 
     admin = Admin(**admin_kwargs)
+
+    # Add Jinja2 global function for role-based permission checking in templates.
+    # This is thread-safe because it checks request.session on each call,
+    # unlike modifying ModelView instance attributes which are shared.
+    def is_superadmin_user(request: Request) -> bool:
+        """Check if current user is superadmin (for use in templates)."""
+        if authentication_backend and hasattr(authentication_backend, "is_superadmin"):
+            return authentication_backend.is_superadmin(request)
+        # If no auth backend, allow all (backwards compatibility)
+        return True
+
+    admin.templates.env.globals["is_superadmin_user"] = is_superadmin_user
 
     for view in get_all_admin_views():
         admin.add_view(view)

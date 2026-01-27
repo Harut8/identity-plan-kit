@@ -11,6 +11,7 @@ from identity_plan_kit.plans.dto.responses import (
     PlansListResponse,
 )
 from identity_plan_kit.shared.logging import get_logger
+from identity_plan_kit.shared.schemas import ResponseModel
 
 logger = get_logger(__name__)
 
@@ -29,12 +30,12 @@ def create_plans_router(config: IdentityPlanKitConfig) -> APIRouter:
 
     @router.get(
         "",
-        response_model=PlansListResponse,
+        response_model=ResponseModel[PlansListResponse],
         summary="Get all plans",
         description="Get all available plans with their features and limits. "
         "This endpoint is optimized to fetch all data in minimal database queries.",
     )
-    async def get_all_plans(request: Request) -> PlansListResponse:
+    async def get_all_plans(request: Request) -> ResponseModel[PlansListResponse]:
         """
         Get all plans with features and limits.
 
@@ -71,15 +72,15 @@ def create_plans_router(config: IdentityPlanKitConfig) -> APIRouter:
                 )
             )
 
-        return PlansListResponse(plans=plan_responses)
+        return ResponseModel.ok(data=PlansListResponse(plans=plan_responses))
 
     @router.get(
         "/features",
-        response_model=FeaturesListResponse,
+        response_model=ResponseModel[FeaturesListResponse],
         summary="Get all features",
         description="Get all available features that can be used in plans.",
     )
-    async def get_all_features(request: Request) -> FeaturesListResponse:
+    async def get_all_features(request: Request) -> ResponseModel[FeaturesListResponse]:
         """
         Get all features.
 
@@ -97,6 +98,6 @@ def create_plans_router(config: IdentityPlanKitConfig) -> APIRouter:
             for feature in features
         ]
 
-        return FeaturesListResponse(features=feature_responses)
+        return ResponseModel.ok(data=FeaturesListResponse(features=feature_responses))
 
     return router

@@ -1,9 +1,12 @@
 """Base Pydantic schemas with common configuration."""
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Generic, TypeVar
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
+
+
+T = TypeVar("T")
 
 
 def to_camel(string: str) -> str:
@@ -134,3 +137,93 @@ class ErrorResponse(BaseSchema):
     """
 
     error: ErrorDetail
+
+
+class ResponseModel(BaseModel, Generic[T]):
+    """
+    Standard API response envelope.
+
+    Provides a consistent structure for all API responses:
+    {
+        "success": true,
+        "data": { ... },
+        "meta": { ... }
+    }
+
+    Usage:
+        @router.get("/users/{user_id}", response_model=ResponseModel[UserResponseDto])
+        async def get_user(user_id: str) -> ResponseModel[UserResponseDto]:
+            user = await user_service.get(user_id)
+            return ResponseModel(data=UserResponseDto.model_validate(user))
+
+        # Or use the factory function:
+        return ResponseModel.ok(data=user_dto)
+
+    Error response:
+        return ResponseModel.error(message="User not found")
+    """
+
+    model_config = ConfigDict(
+        alias_generator=to_camel,
+        populate_by_name=True,
+    )
+
+    success: bool = Field(
+        default=True,
+        description="Indicates whether the request was successful",
+    )
+
+    data: T | None = Field(
+        default=None,
+        description="Response payload",
+    )
+
+    meta: dict[str, Any] | None = Field(
+        default=None,
+        description="Optional metadata (pagination, timing, etc.)",
+    )
+
+    message: str | None = Field(
+        default=None,
+        description="Optional message (typically for errors)",
+    )
+
+    @classmethod
+    def ok(
+        cls,
+        data: T | None = None,
+        meta: dict[str, Any] | None = None,
+        message: str | None = None,
+    ) -> "ResponseModel[T]":
+        """
+        Create a successful response.
+
+        Args:
+            data: Response payload
+            meta: Optional metadata
+            message: Optional success message
+
+        Returns:
+            ResponseModel with success=True
+        """
+        return cls(success=True, data=data, meta=meta, message=message)
+
+    @classmethod
+    def error(
+        cls,
+        message: str,
+        data: T | None = None,
+        meta: dict[str, Any] | None = None,
+    ) -> "ResponseModel[T]":
+        """
+        Create an error response.
+
+        Args:
+            message: Error message
+            data: Optional error details
+            meta: Optional metadata
+
+        Returns:
+            ResponseModel with success=False
+        """
+        return cls(success=False, data=data, meta=meta, message=message)

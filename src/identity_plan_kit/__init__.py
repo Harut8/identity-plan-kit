@@ -76,6 +76,7 @@ from identity_plan_kit.shared.error_formatter import (
     ErrorFormatter,
     RFC7807ErrorFormatter,
 )
+from identity_plan_kit.shared.schemas import ResponseModel
 from identity_plan_kit.shared.exception_handlers import register_exception_handlers
 from identity_plan_kit.shared.lockout import AccountLockedError, LockoutConfig
 from identity_plan_kit.shared.metrics import (
@@ -117,6 +118,8 @@ __all__ = [
     "OptionalUser",
     # RFC 7807 error formatter
     "RFC7807ErrorFormatter",
+    # Response model
+    "ResponseModel",
     "StateStoreManager",
     "TimestampMixin",
     "UUIDPrimaryKeyMixin",
