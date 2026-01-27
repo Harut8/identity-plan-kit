@@ -35,6 +35,14 @@ class UserModel(BaseModel):
         ForeignKey("roles.id"),
         nullable=False,
     )
+    # Password hash for optional password authentication (e.g., admin users).
+    # Nullable because OAuth-only users don't have passwords.
+    # Uses bcrypt via passlib - hash is ~60 chars but we use 255 for safety.
+    password_hash: Mapped[str | None] = mapped_column(
+        String(255),
+        nullable=True,
+        default=None,
+    )
     is_active: Mapped[bool] = mapped_column(
         Boolean,
         default=True,

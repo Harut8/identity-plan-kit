@@ -75,3 +75,13 @@ class ProviderNotConfiguredError(OAuthError):
             message=f"OAuth provider '{provider}' is not configured",
             provider=provider,
         )
+
+
+class PasswordValidationError(AuthError):
+    """Password does not meet security requirements."""
+
+    code = "PASSWORD_VALIDATION_FAILED"
+    message = "Password does not meet security requirements"
+
+    def __init__(self, message: str | None = None) -> None:
+        super().__init__(message=message)

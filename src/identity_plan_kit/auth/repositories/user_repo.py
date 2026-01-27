@@ -394,6 +394,78 @@ class UserRepository:
 
         return reactivated
 
+    async def set_password_hash(
+        self,
+        user_id: UUID,
+        password_hash: str,
+    ) -> bool:
+        """
+        Set password hash for a user (race-condition safe).
+
+        Uses SELECT FOR UPDATE to prevent lost updates when multiple
+        requests try to set password simultaneously.
+
+        SECURITY NOTES:
+        - password_hash must be pre-hashed using bcrypt (via shared.security.hash_password)
+        - Never log or store plain passwords
+        - This method only accepts already-hashed passwords
+
+        Args:
+            user_id: User UUID
+            password_hash: Pre-hashed password (bcrypt hash, ~60 chars)
+
+        Returns:
+            True if password was set, False if user not found
+        """
+        # Use SELECT FOR UPDATE to prevent race conditions
+        stmt = select(UserModel).where(UserModel.id == user_id).with_for_update()
+        result = await self._session.execute(stmt)
+        model = result.scalar_one_or_none()
+
+        if model is None:
+            return False
+
+        model.password_hash = password_hash
+        await self._session.flush()
+
+        # Log without exposing any password data
+        logger.info(
+            "user_password_hash_set",
+            user_id=str(user_id),
+        )
+
+        return True
+
+    async def clear_password_hash(
+        self,
+        user_id: UUID,
+    ) -> bool:
+        """
+        Remove password hash from user (e.g., when switching to OAuth-only).
+
+        Args:
+            user_id: User UUID
+
+        Returns:
+            True if password was cleared, False if user not found
+        """
+        stmt = select(UserModel).where(UserModel.id == user_id).with_for_update()
+        result = await self._session.execute(stmt)
+        model = result.scalar_one_or_none()
+
+        if model is None:
+            return False
+
+        model.password_hash = None
+        await self._session.flush()
+
+        logger.info(
+            "user_password_hash_cleared",
+            user_id=str(user_id),
+        )
+
+        return True
+
     def _to_entity(self, model: UserModel) -> User:
         """Convert ORM model to domain entity."""
         return User(

@@ -5,6 +5,7 @@ from identity_plan_kit.auth.domain.entities import RefreshToken, User, UserProvi
 from identity_plan_kit.auth.domain.exceptions import (
     AuthError,
     InvalidCredentialsError,
+    PasswordValidationError,
     TokenExpiredError,
     UserInactiveError,
     UserNotFoundError,
@@ -22,6 +23,7 @@ __all__ = [
     "CurrentUser",
     "InvalidCredentialsError",
     "OptionalUser",
+    "PasswordValidationError",
     "RefreshToken",
     # Repositories (for direct use with external sessions)
     "RefreshTokenRepository",

@@ -323,10 +323,6 @@ class UserProviderAdmin(BaseAdminView, model=UserProviderModel):
         ]
     }
 
-    # Typically read-only - providers are linked via OAuth flow
-    can_create = False
-    can_edit = False
-
 
 class RefreshTokenAdmin(BaseAdminView, model=RefreshTokenModel):
     """Admin view for Refresh Token management."""
@@ -361,11 +357,30 @@ class RefreshTokenAdmin(BaseAdminView, model=RefreshTokenModel):
         RefreshTokenModel.ip_address,
     ]
 
-    # Tokens should not be created/edited via admin
-    can_create = False
-    can_edit = False
-    # Allow deletion for revoking sessions
-    can_delete = True
+    # Form configuration
+    form_columns = [
+        RefreshTokenModel.user,
+        RefreshTokenModel.token_hash,
+        RefreshTokenModel.expires_at,
+        RefreshTokenModel.revoked_at,
+        RefreshTokenModel.user_agent,
+        RefreshTokenModel.ip_address,
+    ]
+
+    # AJAX refs for searchable dropdowns
+    form_ajax_refs = {
+        "user": {
+            "fields": ("email",),
+            "order_by": "email",
+        }
+    }
+
+    # Form validation
+    form_args = {
+        "user": {"validators": [validators.DataRequired()]},
+        "token_hash": {"validators": [validators.DataRequired()]},
+        "expires_at": {"validators": [validators.DataRequired()]},
+    }
 
 
 # =============================================================================
@@ -774,10 +789,31 @@ class FeatureUsageAdmin(BaseAdminView, model=FeatureUsageModel):
         FeatureUsageModel.end_period,
     ]
 
-    # Usage is tracked automatically, not manually edited
-    can_create = False
-    can_edit = False
-    can_delete = False
+    # Form configuration
+    form_columns = [
+        FeatureUsageModel.user_plan_id,
+        FeatureUsageModel.feature,
+        FeatureUsageModel.feature_usage,
+        FeatureUsageModel.start_period,
+        FeatureUsageModel.end_period,
+    ]
+
+    # AJAX refs for searchable dropdowns
+    form_ajax_refs = {
+        "feature": {
+            "fields": ("code", "name"),
+            "order_by": "name",
+        },
+    }
+
+    # Form validation
+    form_args = {
+        "user_plan_id": {"validators": [validators.DataRequired()]},
+        "feature": {"validators": [validators.DataRequired()]},
+        "feature_usage": {"validators": [validators.DataRequired()]},
+        "start_period": {"validators": [validators.DataRequired()]},
+        "end_period": {"validators": [validators.DataRequired()]},
+    }
 
 
 # =============================================================================

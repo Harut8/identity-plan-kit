@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from identity_plan_kit.auth.domain.entities import User
 from identity_plan_kit.auth.domain.exceptions import (
+    PasswordValidationError,
     TokenExpiredError,
     TokenInvalidError,
     UserInactiveError,
@@ -36,7 +37,9 @@ from identity_plan_kit.shared.security import (
     create_access_token,
     create_refresh_token,
     decode_token,
+    hash_password,
     hash_token,
+    verify_password,
 )
 from identity_plan_kit.shared.state_store import get_state_store
 
@@ -564,3 +567,170 @@ class AuthService:
         )
 
         return access_token, refresh_token
+
+    # =========================================================================
+    # PASSWORD MANAGEMENT
+    # =========================================================================
+
+    # Minimum password length for security
+    MIN_PASSWORD_LENGTH = 8
+
+    async def set_user_password(
+        self,
+        user_id: UUID,
+        password: str,
+        *,
+        require_admin_role: bool = True,
+    ) -> bool:
+        """
+        Set password for a user (for admin panel access).
+
+        SECURITY NOTES:
+        - Validates password meets minimum requirements
+        - Hashes password using bcrypt before storage
+        - Uses database-level locking to prevent race conditions
+        - Never logs or stores plain passwords
+        - By default, only allows setting password for admin users
+
+        Args:
+            user_id: User UUID
+            password: Plain text password (will be hashed)
+            require_admin_role: If True, only set password for users with 'admin' role
+
+        Returns:
+            True if password was set successfully
+
+        Raises:
+            UserNotFoundError: If user does not exist
+            UserInactiveError: If user is inactive
+            PasswordValidationError: If password doesn't meet requirements
+            AuthorizationError: If require_admin_role=True and user is not admin
+        """
+        # Validate password strength (don't log the actual password!)
+        self._validate_password(password)
+
+        async with self._create_uow() as uow:
+            # Get user with lock to prevent race conditions
+            user = await uow.users.get_by_id(user_id)
+
+            if user is None:
+                raise UserNotFoundError()
+
+            if not user.is_active:
+                raise UserInactiveError()
+
+            # Security: Only allow password for admin users by default
+            if require_admin_role and user.role_code != "admin":
+                raise PasswordValidationError(
+                    "Password can only be set for users with admin role"
+                )
+
+            # Hash password using bcrypt (via passlib)
+            # SECURITY: Password is hashed here, never stored in plain text
+            hashed = hash_password(password)
+
+            # Set password hash with race condition protection
+            success = await uow.users.set_password_hash(user_id, hashed)
+
+            if success:
+                logger.info(
+                    "user_password_set",
+                    user_id=str(user_id),
+                    role=user.role_code,
+                )
+
+            # UoW commits automatically on successful exit
+            return success
+
+    async def verify_user_password(
+        self,
+        user_id: UUID,
+        password: str,
+    ) -> bool:
+        """
+        Verify a user's password.
+
+        SECURITY NOTES:
+        - Uses constant-time comparison to prevent timing attacks
+        - Returns False for users without passwords (OAuth-only)
+        - Never logs password attempts
+
+        Args:
+            user_id: User UUID
+            password: Plain text password to verify
+
+        Returns:
+            True if password is correct, False otherwise
+
+        Raises:
+            UserNotFoundError: If user does not exist
+        """
+        async with self._create_uow() as uow:
+            # Get the model directly to access password_hash
+            # (not exposed in domain entity for security)
+            from identity_plan_kit.auth.models.user import UserModel
+            from sqlalchemy import select
+
+            stmt = select(UserModel).where(UserModel.id == user_id)
+            result = await uow.session.execute(stmt)
+            model = result.scalar_one_or_none()
+
+            if model is None:
+                raise UserNotFoundError()
+
+            if not model.password_hash:
+                # User has no password (OAuth-only)
+                return False
+
+            # Verify using bcrypt (constant-time comparison)
+            return verify_password(password, model.password_hash)
+
+    async def clear_user_password(
+        self,
+        user_id: UUID,
+    ) -> bool:
+        """
+        Remove password from user (revert to OAuth-only).
+
+        Args:
+            user_id: User UUID
+
+        Returns:
+            True if password was cleared
+
+        Raises:
+            UserNotFoundError: If user does not exist
+        """
+        async with self._create_uow() as uow:
+            user = await uow.users.get_by_id(user_id)
+
+            if user is None:
+                raise UserNotFoundError()
+
+            success = await uow.users.clear_password_hash(user_id)
+
+            if success:
+                logger.info(
+                    "user_password_cleared",
+                    user_id=str(user_id),
+                )
+
+            return success
+
+    def _validate_password(self, password: str) -> None:
+        """
+        Validate password meets security requirements.
+
+        Current requirements:
+        - Minimum 8 characters
+
+        Args:
+            password: Plain text password to validate
+
+        Raises:
+            PasswordValidationError: If password doesn't meet requirements
+        """
+        if len(password) < self.MIN_PASSWORD_LENGTH:
+            raise PasswordValidationError(
+                f"Password must be at least {self.MIN_PASSWORD_LENGTH} characters"
+            )

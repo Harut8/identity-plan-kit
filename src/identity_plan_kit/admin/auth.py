@@ -209,7 +209,7 @@ class AdminAuthBackend(AuthenticationBackend):
                     return False
 
                 # Check if user has password_hash (for password-based auth)
-                if not hasattr(user, "password_hash") or not user.password_hash:
+                if not user.password_hash:
                     logger.debug(
                         "admin_auth_no_password",
                         email=email,
@@ -217,23 +217,10 @@ class AdminAuthBackend(AuthenticationBackend):
                     )
                     return False
 
-                # Verify password
-                # Import bcrypt here to avoid hard dependency
-                try:
-                    import bcrypt
+                # Verify password using shared security utilities (bcrypt via passlib)
+                from identity_plan_kit.shared.security import verify_password
 
-                    password_valid = bcrypt.checkpw(
-                        password.encode("utf-8"),
-                        user.password_hash.encode("utf-8"),
-                    )
-                    return password_valid
-                except ImportError:
-                    logger.warning(
-                        "admin_auth_bcrypt_missing",
-                        message="bcrypt not installed, cannot verify password. "
-                        "Install with: pip install bcrypt",
-                    )
-                    return False
+                return verify_password(password, user.password_hash)
 
         except Exception as e:
             logger.error(
