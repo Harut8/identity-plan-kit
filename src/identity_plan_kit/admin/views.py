@@ -131,24 +131,19 @@ class BaseAdminView(ModelView):
 
     def _get_auth_backend(self, request: Request) -> Any | None:
         """Get the authentication backend from request."""
-        # Try to get from admin's authentication_backend
-        if hasattr(request, "app") and hasattr(request.app, "state"):
-            admin_auth = getattr(request.app.state, "_admin_auth_backend", None)
-            logger.debug(
-                "_get_auth_backend_check",
-                has_app=True,
-                has_state=True,
-                admin_auth_found=admin_auth is not None,
-                state_attrs=list(vars(request.app.state).keys()) if hasattr(request.app.state, "__dict__") else "no __dict__",
-            )
+        # SQLAdmin mounts as a sub-application, so request.app is the Admin's app,
+        # not the FastAPI app. We need to get the auth backend from the Admin instance.
+        # The Admin stores authentication_backend as an attribute.
+        if hasattr(request, "app"):
+            # Try to get from Admin's authentication_backend (preferred)
+            admin_auth = getattr(request.app, "authentication_backend", None)
             if admin_auth:
                 return admin_auth
-        else:
-            logger.debug(
-                "_get_auth_backend_check",
-                has_app=hasattr(request, "app"),
-                has_state=hasattr(request, "app") and hasattr(request.app, "state"),
-            )
+            # Fallback: try app.state (for backwards compatibility)
+            if hasattr(request.app, "state"):
+                admin_auth = getattr(request.app.state, "_admin_auth_backend", None)
+                if admin_auth:
+                    return admin_auth
         return None
 
     def _is_superadmin(self, request: Request) -> bool:
@@ -972,6 +967,11 @@ def setup_admin(
     # Store auth backend in app state for permission checking in views
     if authentication_backend is not None:
         app.state._admin_auth_backend = authentication_backend
+        logger.info(
+            "setup_admin_auth_backend_stored",
+            backend_type=type(authentication_backend).__name__,
+            app_type=type(app).__name__,
+        )
 
     # Use bundled templates for role-based permission UI if no custom templates_dir provided.
     # These templates check is_superadmin_user(request) to hide edit/delete buttons for non-superadmin.
