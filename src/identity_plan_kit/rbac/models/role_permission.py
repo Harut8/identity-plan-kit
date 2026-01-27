@@ -1,5 +1,6 @@
 """RolePermission junction model."""
 
+from typing import TYPE_CHECKING
 from uuid import UUID
 
 from sqlalchemy import ForeignKey, UniqueConstraint
@@ -7,6 +8,10 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from identity_plan_kit.shared.database import Base
 from identity_plan_kit.shared.models import UUIDPrimaryKeyMixin
+
+if TYPE_CHECKING:
+    from identity_plan_kit.rbac.models.permission import PermissionModel
+    from identity_plan_kit.rbac.models.role import RoleModel
 
 
 class RolePermissionModel(Base, UUIDPrimaryKeyMixin):
@@ -42,8 +47,3 @@ class RolePermissionModel(Base, UUIDPrimaryKeyMixin):
 
     def __repr__(self) -> str:
         return f"<RolePermission role={self.role_id} permission={self.permission_id}>"
-
-
-# Import for type hints
-from identity_plan_kit.rbac.models.permission import PermissionModel  # noqa: E402
-from identity_plan_kit.rbac.models.role import RoleModel  # noqa: E402

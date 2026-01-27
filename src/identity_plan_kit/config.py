@@ -362,6 +362,20 @@ class IdentityPlanKitConfig(BaseSettings):
         description="Path for Prometheus metrics endpoint",
     )
 
+    # Admin panel authentication
+    admin_email: str | None = Field(
+        default=None,
+        description="Superadmin email for SQLAdmin panel access. "
+        "This user has full permissions (create, edit, delete). "
+        "Required if using built-in admin authentication.",
+    )
+    admin_password: SecretStr | None = Field(
+        default=None,
+        min_length=8,
+        description="Superadmin password for SQLAdmin panel access. "
+        "Must be at least 8 characters. Required if admin_email is set.",
+    )
+
     @model_validator(mode="after")
     def _set_require_redis_default(self) -> "IdentityPlanKitConfig":
         """
@@ -377,6 +391,25 @@ class IdentityPlanKitConfig(BaseSettings):
                 object.__setattr__(self, "require_redis", True)
             else:
                 object.__setattr__(self, "require_redis", False)
+        return self
+
+    @model_validator(mode="after")
+    def _validate_admin_credentials(self) -> "IdentityPlanKitConfig":
+        """
+        Validate that admin credentials are provided together.
+
+        If admin_email is set, admin_password must also be set.
+        """
+        if self.admin_email is not None and self.admin_password is None:
+            raise ValueError(
+                "admin_password is required when admin_email is set. "
+                "Both IPK_ADMIN_EMAIL and IPK_ADMIN_PASSWORD must be provided."
+            )
+        if self.admin_password is not None and self.admin_email is None:
+            raise ValueError(
+                "admin_email is required when admin_password is set. "
+                "Both IPK_ADMIN_EMAIL and IPK_ADMIN_PASSWORD must be provided."
+            )
         return self
 
     @property

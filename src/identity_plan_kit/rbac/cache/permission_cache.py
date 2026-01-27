@@ -203,17 +203,50 @@ class RedisPermissionCache(AbstractPermissionCache):
         """Create cache key for user."""
         return f"{self._key_prefix}{user_id}"
 
-    async def connect(self) -> None:
-        """Connect to Redis."""
+    async def connect(
+        self,
+        max_retries: int = 3,
+        base_delay: float = 0.5,
+    ) -> None:
+        """
+        Connect to Redis with exponential backoff retry.
+
+        Args:
+            max_retries: Maximum number of connection attempts
+            base_delay: Base delay in seconds (doubles each retry)
+        """
         self._client = redis.from_url(
             self._redis_url,
             encoding="utf-8",
             decode_responses=False,
         )
-        await self._client.ping()
-        logger.info(
-            "redis_permission_cache_connected",
-            url=self._redis_url.split("@")[-1],
+
+        last_error: Exception | None = None
+        for attempt in range(max_retries):
+            try:
+                await self._client.ping()
+                logger.info(
+                    "redis_permission_cache_connected",
+                    url=self._redis_url.split("@")[-1],
+                )
+                return
+            except Exception as e:
+                last_error = e
+                if attempt < max_retries - 1:
+                    delay = base_delay * (2**attempt)
+                    logger.warning(
+                        "redis_connection_retry",
+                        attempt=attempt + 1,
+                        max_retries=max_retries,
+                        delay=delay,
+                        error=str(e),
+                    )
+                    await asyncio.sleep(delay)
+
+        await self._client.aclose()
+        self._client = None
+        raise ConnectionError(
+            f"Failed to connect to Redis after {max_retries} attempts: {last_error}"
         )
 
     async def disconnect(self) -> None:
@@ -232,7 +265,16 @@ class RedisPermissionCache(AbstractPermissionCache):
         if value is None:
             return None
 
-        return set(json.loads(value))
+        try:
+            return set(json.loads(value))
+        except (json.JSONDecodeError, TypeError) as e:
+            logger.warning(
+                "cache_json_decode_error",
+                user_id=str(user_id),
+                error=str(e),
+            )
+            await self.invalidate(user_id)
+            return None
 
     async def set(self, user_id: UUID, permissions: set[str]) -> None:
         """Cache permissions for user."""
@@ -240,7 +282,15 @@ class RedisPermissionCache(AbstractPermissionCache):
             return
 
         key = self._make_key(user_id)
-        value = json.dumps(list(permissions))
+        try:
+            value = json.dumps(list(permissions))
+        except (TypeError, ValueError) as e:
+            logger.warning(
+                "cache_json_encode_error",
+                user_id=str(user_id),
+                error=str(e),
+            )
+            return
         await self._client.setex(key, self._ttl_seconds, value)
 
     async def invalidate(self, user_id: UUID) -> None:

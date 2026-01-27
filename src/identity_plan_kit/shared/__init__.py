@@ -66,6 +66,7 @@ from identity_plan_kit.shared.security import (
 )
 from identity_plan_kit.shared.state_store import (
     InMemoryStateStore,
+    InvalidKeyError,
     RedisStateStore,
     StateStore,
     StateStoreManager,
@@ -115,6 +116,7 @@ __all__ = [
     "ErrorResponse",
     "InMemoryStateStore",
     "IntPrimaryKeyMixin",
+    "InvalidKeyError",
     "LockoutConfig",
     "LockoutManager",
     "NotFoundError",

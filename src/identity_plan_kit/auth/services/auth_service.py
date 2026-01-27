@@ -480,6 +480,7 @@ class AuthService:
             ip_address: Client IP address (for audit logging)
         """
         tokens_revoked = 0
+        state_store = get_state_store()
 
         async with self._create_uow() as uow:
             if everywhere:
@@ -499,6 +500,14 @@ class AuthService:
                         "user_logged_out",
                         user_id=str(user_id),
                     )
+
+                    # P1 FIX: Clear idempotency cache for this token to prevent
+                    # false token theft detection if a stale refresh request arrives
+                    # after logout. Without this, a network retry could see the
+                    # revoked token and incorrectly trigger theft detection.
+                    idempotency_key = f"{REFRESH_IDEMPOTENCY_PREFIX}{token_hash}"
+                    await state_store.delete(idempotency_key)
+
             # UoW commits automatically on successful exit
 
         # Audit: Logout event

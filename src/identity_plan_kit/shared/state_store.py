@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import json
+import re
 from abc import ABC, abstractmethod
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
@@ -16,6 +17,40 @@ if TYPE_CHECKING:
 JsonValue = dict[str, object] | list[object] | str | int | float | bool | None
 
 logger = get_logger(__name__)
+
+# Key validation: alphanumeric, underscores, hyphens, colons, and dots only
+# Max length 256 chars to prevent memory issues
+_KEY_PATTERN = re.compile(r"^[a-zA-Z0-9_\-:.]{1,256}$")
+
+
+class InvalidKeyError(ValueError):
+    """Raised when a state store key is invalid."""
+
+    pass
+
+
+def _validate_key(key: str) -> None:
+    """
+    Validate state store key format.
+
+    Keys must be 1-256 characters and contain only:
+    - Alphanumeric characters (a-z, A-Z, 0-9)
+    - Underscores (_), hyphens (-), colons (:), dots (.)
+
+    Args:
+        key: The key to validate
+
+    Raises:
+        InvalidKeyError: If key format is invalid
+    """
+    if not key:
+        raise InvalidKeyError("State store key cannot be empty")
+    if not _KEY_PATTERN.match(key):
+        raise InvalidKeyError(
+            f"Invalid state store key format: '{key[:50]}{'...' if len(key) > 50 else ''}'. "
+            "Keys must be 1-256 characters containing only alphanumeric, "
+            "underscore, hyphen, colon, or dot characters."
+        )
 
 # Optional Redis support - gracefully degrade if not installed
 try:
@@ -36,8 +71,8 @@ class StateStore(ABC):
         pass
 
     @abstractmethod
-    async def get(self, key: str) -> JsonValue:
-        """Get a value by key."""
+    async def get(self, key: str) -> JsonValue | None:
+        """Get a value by key. Returns None if not found or expired."""
         pass
 
     @abstractmethod
@@ -121,6 +156,7 @@ class InMemoryStateStore(StateStore):
 
     async def set(self, key: str, value: JsonValue, ttl_seconds: int = 300) -> None:
         """Store a value with TTL."""
+        _validate_key(key)
         expires_at = datetime.now(UTC) + timedelta(seconds=ttl_seconds)
 
         # P2 FIX: Minimize lock contention by checking outside lock first
@@ -189,8 +225,9 @@ class InMemoryStateStore(StateStore):
                     remaining=len(self._store),
                 )
 
-    async def get(self, key: str) -> JsonValue:
+    async def get(self, key: str) -> JsonValue | None:
         """Get a value by key. Returns None if expired or not found."""
+        _validate_key(key)
         async with self._lock:
             if key not in self._store:
                 return None
@@ -202,6 +239,7 @@ class InMemoryStateStore(StateStore):
 
     async def delete(self, key: str) -> bool:
         """Delete a key. Returns True if key existed."""
+        _validate_key(key)
         async with self._lock:
             if key in self._store:
                 del self._store[key]
@@ -210,10 +248,12 @@ class InMemoryStateStore(StateStore):
 
     async def exists(self, key: str) -> bool:
         """Check if key exists and is not expired."""
+        _validate_key(key)
         return await self.get(key) is not None
 
-    async def get_and_delete(self, key: str) -> JsonValue:
+    async def get_and_delete(self, key: str) -> JsonValue | None:
         """Get a value and delete it atomically (for one-time use tokens)."""
+        _validate_key(key)
         async with self._lock:
             if key not in self._store:
                 return None
@@ -289,6 +329,7 @@ class RedisStateStore(StateStore):
 
     async def set(self, key: str, value: JsonValue, ttl_seconds: int = 300) -> None:
         """Store a value with TTL."""
+        _validate_key(key)
         if not self._client:
             raise RuntimeError("Redis client not connected. Call start() first.")
 
@@ -297,8 +338,9 @@ class RedisStateStore(StateStore):
         serialized = json.dumps(value)
         await self._client.setex(full_key, ttl_seconds, serialized)
 
-    async def get(self, key: str) -> JsonValue:
+    async def get(self, key: str) -> JsonValue | None:
         """Get a value by key. Returns None if expired or not found."""
+        _validate_key(key)
         if not self._client:
             raise RuntimeError("Redis client not connected. Call start() first.")
 
@@ -310,6 +352,7 @@ class RedisStateStore(StateStore):
 
     async def delete(self, key: str) -> bool:
         """Delete a key. Returns True if key existed."""
+        _validate_key(key)
         if not self._client:
             raise RuntimeError("Redis client not connected. Call start() first.")
 
@@ -319,18 +362,20 @@ class RedisStateStore(StateStore):
 
     async def exists(self, key: str) -> bool:
         """Check if key exists."""
+        _validate_key(key)
         if not self._client:
             raise RuntimeError("Redis client not connected. Call start() first.")
 
         full_key = self._make_key(key)
         return await self._client.exists(full_key) > 0
 
-    async def get_and_delete(self, key: str) -> JsonValue:
+    async def get_and_delete(self, key: str) -> JsonValue | None:
         """
         Get a value and delete it atomically (for one-time use tokens).
 
         Uses Redis GETDEL command for atomic operation.
         """
+        _validate_key(key)
         if not self._client:
             raise RuntimeError("Redis client not connected. Call start() first.")
 

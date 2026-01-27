@@ -1,5 +1,7 @@
 """Plans domain exceptions with error codes."""
 
+from datetime import date
+
 from identity_plan_kit.shared.exceptions import (
     AuthorizationError,
     NotFoundError,
@@ -114,3 +116,79 @@ class QuotaExceededError(RateLimitError):
     def remaining(self) -> int:
         """Get remaining quota (can be negative if over limit)."""
         return self.limit - self.used
+
+
+class InvalidPlanDatesError(PlanError):
+    """Invalid plan date range."""
+
+    code = "INVALID_PLAN_DATES"
+    message = "Invalid plan date range"
+    status_code = 400  # Bad Request
+
+    def __init__(
+        self,
+        message: str,
+        started_at: date | None = None,
+        ends_at: date | None = None,
+    ) -> None:
+        self.started_at = started_at
+        self.ends_at = ends_at
+        super().__init__(
+            message=message,
+            details={
+                "started_at": str(started_at) if started_at else None,
+                "ends_at": str(ends_at) if ends_at else None,
+            },
+        )
+
+
+class InvalidCustomLimitsError(PlanError):
+    """Invalid custom limits value."""
+
+    code = "INVALID_CUSTOM_LIMITS"
+    message = "Invalid custom limits"
+    status_code = 400  # Bad Request
+
+    def __init__(
+        self,
+        message: str,
+        invalid_keys: list[str] | None = None,
+    ) -> None:
+        self.invalid_keys = invalid_keys or []
+        super().__init__(
+            message=message,
+            details={"invalid_keys": self.invalid_keys} if self.invalid_keys else None,
+        )
+
+
+class PlanAssignmentError(PlanError):
+    """Error assigning plan to user."""
+
+    code = "PLAN_ASSIGNMENT_ERROR"
+    message = "Failed to assign plan"
+    status_code = 400  # Bad Request
+
+    def __init__(
+        self,
+        message: str,
+        user_id: str | None = None,
+        plan_id: str | None = None,
+    ) -> None:
+        self.user_id = user_id
+        self.plan_id = plan_id
+        super().__init__(
+            message=message,
+            details={"user_id": user_id, "plan_id": plan_id},
+        )
+
+
+class UserNotFoundError(NotFoundError):
+    """User not found (foreign key constraint violation)."""
+
+    code = "USER_NOT_FOUND"
+    message = "User not found"
+
+    def __init__(self, user_id: str | None = None) -> None:
+        self.user_id = user_id
+        msg = f"User not found: {user_id}" if user_id else "User not found"
+        super().__init__(message=msg, details={"user_id": user_id} if user_id else None)

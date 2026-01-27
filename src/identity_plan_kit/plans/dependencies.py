@@ -1,9 +1,9 @@
 """Plans FastAPI dependencies."""
 
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
-from fastapi import Depends, HTTPException, Request, status
+from fastapi import Depends, HTTPException, Request, Response, status
 
 from identity_plan_kit.auth.dependencies import CurrentUser
 from identity_plan_kit.plans.domain.exceptions import (
@@ -12,6 +12,7 @@ from identity_plan_kit.plans.domain.exceptions import (
     QuotaExceededError,
     UserPlanNotFoundError,
 )
+from identity_plan_kit.plans.dto.usage import UsageInfo
 from identity_plan_kit.shared.logging import get_logger
 
 if TYPE_CHECKING:
@@ -76,52 +77,72 @@ def requires_plan(plan_code: str | None = None) -> Callable[..., Any]:
 def requires_feature(
     feature_code: str,
     consume: int = 0,
+    include_headers: bool = True,
 ) -> Callable[..., Any]:
     """
     Dependency that requires access to a feature and optionally consumes quota.
 
+    Returns UsageInfo containing current usage state (used, limit, remaining).
+    This allows endpoints to include usage information in their responses
+    without additional database queries.
+
     Usage:
         @app.post("/api/generate")
-        @requires_feature("ai_generation", consume=1)
-        async def generate(user: CurrentUser):
-            ...
+        async def generate(
+            user: CurrentUser,
+            usage: Annotated[UsageInfo, requires_feature("ai_generation", consume=1)],
+        ):
+            # usage contains: used, limit, remaining, period
+            return {"success": True, "usage": usage_to_dict(usage)}
 
         @app.get("/api/exports")
-        @requires_feature("exports")  # Just check access, don't consume
-        async def list_exports(user: CurrentUser):
+        async def list_exports(
+            user: CurrentUser,
+            _: Annotated[UsageInfo, requires_feature("exports")],  # Just check access
+        ):
             ...
 
     Args:
         feature_code: Required feature code
         consume: Amount of quota to consume (0 = just check access)
+        include_headers: If True, adds X-Quota-* headers to the response
 
     Returns:
-        FastAPI dependency
+        FastAPI dependency that yields UsageInfo
     """
 
     async def dependency(
         request: Request,
+        response: Response,
         user: CurrentUser,
-    ) -> None:
+    ) -> UsageInfo:
         kit: IdentityPlanKit = request.app.state.identity_plan_kit
         plan_service = kit.plan_service
 
         try:
             if consume > 0:
-                # Check and consume quota
-                await plan_service.check_and_consume_quota(
+                # Check and consume quota - returns UsageInfo
+                usage_info = await plan_service.check_and_consume_quota(
                     user_id=user.id,
                     feature_code=feature_code,
                     amount=consume,
                 )
             else:
-                # Just check access
-                has_access = await plan_service.check_feature_access(
+                # Just check access and get current usage info
+                usage_info = await plan_service.get_usage_info(
                     user_id=user.id,
                     feature_code=feature_code,
                 )
-                if not has_access:
-                    raise FeatureNotAvailableError(feature_code)  # noqa: TRY301
+
+            # Add quota headers to response
+            if include_headers:
+                response.headers["X-Quota-Limit"] = str(usage_info.limit)
+                response.headers["X-Quota-Used"] = str(usage_info.used)
+                response.headers["X-Quota-Remaining"] = str(usage_info.remaining)
+                if usage_info.period:
+                    response.headers["X-Quota-Period"] = usage_info.period
+
+            return usage_info
 
         except UserPlanNotFoundError:
             raise HTTPException(
@@ -150,3 +171,34 @@ def requires_feature(
             ) from None
 
     return Depends(dependency)
+
+
+def FeatureUsage(  # noqa: N802 - intentionally PascalCase for type alias convention
+    feature_code: str,
+    consume: int = 0,
+    include_headers: bool = True,
+) -> Any:
+    """
+    Type alias factory for requires_feature dependency.
+
+    Provides cleaner type annotations in endpoint definitions:
+
+        @app.post("/api/generate")
+        async def generate(
+            user: CurrentUser,
+            usage: FeatureUsage("ai_generation", consume=1),
+        ):
+            return {"success": True, "remaining": usage.remaining}
+
+    This is equivalent to:
+        usage: Annotated[UsageInfo, requires_feature("ai_generation", consume=1)]
+
+    Args:
+        feature_code: Required feature code
+        consume: Amount of quota to consume (0 = just check access)
+        include_headers: If True, adds X-Quota-* headers to the response
+
+    Returns:
+        Annotated type hint with the dependency
+    """
+    return Annotated[UsageInfo, requires_feature(feature_code, consume, include_headers)]

@@ -245,9 +245,19 @@ class UserRepository:
             user = await self.get_by_email(email)
             if user:
                 # Link provider if not already linked
+                # P1 FIX: Use try/except to handle race condition where another
+                # request links the same provider between our check and add
                 existing_provider = await self.get_by_provider(provider_code, external_user_id)
                 if not existing_provider:
-                    await self.add_provider(user.id, provider_code, external_user_id)
+                    try:
+                        await self.add_provider(user.id, provider_code, external_user_id)
+                    except IntegrityError:
+                        # Another request linked the provider - that's fine
+                        logger.debug(
+                            "provider_link_race_condition_handled",
+                            email=mask_email(email),
+                            provider=provider_code,
+                        )
                 return user, False
             # This should not happen - raise to surface the issue
             raise RuntimeError(f"User creation race condition but user not found: {email}") from e

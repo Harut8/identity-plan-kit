@@ -32,6 +32,10 @@ class PlanCache:
     in-memory cache with TTL is sufficient.
 
     For cache invalidation on plan updates, call invalidate() or invalidate_all().
+
+    Note: Uses fine-grained locking to minimize contention. Read operations
+    (get) are lock-free since dict operations are atomic in Python. Write
+    operations (set, invalidate) use a lock only for cache-wide operations.
     """
 
     def __init__(self, ttl_seconds: int = 300) -> None:
@@ -43,12 +47,15 @@ class PlanCache:
         """
         self._ttl = timedelta(seconds=ttl_seconds)
         self._cache: dict[str, PlanCacheEntry] = {}
-        self._lock = asyncio.Lock()
+        self._write_lock = asyncio.Lock()
         self._enabled = ttl_seconds > 0
 
     async def get(self, plan_code: str) -> Plan | None:
         """
         Get cached plan by code.
+
+        This operation is lock-free for better performance under high concurrency.
+        Expired entries are lazily cleaned up on next write operation.
 
         Args:
             plan_code: Plan code (e.g., "free", "pro")
@@ -59,17 +66,18 @@ class PlanCache:
         if not self._enabled:
             return None
 
-        async with self._lock:
-            entry = self._cache.get(plan_code)
+        # Lock-free read - dict.get() is atomic in Python
+        entry = self._cache.get(plan_code)
 
-            if entry is None:
-                return None
+        if entry is None:
+            return None
 
-            if entry.is_expired:
-                del self._cache[plan_code]
-                return None
+        if entry.is_expired:
+            # Don't delete here to avoid race conditions
+            # Expired entries will be cleaned up on next write
+            return None
 
-            return entry.plan
+        return entry.plan
 
     async def set(self, plan_code: str, plan: Plan) -> None:
         """
@@ -82,11 +90,12 @@ class PlanCache:
         if not self._enabled:
             return
 
-        async with self._lock:
-            self._cache[plan_code] = PlanCacheEntry(
-                plan=plan,
-                expires_at=datetime.now(UTC) + self._ttl,
-            )
+        entry = PlanCacheEntry(
+            plan=plan,
+            expires_at=datetime.now(UTC) + self._ttl,
+        )
+        # dict assignment is atomic in Python, no lock needed for single key
+        self._cache[plan_code] = entry
 
     async def invalidate(self, plan_code: str) -> None:
         """
@@ -95,14 +104,38 @@ class PlanCache:
         Args:
             plan_code: Plan code to invalidate
         """
-        async with self._lock:
-            self._cache.pop(plan_code, None)
+        # dict.pop() is atomic in Python
+        self._cache.pop(plan_code, None)
 
     async def invalidate_all(self) -> None:
         """Invalidate all cached plans."""
-        async with self._lock:
+        async with self._write_lock:
             self._cache.clear()
             logger.info("plan_cache_cleared")
+
+    async def cleanup_expired(self) -> int:
+        """
+        Remove expired entries from cache.
+
+        Call this periodically to prevent memory growth from expired entries.
+
+        Returns:
+            Number of entries removed
+        """
+        async with self._write_lock:
+            expired_keys = [
+                key for key, entry in self._cache.items() if entry.is_expired
+            ]
+            for key in expired_keys:
+                del self._cache[key]
+
+            if expired_keys:
+                logger.debug(
+                    "plan_cache_cleanup",
+                    removed_count=len(expired_keys),
+                )
+
+            return len(expired_keys)
 
     @property
     def size(self) -> int:

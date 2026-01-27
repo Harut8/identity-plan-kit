@@ -1,10 +1,11 @@
 """Plan repository for data access."""
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from uuid import UUID
 
 from sqlalchemy import delete, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -14,6 +15,11 @@ from identity_plan_kit.plans.domain.entities import (
     Plan,
     PlanLimit,
     UserPlan,
+)
+from identity_plan_kit.plans.domain.exceptions import (
+    PlanAssignmentError,
+    PlanNotFoundError,
+    UserNotFoundError,
 )
 from identity_plan_kit.plans.models.feature import FeatureModel
 from identity_plan_kit.plans.models.plan import PlanModel
@@ -25,12 +31,53 @@ from identity_plan_kit.shared.uuid7 import uuid7
 
 logger = get_logger(__name__)
 
+# Default "lifetime" plan duration in years from today
+# Used when no ends_at is provided for plan assignment
+LIFETIME_PLAN_YEARS = 100
+
 
 class PlanRepository:
     """Repository for plan data access."""
 
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
+
+    async def get_all_plans(self) -> list[Plan]:
+        """
+        Get all plans with their permissions and limits.
+
+        This is an optimized method that loads all plans with their
+        nested relationships in 3 queries (plans, permissions, limits)
+        instead of N+1 queries.
+
+        Returns:
+            List of all Plan entities with permissions and limits
+        """
+        stmt = (
+            select(PlanModel)
+            .options(
+                selectinload(PlanModel.permissions).selectinload(PlanPermissionModel.permission),
+                selectinload(PlanModel.limits).selectinload(PlanLimitModel.feature),
+            )
+            .order_by(PlanModel.name)
+        )
+        result = await self._session.execute(stmt)
+        models = result.scalars().all()
+
+        return [self._plan_to_entity(model) for model in models]
+
+    async def get_all_features(self) -> list[Feature]:
+        """
+        Get all features.
+
+        Returns:
+            List of all Feature entities
+        """
+        stmt = select(FeatureModel).order_by(FeatureModel.name)
+        result = await self._session.execute(stmt)
+        models = result.scalars().all()
+
+        return [Feature(id=model.id, code=model.code, name=model.name) for model in models]
 
     async def get_plan_by_id(self, plan_id: UUID) -> Plan | None:
         """
@@ -211,13 +258,34 @@ class PlanRepository:
         return Feature(id=model.id, code=model.code, name=model.name)
 
     def _plan_to_entity(self, model: PlanModel) -> Plan:
-        """Convert plan model to entity."""
-        permissions = {pp.permission.code for pp in model.permissions if pp.permission is not None}
-        limits = {
-            pl.feature.code: self._limit_to_entity(pl)
-            for pl in model.limits
-            if pl.feature is not None
-        }
+        """
+        Convert plan model to entity.
+
+        Note: This method expects relationships (permissions, limits) to be loaded.
+        Use selectinload() when querying plans.
+        """
+        permissions: set[str] = set()
+        for pp in model.permissions:
+            if pp.permission is None:
+                logger.warning(
+                    "plan_permission_missing_relationship",
+                    plan_id=str(model.id),
+                    plan_permission_id=str(pp.id),
+                )
+                continue
+            permissions.add(pp.permission.code)
+
+        limits: dict[str, PlanLimit] = {}
+        for pl in model.limits:
+            if pl.feature is None:
+                logger.warning(
+                    "plan_limit_missing_feature_relationship",
+                    plan_id=str(model.id),
+                    plan_limit_id=str(pl.id),
+                )
+                continue
+            limits[pl.feature.code] = self._limit_to_entity(pl)
+
         return Plan(
             id=model.id,
             code=model.code,
@@ -227,25 +295,57 @@ class PlanRepository:
         )
 
     def _user_plan_to_entity(self, model: UserPlanModel) -> UserPlan:
-        """Convert user plan model to entity."""
+        """
+        Convert user plan model to entity.
+
+        Note: This method expects the plan relationship to be loaded.
+        Use selectinload(UserPlanModel.plan) when querying user plans.
+        """
+        if model.plan is None:
+            # This indicates a bug - plan relationship should always be loaded
+            logger.error(
+                "user_plan_missing_plan_relationship",
+                user_plan_id=str(model.id),
+                plan_id=str(model.plan_id),
+            )
+            raise RuntimeError(
+                f"UserPlan {model.id} has no plan loaded. "
+                "Ensure selectinload(UserPlanModel.plan) is used in the query."
+            )
+
         return UserPlan(
             id=model.id,
             user_id=model.user_id,
             plan_id=model.plan_id,
-            plan_code=model.plan.code if model.plan else "",
+            plan_code=model.plan.code,
             started_at=model.started_at,
             ends_at=model.ends_at,
             custom_limits=model.custom_limits or {},
         )
 
     def _limit_to_entity(self, model: PlanLimitModel) -> PlanLimit:
-        """Convert limit model to entity."""
+        """
+        Convert limit model to entity.
+
+        Note: This method expects the feature relationship to be loaded.
+        """
+        if model.feature is None:
+            logger.error(
+                "plan_limit_missing_feature_relationship",
+                plan_limit_id=str(model.id),
+                feature_id=str(model.feature_id),
+            )
+            raise RuntimeError(
+                f"PlanLimit {model.id} has no feature loaded. "
+                "Ensure selectinload(PlanLimitModel.feature) is used in the query."
+            )
+
         period = PeriodType(model.period) if model.period else None
         return PlanLimit(
             id=model.id,
             plan_id=model.plan_id,
             feature_id=model.feature_id,
-            feature_code=model.feature.code if model.feature else "",
+            feature_code=model.feature.code,
             limit=model.feature_limit,
             period=period,
         )
@@ -265,23 +365,65 @@ class PlanRepository:
             user_id: User UUID
             plan_id: Plan UUID to assign
             started_at: Plan start date (defaults to today)
-            ends_at: Plan end date (defaults to 100 years from now for "lifetime")
+            ends_at: Plan end date (defaults to LIFETIME_PLAN_YEARS from now)
             custom_limits: Optional custom limits override
 
         Returns:
             Created UserPlan entity
+
+        Raises:
+            UserNotFoundError: If user_id doesn't exist
+            PlanNotFoundError: If plan_id doesn't exist
+            PlanAssignmentError: For other database constraint violations
         """
         today = date.today()
+        # Default to "lifetime" plan if no end date specified
+        default_ends_at = date(today.year + LIFETIME_PLAN_YEARS, today.month, today.day)
         model = UserPlanModel(
             id=uuid7(),
             user_id=user_id,
             plan_id=plan_id,
             started_at=started_at or today,
-            ends_at=ends_at or date(today.year + 100, today.month, today.day),
+            ends_at=ends_at or default_ends_at,
             custom_limits=custom_limits or {},
         )
         self._session.add(model)
-        await self._session.flush()
+
+        try:
+            await self._session.flush()
+        except IntegrityError as e:
+            await self._session.rollback()
+            error_msg = str(e.orig) if e.orig else str(e)
+
+            # Check for specific foreign key violations
+            if "user_plans_user_id_fkey" in error_msg or "users" in error_msg.lower():
+                logger.warning(
+                    "user_plan_creation_failed_user_not_found",
+                    user_id=str(user_id),
+                    plan_id=str(plan_id),
+                )
+                raise UserNotFoundError(user_id=str(user_id)) from e
+
+            if "user_plans_plan_id_fkey" in error_msg or "plans" in error_msg.lower():
+                logger.warning(
+                    "user_plan_creation_failed_plan_not_found",
+                    user_id=str(user_id),
+                    plan_id=str(plan_id),
+                )
+                raise PlanNotFoundError(plan_code=str(plan_id)) from e
+
+            # Generic constraint violation
+            logger.error(
+                "user_plan_creation_failed",
+                user_id=str(user_id),
+                plan_id=str(plan_id),
+                error=error_msg,
+            )
+            raise PlanAssignmentError(
+                message=f"Failed to assign plan: {error_msg}",
+                user_id=str(user_id),
+                plan_id=str(plan_id),
+            ) from e
 
         # Reload with relationships
         await self._session.refresh(model, ["plan"])
@@ -378,7 +520,8 @@ class PlanRepository:
         Args:
             user_id: User UUID
             immediate: If True, cancel immediately (ends_at = yesterday).
-                      If False, plan remains active until current ends_at.
+                      If False, plan is marked as cancelled but remains active
+                      until current ends_at (scheduled cancellation).
 
         Returns:
             True if a plan was cancelled, False if no active plan found
@@ -387,18 +530,20 @@ class PlanRepository:
         if user_plan is None:
             return False
 
+        now = datetime.now(timezone.utc)
+        values: dict[str, Any] = {
+            "is_cancelled": True,
+            "cancelled_at": now,
+        }
+
         if immediate:
             # Set ends_at to yesterday to immediately deactivate
-            new_ends_at = date.today() - timedelta(days=1)
-        else:
-            # Keep current ends_at (plan expires naturally)
-            # Just mark it as cancelled by not extending
-            return True
+            values["ends_at"] = date.today() - timedelta(days=1)
 
         stmt = (
             update(UserPlanModel)
             .where(UserPlanModel.id == user_plan.id)
-            .values(ends_at=new_ends_at)
+            .values(**values)
         )
         await self._session.execute(stmt)
         await self._session.flush()

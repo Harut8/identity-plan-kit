@@ -41,14 +41,23 @@ class BaseResponse(BaseSchema):
     pass
 
 
-class TimestampMixin(BaseModel):
-    """Mixin for models with timestamps."""
+class TimestampSchemaMixin(BaseModel):
+    """
+    Mixin for Pydantic schemas with timestamps.
+
+    Note: This is distinct from shared.models.TimestampMixin which is for
+    SQLAlchemy ORM models. Use this mixin for Pydantic response schemas.
+    """
 
     created_at: datetime
     updated_at: datetime
 
 
-class ResponseWithTimestamps(BaseResponse, TimestampMixin):
+# Backward compatibility alias (deprecated - use TimestampSchemaMixin)
+TimestampMixin = TimestampSchemaMixin
+
+
+class ResponseWithTimestamps(BaseResponse, TimestampSchemaMixin):
     """Base response schema with timestamps."""
 
     pass

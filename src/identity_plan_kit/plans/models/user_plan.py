@@ -1,7 +1,9 @@
 """UserPlan SQLAlchemy model."""
 
+from __future__ import annotations
+
 from datetime import date, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Index
@@ -10,6 +12,9 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from identity_plan_kit.shared.database import Base
 from identity_plan_kit.shared.models import UUIDPrimaryKeyMixin
+
+if TYPE_CHECKING:
+    from identity_plan_kit.plans.models.plan import PlanModel
 
 
 class UserPlanModel(Base, UUIDPrimaryKeyMixin):
@@ -80,7 +85,3 @@ class UserPlanModel(Base, UUIDPrimaryKeyMixin):
 
     def __repr__(self) -> str:
         return f"<UserPlan user={self.user_id} plan={self.plan_id}>"
-
-
-# Import for type hints
-from identity_plan_kit.plans.models.plan import PlanModel  # noqa: E402

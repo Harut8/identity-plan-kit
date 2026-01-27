@@ -8,11 +8,17 @@ from fastapi import APIRouter, FastAPI
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from identity_plan_kit.auth.handlers.oauth_routes import create_auth_router
+from identity_plan_kit.plans.handlers.plan_routes import create_plans_router
 from identity_plan_kit.auth.services.auth_service import AuthService
 from identity_plan_kit.config import IdentityPlanKitConfig
 from identity_plan_kit.plans.services.plan_service import PlanService
 from identity_plan_kit.rbac.services.rbac_service import RBACService
 from identity_plan_kit.shared.database import DatabaseManager
+from identity_plan_kit.shared.error_formatter import (
+    DefaultErrorFormatter,
+    ErrorFormatter,
+    RFC7807ErrorFormatter,
+)
 from identity_plan_kit.shared.exception_handlers import register_exception_handlers
 from identity_plan_kit.shared.graceful_shutdown import (
     GracefulShutdownMiddleware,
@@ -155,6 +161,7 @@ class IdentityPlanKit:
         self._rbac_service: RBACService | None = None
         self._plan_service: PlanService | None = None
         self._auth_router: APIRouter | None = None
+        self._plans_router: APIRouter | None = None
         self._health_checker: HealthChecker | None = None
         self._metrics_manager: MetricsManager | None = None
 
@@ -204,6 +211,13 @@ class IdentityPlanKit:
         if self._auth_router is None:
             self._auth_router = create_auth_router(self._config)
         return self._auth_router
+
+    @property
+    def plans_router(self) -> APIRouter:
+        """Get plans router."""
+        if self._plans_router is None:
+            self._plans_router = create_plans_router(self._config)
+        return self._plans_router
 
     @property
     def health_checker(self) -> HealthChecker:
@@ -391,6 +405,7 @@ class IdentityPlanKit:
         register_error_handlers: bool = True,
         include_health_routes: bool = True,
         include_request_id: bool = True,
+        error_formatter: ErrorFormatter | None = None,
     ) -> None:
         """
         Setup IdentityPlanKit with a FastAPI application.
@@ -413,6 +428,21 @@ class IdentityPlanKit:
             register_error_handlers: Whether to register centralized exception handlers
             include_health_routes: Whether to include health check routes
             include_request_id: Whether to add request ID middleware for tracing
+            error_formatter: Custom error formatter for customizing error response format.
+                Use RFC7807ErrorFormatter for RFC 7807 Problem Details format, or
+                implement your own ErrorFormatter subclass.
+
+        Example with custom error format:
+            ```python
+            from identity_plan_kit.shared.error_formatter import RFC7807ErrorFormatter
+
+            kit.setup(
+                app,
+                error_formatter=RFC7807ErrorFormatter(
+                    base_uri="https://api.example.com/errors"
+                ),
+            )
+            ```
         """
         # Store kit in app state for dependency access
         app.state.identity_plan_kit = self
@@ -433,6 +463,7 @@ class IdentityPlanKit:
         # Build prefixes with optional global api_prefix
         api_prefix = self._config.api_prefix.rstrip("/")
         auth_prefix = f"{api_prefix}{self._config.auth_prefix}"
+        plans_prefix = f"{api_prefix}/plans"
         health_prefix = f"{api_prefix}/health"
         metrics_prefix = f"{api_prefix}{self._config.metrics_path}"
 
@@ -440,6 +471,12 @@ class IdentityPlanKit:
         app.include_router(
             self.auth_router,
             prefix=auth_prefix,
+        )
+
+        # Add plans router
+        app.include_router(
+            self.plans_router,
+            prefix=plans_prefix,
         )
 
         # Add health check routes
@@ -459,14 +496,16 @@ class IdentityPlanKit:
 
         # Register exception handlers
         if register_error_handlers:
-            register_exception_handlers(app)
+            register_exception_handlers(app, error_formatter=error_formatter)
 
         logger.info(
             "identity_plan_kit_setup_complete",
             api_prefix=api_prefix or "(none)",
             auth_prefix=auth_prefix,
+            plans_prefix=plans_prefix,
             health_prefix=health_prefix if include_health_routes else None,
             error_handlers=register_error_handlers,
+            error_formatter=type(error_formatter).__name__ if error_formatter else "DefaultErrorFormatter",
             request_id_middleware=include_request_id,
             metrics_enabled=self._metrics_manager is not None,
             metrics_prefix=metrics_prefix if self._metrics_manager else None,
@@ -566,6 +605,10 @@ __all__ = [
     "DatabaseManager",
     "IdentityPlanKit",
     "LockoutConfig",
+    # Error formatters
+    "DefaultErrorFormatter",
+    "ErrorFormatter",
+    "RFC7807ErrorFormatter",
     # Metrics (optional)
     "MetricsManager",
     "StateStoreManager",

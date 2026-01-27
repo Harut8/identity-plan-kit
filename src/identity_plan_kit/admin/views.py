@@ -111,11 +111,45 @@ class AdminValidationError(Exception):
 
 class BaseAdminView(ModelView):
     """
-    Base admin view with common error handling for all models.
+    Base admin view with common error handling and permission checking.
 
-    Catches IntegrityErrors during create/update/delete operations
-    and converts them to user-friendly error messages.
+    Features:
+    - Catches IntegrityErrors during create/update/delete operations
+      and converts them to user-friendly error messages.
+    - Enforces role-based permissions:
+      - Superadmin: Full access (create, edit, delete)
+      - Admin: View-only access
+
+    The permission checking uses the AdminAuthBackend from the request's
+    app state when available.
     """
+
+    def _get_auth_backend(self, request: Request) -> Any | None:
+        """Get the authentication backend from request."""
+        # Try to get from admin's authentication_backend
+        if hasattr(request, "app") and hasattr(request.app, "state"):
+            admin_auth = getattr(request.app.state, "_admin_auth_backend", None)
+            if admin_auth:
+                return admin_auth
+        return None
+
+    def _is_superadmin(self, request: Request) -> bool:
+        """Check if current user is superadmin."""
+        auth_backend = self._get_auth_backend(request)
+        if auth_backend and hasattr(auth_backend, "is_superadmin"):
+            return auth_backend.is_superadmin(request)
+        # If no auth backend, allow all (backwards compatibility)
+        return True
+
+    def is_action_allowed(self, name: str) -> bool:
+        """
+        Check if action is allowed.
+
+        Note: This is called without request context, so we use class-level
+        can_* attributes. The actual permission check happens in the
+        action methods themselves.
+        """
+        return super().is_action_allowed(name)
 
     async def on_model_change(
         self, data: dict[str, Any], model: Any, is_created: bool, request: Request
@@ -123,21 +157,27 @@ class BaseAdminView(ModelView):
         """Called before model is saved. Override for custom validation."""
 
     async def insert_model(self, request: Request, data: dict[str, Any]) -> Any:
-        """Insert a new model instance with error handling."""
+        """Insert a new model instance with error handling and permission check."""
+        if not self._is_superadmin(request):
+            raise AdminValidationError("Permission denied: Only superadmin can create records.")
         try:
             return await super().insert_model(request, data)
         except IntegrityError as exc:
             raise AdminValidationError(_parse_integrity_error(exc)) from exc
 
     async def update_model(self, request: Request, pk: Any, data: dict[str, Any]) -> Any:
-        """Update an existing model instance with error handling."""
+        """Update an existing model instance with error handling and permission check."""
+        if not self._is_superadmin(request):
+            raise AdminValidationError("Permission denied: Only superadmin can edit records.")
         try:
             return await super().update_model(request, pk, data)
         except IntegrityError as exc:
             raise AdminValidationError(_parse_integrity_error(exc)) from exc
 
     async def delete_model(self, request: Request, pk: Any) -> None:
-        """Delete a model instance with error handling."""
+        """Delete a model instance with error handling and permission check."""
+        if not self._is_superadmin(request):
+            raise AdminValidationError("Permission denied: Only superadmin can delete records.")
         try:
             return await super().delete_model(request, pk)
         except IntegrityError as exc:
@@ -787,25 +827,31 @@ def setup_admin(
         engine: SQLAlchemy async engine
         title: Admin panel title
         base_url: Base URL for admin panel
-        authentication_backend: Optional authentication backend for admin access
+        authentication_backend: Optional authentication backend for admin access.
+            Use AdminAuthBackend for role-based permissions (superadmin/admin).
         templates_dir: Optional custom templates directory
 
     Returns:
         Configured Admin instance
 
     Example:
-        from identity_plan_kit.admin import setup_admin
+        from identity_plan_kit.admin import setup_admin, AdminAuthBackend
 
-        admin = setup_admin(app, kit.db_manager.engine)
-
-        # Or with custom configuration:
+        # With role-based authentication (recommended):
+        auth_backend = AdminAuthBackend(
+            secret_key=config.secret_key.get_secret_value(),
+            admin_email=config.admin_email,
+            admin_password=config.admin_password.get_secret_value(),
+            session_factory=kit.db_manager.async_session_factory,
+        )
         admin = setup_admin(
             app,
-            engine,
-            title="My Admin Panel",
-            base_url="/dashboard",
-            authentication_backend=my_auth_backend,
+            kit.db_manager.engine,
+            authentication_backend=auth_backend,
         )
+
+        # Without authentication (development only):
+        admin = setup_admin(app, kit.db_manager.engine)
     """
     # SECURITY: Warn if no authentication backend is provided
     if authentication_backend is None:
@@ -832,6 +878,10 @@ def setup_admin(
                 message=warning_msg,
                 base_url=base_url,
             )
+
+    # Store auth backend in app state for permission checking in views
+    if authentication_backend is not None:
+        app.state._admin_auth_backend = authentication_backend
 
     # Build kwargs, only including templates_dir if provided
     admin_kwargs: dict[str, Any] = {

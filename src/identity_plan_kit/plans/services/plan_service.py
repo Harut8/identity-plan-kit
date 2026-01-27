@@ -8,10 +8,12 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from identity_plan_kit.config import IdentityPlanKitConfig
 from identity_plan_kit.plans.cache.plan_cache import PlanCache
-from identity_plan_kit.plans.domain.entities import Plan, UserPlan
+from identity_plan_kit.plans.domain.entities import Feature, Plan, UserPlan
 from identity_plan_kit.plans.domain.exceptions import (
     FeatureNotAvailableError,
     FeatureNotFoundError,
+    InvalidCustomLimitsError,
+    InvalidPlanDatesError,
     PlanExpiredError,
     PlanNotFoundError,
     QuotaExceededError,
@@ -292,6 +294,58 @@ class PlanService:
     # Plan Management Methods (for webhook/payment integration)
     # =========================================================================
 
+    def _validate_plan_dates(
+        self,
+        started_at: date | None,
+        ends_at: date | None,
+    ) -> None:
+        """
+        Validate plan date range.
+
+        Args:
+            started_at: Plan start date
+            ends_at: Plan end date
+
+        Raises:
+            InvalidPlanDatesError: If dates are invalid
+        """
+        if started_at is not None and ends_at is not None:
+            if ends_at < started_at:
+                raise InvalidPlanDatesError(
+                    message=f"ends_at ({ends_at}) must be after started_at ({started_at})",
+                    started_at=started_at,
+                    ends_at=ends_at,
+                )
+
+    def _validate_custom_limits(
+        self,
+        custom_limits: dict[str, Any] | None,
+    ) -> None:
+        """
+        Validate custom limits values.
+
+        Args:
+            custom_limits: Custom limits to validate
+
+        Raises:
+            InvalidCustomLimitsError: If any limit value is invalid
+        """
+        if custom_limits is None:
+            return
+
+        invalid_keys: list[str] = []
+        for key, value in custom_limits.items():
+            if not isinstance(value, int):
+                invalid_keys.append(key)
+            elif value < -1:  # -1 is valid (unlimited)
+                invalid_keys.append(key)
+
+        if invalid_keys:
+            raise InvalidCustomLimitsError(
+                message=f"Custom limits must be integers >= -1. Invalid keys: {invalid_keys}",
+                invalid_keys=invalid_keys,
+            )
+
     async def assign_plan(
         self,
         user_id: UUID,
@@ -322,6 +376,8 @@ class PlanService:
 
         Raises:
             PlanNotFoundError: If plan_code doesn't exist
+            InvalidPlanDatesError: If date range is invalid
+            InvalidCustomLimitsError: If custom_limits values are invalid
 
         Example:
             # Stripe webhook: subscription created
@@ -331,6 +387,10 @@ class PlanService:
                 ends_at=datetime.fromisoformat(event.current_period_end).date(),
             )
         """
+        # Validate inputs before hitting database
+        self._validate_plan_dates(started_at, ends_at)
+        self._validate_custom_limits(custom_limits)
+
         async with self._create_uow(session=session) as uow:
             # Verify plan exists
             plan = await uow.plans.get_plan_by_code(plan_code)
@@ -478,6 +538,7 @@ class PlanService:
 
         Raises:
             UserPlanNotFoundError: If user has no active plan
+            InvalidCustomLimitsError: If custom_limits values are invalid
 
         Example:
             # Give a user extra API calls
@@ -486,6 +547,9 @@ class PlanService:
                 custom_limits={"api_calls": 10000, "ai_generation": 500},
             )
         """
+        # Validate inputs
+        self._validate_custom_limits(custom_limits)
+
         async with self._create_uow(session=session) as uow:
             user_plan = await uow.plans.get_user_active_plan(user_id)
             if user_plan is None:
@@ -644,3 +708,63 @@ class PlanService:
         Call this when plans are modified globally.
         """
         await self._plan_cache.invalidate_all()
+
+    # =========================================================================
+    # Plan Listing Methods (for public display)
+    # =========================================================================
+
+    async def get_all_plans(
+        self,
+        session: AsyncSession | None = None,
+    ) -> list[Plan]:
+        """
+        Get all plans with their features and limits.
+
+        This is an optimized method that loads all plans with their
+        nested relationships in a minimal number of queries.
+
+        Plans are cached individually after being fetched for subsequent
+        single-plan lookups.
+
+        Args:
+            session: Optional external session for transaction participation
+
+        Returns:
+            List of all Plan entities with permissions and limits
+        """
+        async with self._create_uow(session=session) as uow:
+            plans = await uow.plans.get_all_plans()
+
+            # Cache each plan for future single-plan lookups
+            for plan in plans:
+                await self._plan_cache.set(plan.code, plan)
+
+            logger.debug(
+                "all_plans_loaded",
+                count=len(plans),
+            )
+
+            return plans
+
+    async def get_all_features(
+        self,
+        session: AsyncSession | None = None,
+    ) -> list[Feature]:
+        """
+        Get all features.
+
+        Args:
+            session: Optional external session for transaction participation
+
+        Returns:
+            List of all Feature entities
+        """
+        async with self._create_uow(session=session) as uow:
+            features = await uow.plans.get_all_features()
+
+            logger.debug(
+                "all_features_loaded",
+                count=len(features),
+            )
+
+            return features

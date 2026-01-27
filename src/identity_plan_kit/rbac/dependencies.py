@@ -113,15 +113,17 @@ def requires_any_permission(*permission_codes: str) -> Callable[..., Any]:
         kit = request.app.state.identity_plan_kit
         rbac_service = kit.rbac_service
 
-        permissions = await rbac_service.get_user_permissions(
-            user_id=user.id,
-            role_id=user.role_id,
-        )
+        for code in permission_codes:
+            if await rbac_service.check_permission(
+                user_id=user.id,
+                role_id=user.role_id,
+                permission_code=code,
+            ):
+                return
 
-        if not any(p in permissions for p in permission_codes):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail=f"Required one of: {', '.join(permission_codes)}",
-            )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Required one of: {', '.join(permission_codes)}",
+        )
 
     return Depends(dependency)

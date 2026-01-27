@@ -1,6 +1,7 @@
 """Centralized exception handlers for FastAPI."""
 
 import os
+import re
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import HTTPException, RequestValidationError
@@ -24,6 +25,11 @@ from identity_plan_kit.rbac.domain.exceptions import (
     PermissionDeniedError,
     RoleNotFoundError,
 )
+from identity_plan_kit.shared.error_formatter import (
+    ErrorFormatter,
+    get_error_formatter,
+    set_error_formatter,
+)
 from identity_plan_kit.shared.exceptions import (
     BaseError,
 )
@@ -31,35 +37,97 @@ from identity_plan_kit.shared.logging import get_logger
 
 logger = get_logger(__name__)
 
+# Compiled regex patterns for sensitive data sanitization
+# These patterns detect common credential/secret formats in error messages
+_SENSITIVE_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    # Key-value patterns (password=xxx, api_key: xxx, etc.)
+    (re.compile(r"(password|passwd|pwd)[=:]\s*['\"]?[^'\"\s;,}{]+", re.IGNORECASE), r"\1=***"),
+    (re.compile(r"(token|access_token|refresh_token|api_token)[=:]\s*['\"]?[^'\"\s;,}{]+", re.IGNORECASE), r"\1=***"),
+    (re.compile(r"(secret|client_secret|app_secret)[=:]\s*['\"]?[^'\"\s;,}{]+", re.IGNORECASE), r"\1=***"),
+    (re.compile(r"(api_key|apikey|api-key)[=:]\s*['\"]?[^'\"\s;,}{]+", re.IGNORECASE), r"\1=***"),
+    (re.compile(r"(auth|authorization)[=:]\s*['\"]?[^'\"\s;,}{]+", re.IGNORECASE), r"\1=***"),
+    (re.compile(r"(private_key|private-key)[=:]\s*['\"]?[^'\"\s;,}{]+", re.IGNORECASE), r"\1=***"),
+
+    # Bearer tokens (JWT format)
+    (re.compile(r"Bearer\s+[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+", re.IGNORECASE), "Bearer ***"),
+
+    # Database connection strings (postgres://user:pass@host, mysql://user:pass@host, etc.)
+    (re.compile(r"(postgres|postgresql|mysql|mongodb|redis|amqp|rabbitmq)://[^:]+:[^@]+@", re.IGNORECASE), r"\1://***:***@"),
+
+    # Generic connection strings with credentials
+    (re.compile(r"://([^:]+):([^@]+)@"), "://***:***@"),
+
+    # AWS credentials
+    (re.compile(r"(AKIA|ABIA|ACCA|ASIA)[A-Z0-9]{16}", re.IGNORECASE), "***AWS_KEY***"),
+    (re.compile(r"(aws_secret_access_key|aws_access_key_id)[=:]\s*['\"]?[^'\"\s;,}{]+", re.IGNORECASE), r"\1=***"),
+
+    # Generic API keys (long alphanumeric strings that look like keys)
+    (re.compile(r"(sk_live_|sk_test_|pk_live_|pk_test_)[A-Za-z0-9]{20,}"), "***STRIPE_KEY***"),
+
+    # Email addresses in error context (partial masking)
+    (re.compile(r"([a-zA-Z0-9_.+-]+)@([a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+)"), r"\1[at]\2"),
+
+    # IP addresses (partial masking for privacy)
+    (re.compile(r"\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b"), r"\1.\2.***.***"),
+
+    # Base64-encoded secrets (long base64 strings in key contexts)
+    (re.compile(r"(key|secret|token|credential)[=:]\s*['\"]?[A-Za-z0-9+/]{40,}={0,2}['\"]?", re.IGNORECASE), r"\1=***BASE64***"),
+]
+
+
+def _sanitize_sensitive_data(message: str) -> str:
+    """
+    Sanitize potentially sensitive data from exception messages.
+
+    This function applies multiple regex patterns to detect and mask:
+    - Passwords and secrets in key=value format
+    - Bearer tokens (JWT)
+    - Database connection strings with credentials
+    - AWS access keys
+    - Stripe API keys
+    - Email addresses (partial masking)
+    - IP addresses (partial masking)
+    - Base64-encoded credentials
+
+    Args:
+        message: The exception message to sanitize
+
+    Returns:
+        Sanitized message with sensitive data masked
+    """
+    for pattern, replacement in _SENSITIVE_PATTERNS:
+        message = pattern.sub(replacement, message)
+    return message
+
 
 def create_error_response(
+    request: Request,
     status_code: int,
     code: str,
     message: str,
     details: dict | None = None,
 ) -> JSONResponse:
     """
-    Create a standardized error response.
+    Create an error response using the configured error formatter.
 
     Args:
+        request: The FastAPI request object
         status_code: HTTP status code
         code: Error code (e.g., "AUTH_ERROR")
         message: Human-readable error message
         details: Additional error details
 
     Returns:
-        JSONResponse with error body
+        JSONResponse with formatted error body
     """
-    content = {
-        "error": {
-            "code": code,
-            "message": message,
-        }
-    }
-    if details:
-        content["error"]["details"] = details
-
-    return JSONResponse(status_code=status_code, content=content)
+    formatter = get_error_formatter()
+    return formatter.create_response(
+        request=request,
+        status_code=status_code,
+        code=code,
+        message=message,
+        details=details,
+    )
 
 
 async def base_error_handler(request: Request, exc: BaseError) -> JSONResponse:
@@ -71,6 +139,7 @@ async def base_error_handler(request: Request, exc: BaseError) -> JSONResponse:
         path=request.url.path,
     )
     return create_error_response(
+        request=request,
         status_code=exc.status_code,
         code=exc.code,
         message=exc.message,
@@ -86,6 +155,7 @@ async def auth_error_handler(request: Request, exc: AuthError) -> JSONResponse:
         path=request.url.path,
     )
     return create_error_response(
+        request=request,
         status_code=401,
         code=exc.code,
         message=exc.message,
@@ -93,36 +163,40 @@ async def auth_error_handler(request: Request, exc: AuthError) -> JSONResponse:
     )
 
 
-async def token_expired_handler(request: Request, exc: TokenExpiredError) -> JSONResponse:  # noqa: ARG001
+async def token_expired_handler(request: Request, exc: TokenExpiredError) -> JSONResponse:
     """Handle expired token errors."""
     return create_error_response(
+        request=request,
         status_code=401,
         code=exc.code,
         message="Your session has expired. Please log in again.",
     )
 
 
-async def token_invalid_handler(request: Request, exc: TokenInvalidError) -> JSONResponse:  # noqa: ARG001
+async def token_invalid_handler(request: Request, exc: TokenInvalidError) -> JSONResponse:
     """Handle invalid token errors."""
     return create_error_response(
+        request=request,
         status_code=401,
         code=exc.code,
         message="Invalid authentication token.",
     )
 
 
-async def user_inactive_handler(request: Request, exc: UserInactiveError) -> JSONResponse:  # noqa: ARG001
+async def user_inactive_handler(request: Request, exc: UserInactiveError) -> JSONResponse:
     """Handle inactive user errors."""
     return create_error_response(
+        request=request,
         status_code=403,
         code=exc.code,
         message="Your account has been deactivated.",
     )
 
 
-async def user_not_found_handler(request: Request, exc: UserNotFoundError) -> JSONResponse:  # noqa: ARG001
+async def user_not_found_handler(request: Request, exc: UserNotFoundError) -> JSONResponse:
     """Handle user not found errors."""
     return create_error_response(
+        request=request,
         status_code=404,
         code=exc.code,
         message="User not found.",
@@ -137,6 +211,7 @@ async def permission_denied_handler(request: Request, exc: PermissionDeniedError
         path=request.url.path,
     )
     return create_error_response(
+        request=request,
         status_code=403,
         code=exc.code,
         message=exc.message,
@@ -144,9 +219,10 @@ async def permission_denied_handler(request: Request, exc: PermissionDeniedError
     )
 
 
-async def role_not_found_handler(request: Request, exc: RoleNotFoundError) -> JSONResponse:  # noqa: ARG001
+async def role_not_found_handler(request: Request, exc: RoleNotFoundError) -> JSONResponse:
     """Handle role not found errors."""
     return create_error_response(
+        request=request,
         status_code=404,
         code=exc.code,
         message=exc.message,
@@ -161,6 +237,7 @@ async def quota_exceeded_handler(request: Request, exc: QuotaExceededError) -> J
         path=request.url.path,
     )
     return create_error_response(
+        request=request,
         status_code=429,
         code=exc.code,
         message=exc.message,
@@ -173,9 +250,10 @@ async def quota_exceeded_handler(request: Request, exc: QuotaExceededError) -> J
     )
 
 
-async def plan_expired_handler(request: Request, exc: PlanExpiredError) -> JSONResponse:  # noqa: ARG001
+async def plan_expired_handler(request: Request, exc: PlanExpiredError) -> JSONResponse:
     """Handle plan expired errors."""
     return create_error_response(
+        request=request,
         status_code=403,
         code=exc.code,
         message="Your subscription plan has expired.",
@@ -183,11 +261,12 @@ async def plan_expired_handler(request: Request, exc: PlanExpiredError) -> JSONR
 
 
 async def feature_not_available_handler(
-    request: Request,  # noqa: ARG001
+    request: Request,
     exc: FeatureNotAvailableError,
 ) -> JSONResponse:
     """Handle feature not available errors."""
     return create_error_response(
+        request=request,
         status_code=403,
         code=exc.code,
         message=exc.message,
@@ -198,18 +277,20 @@ async def feature_not_available_handler(
     )
 
 
-async def user_plan_not_found_handler(request: Request, exc: UserPlanNotFoundError) -> JSONResponse:  # noqa: ARG001
+async def user_plan_not_found_handler(request: Request, exc: UserPlanNotFoundError) -> JSONResponse:
     """Handle user plan not found errors."""
     return create_error_response(
+        request=request,
         status_code=404,
         code=exc.code,
         message="No active subscription plan found.",
     )
 
 
-async def plan_not_found_handler(request: Request, exc: PlanNotFoundError) -> JSONResponse:  # noqa: ARG001
+async def plan_not_found_handler(request: Request, exc: PlanNotFoundError) -> JSONResponse:
     """Handle plan not found errors."""
     return create_error_response(
+        request=request,
         status_code=404,
         code=exc.code,
         message=exc.message,
@@ -255,6 +336,7 @@ async def http_exception_handler(request: Request, exc: HTTPException) -> JSONRe
         details = {k: v for k, v in exc.detail.items() if k != "message"}
 
     return create_error_response(
+        request=request,
         status_code=exc.status_code,
         code=error_code,
         message=message,
@@ -314,6 +396,7 @@ async def validation_exception_handler(
         summary = f"Validation failed for {len(errors)} field(s)"
 
     return create_error_response(
+        request=request,
         status_code=422,
         code="VALIDATION_ERROR",
         message=summary,
@@ -344,18 +427,7 @@ async def generic_exception_handler(request: Request, exc: Exception) -> JSONRes
     if environment == "development":
         # SECURITY FIX: Sanitize exception message to avoid leaking sensitive data
         exc_message = str(exc)
-        # Patterns that may contain sensitive data
-        sensitive_patterns = [
-            (r"password[=:]\s*['\"]?[^'\";\s]+", "password=***"),
-            (r"token[=:]\s*['\"]?[^'\";\s]+", "token=***"),
-            (r"secret[=:]\s*['\"]?[^'\";\s]+", "secret=***"),
-            (r"key[=:]\s*['\"]?[^'\";\s]+", "key=***"),
-            (r"Bearer\s+[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+", "Bearer ***"),
-        ]
-        import re  # noqa: PLC0415
-
-        for pattern, replacement in sensitive_patterns:
-            exc_message = re.sub(pattern, replacement, exc_message, flags=re.IGNORECASE)
+        exc_message = _sanitize_sensitive_data(exc_message)
 
         details = {
             "type": type(exc).__name__,
@@ -365,6 +437,7 @@ async def generic_exception_handler(request: Request, exc: Exception) -> JSONRes
         details = None
 
     return create_error_response(
+        request=request,
         status_code=500,
         code="INTERNAL_ERROR",
         message="An unexpected error occurred. Please try again later.",
@@ -372,19 +445,36 @@ async def generic_exception_handler(request: Request, exc: Exception) -> JSONRes
     )
 
 
-def register_exception_handlers(app: FastAPI) -> None:
+def register_exception_handlers(
+    app: FastAPI,
+    error_formatter: ErrorFormatter | None = None,
+) -> None:
     """
     Register all exception handlers with a FastAPI application.
 
     Args:
         app: FastAPI application instance
+        error_formatter: Optional custom error formatter. If provided,
+            all error responses will use this formatter's format.
 
     Usage:
         ```python
         app = FastAPI()
         register_exception_handlers(app)
         ```
+
+    Usage with custom formatter:
+        ```python
+        from identity_plan_kit.shared.error_formatter import RFC7807ErrorFormatter
+
+        app = FastAPI()
+        formatter = RFC7807ErrorFormatter(base_uri="https://api.example.com/errors")
+        register_exception_handlers(app, error_formatter=formatter)
+        ```
     """
+    # Set the global formatter if provided
+    if error_formatter is not None:
+        set_error_formatter(error_formatter)
     # Auth errors
     app.add_exception_handler(TokenExpiredError, token_expired_handler)
     app.add_exception_handler(TokenInvalidError, token_invalid_handler)

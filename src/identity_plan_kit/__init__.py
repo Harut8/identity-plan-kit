@@ -71,6 +71,11 @@ from identity_plan_kit.migrations import (
 from identity_plan_kit.plans.dto.usage import UsageInfo
 from identity_plan_kit.shared.audit import AuditAction, AuditEvent, log_audit_event
 from identity_plan_kit.shared.database import DatabaseManager
+from identity_plan_kit.shared.error_formatter import (
+    DefaultErrorFormatter,
+    ErrorFormatter,
+    RFC7807ErrorFormatter,
+)
 from identity_plan_kit.shared.exception_handlers import register_exception_handlers
 from identity_plan_kit.shared.lockout import AccountLockedError, LockoutConfig
 from identity_plan_kit.shared.metrics import (
@@ -97,7 +102,10 @@ __all__ = [
     "CurrentUser",
     # Manager classes
     "DatabaseManager",
+    # Error formatters
+    "DefaultErrorFormatter",
     "Environment",
+    "ErrorFormatter",
     # Core
     "IdentityPlanKit",
     "IdentityPlanKitConfig",
@@ -107,6 +115,8 @@ __all__ = [
     # Metrics (optional - requires prometheus-client)
     "MetricsManager",
     "OptionalUser",
+    # RFC 7807 error formatter
+    "RFC7807ErrorFormatter",
     "StateStoreManager",
     "TimestampMixin",
     "UUIDPrimaryKeyMixin",

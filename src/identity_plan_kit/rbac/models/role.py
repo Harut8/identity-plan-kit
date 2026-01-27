@@ -1,10 +1,15 @@
 """Role SQLAlchemy model."""
 
+from typing import TYPE_CHECKING
+
 from sqlalchemy import String
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from identity_plan_kit.shared.database import Base
 from identity_plan_kit.shared.models import UUIDPrimaryKeyMixin
+
+if TYPE_CHECKING:
+    from identity_plan_kit.rbac.models.role_permission import RolePermissionModel
 
 
 class RoleModel(Base, UUIDPrimaryKeyMixin):
@@ -39,7 +44,3 @@ class RoleModel(Base, UUIDPrimaryKeyMixin):
 
     def __repr__(self) -> str:
         return f"<Role {self.code}>"
-
-
-# Import for type hints
-from identity_plan_kit.rbac.models.role_permission import RolePermissionModel  # noqa: E402

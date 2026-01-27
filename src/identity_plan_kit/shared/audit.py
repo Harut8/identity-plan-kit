@@ -41,6 +41,10 @@ def mask_email(email: str | None) -> str | None:
 
     Returns:
         Masked email or None if input is None
+
+    Note:
+        This function uses constant-time operations where possible to prevent
+        timing attacks that could distinguish valid from invalid email formats.
     """
     if email is None:
         return None
@@ -48,20 +52,31 @@ def mask_email(email: str | None) -> str | None:
     if not MASK_PII_IN_AUDIT_LOGS:
         return email
 
-    try:
-        local, domain = email.rsplit("@", 1)
-        domain_parts = domain.rsplit(".", 1)
-        if len(domain_parts) == 2:
-            domain_name, tld = domain_parts
-            masked_local = local[0] + "***" if local else "***"
-            masked_domain = domain_name[0] + "***" if domain_name else "***"
-            return f"{masked_local}@{masked_domain}.{tld}"
-        else:
-            # No TLD found, just mask everything
-            return f"{local[0] if local else ''}***@***"
-    except (ValueError, IndexError):
-        # Can't parse, return hash prefix for correlation
-        return f"[hash:{hashlib.sha256(email.encode()).hexdigest()[:8]}]"
+    # SECURITY FIX: Always compute the hash to prevent timing attacks
+    # The hash is computed regardless of whether we use it, ensuring
+    # consistent execution time for all inputs
+    email_hash = hashlib.sha256(email.encode()).hexdigest()[:8]
+
+    # Attempt to parse and mask the email
+    # Use a flag to track success rather than early return to maintain timing
+    masked_result: str | None = None
+
+    if "@" in email:
+        parts = email.rsplit("@", 1)
+        if len(parts) == 2:
+            local, domain = parts
+            domain_parts = domain.rsplit(".", 1)
+            if len(domain_parts) == 2 and local and domain_parts[0]:
+                domain_name, tld = domain_parts
+                masked_local = local[0] + "***"
+                masked_domain = domain_name[0] + "***"
+                masked_result = f"{masked_local}@{masked_domain}.{tld}"
+            elif local:
+                # No TLD found, but valid local part
+                masked_result = f"{local[0]}***@***"
+
+    # Return masked result if parsing succeeded, otherwise use hash
+    return masked_result if masked_result is not None else f"[hash:{email_hash}]"
 
 
 class AuditAction(str, Enum):

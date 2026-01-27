@@ -101,15 +101,12 @@ class RBACService:
         """
         Get all permissions for a user.
 
-        Combines role permissions with any plan-based permissions.
-        Results are cached for performance.
-
         Args:
             user_id: User UUID
             role_id: User's role UUID
 
         Returns:
-            Set of permission codes
+            Set of permission codes (cached for performance)
         """
         # Check cache first
         cached = await self._cache.get(user_id)

@@ -1,5 +1,8 @@
 """PlanLimit SQLAlchemy model."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
 from uuid import UUID
 
 from sqlalchemy import BigInteger, ForeignKey, String, UniqueConstraint
@@ -7,6 +10,10 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from identity_plan_kit.shared.database import Base
 from identity_plan_kit.shared.models import UUIDPrimaryKeyMixin
+
+if TYPE_CHECKING:
+    from identity_plan_kit.plans.models.feature import FeatureModel
+    from identity_plan_kit.plans.models.plan import PlanModel
 
 
 class PlanLimitModel(Base, UUIDPrimaryKeyMixin):
@@ -54,8 +61,3 @@ class PlanLimitModel(Base, UUIDPrimaryKeyMixin):
         return (
             f"<PlanLimit plan={self.plan_id} feature={self.feature_id} limit={self.feature_limit}>"
         )
-
-
-# Import for type hints
-from identity_plan_kit.plans.models.feature import FeatureModel  # noqa: E402
-from identity_plan_kit.plans.models.plan import PlanModel  # noqa: E402

@@ -7,10 +7,14 @@ from uuid import UUID
 from sqlalchemy import and_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from identity_plan_kit.plans.domain.entities import FeatureUsage, PeriodType
 from identity_plan_kit.plans.models.feature_usage import FeatureUsageModel
+from identity_plan_kit.shared.logging import get_logger
 from identity_plan_kit.shared.uuid7 import uuid7
+
+logger = get_logger(__name__)
 
 # Default lifetime period boundaries (can be overridden via config)
 DEFAULT_LIFETIME_START_YEAR = 2000
@@ -194,7 +198,7 @@ class UsageRepository:
         today = date.today()
         stmt = (
             select(FeatureUsageModel)
-            .options()
+            .options(selectinload(FeatureUsageModel.feature))
             .where(
                 FeatureUsageModel.user_plan_id == user_plan_id,
                 FeatureUsageModel.start_period <= today,
@@ -287,12 +291,27 @@ class UsageRepository:
         )
 
     def _to_entity(self, model: FeatureUsageModel) -> FeatureUsage:
-        """Convert model to entity."""
+        """
+        Convert model to entity.
+
+        Note: This method expects the feature relationship to be loaded.
+        """
+        if model.feature is None:
+            logger.error(
+                "feature_usage_missing_feature_relationship",
+                feature_usage_id=str(model.id),
+                feature_id=str(model.feature_id),
+            )
+            raise RuntimeError(
+                f"FeatureUsage {model.id} has no feature loaded. "
+                "Ensure selectinload(FeatureUsageModel.feature) is used in the query."
+            )
+
         return FeatureUsage(
             id=model.id,
             user_plan_id=model.user_plan_id,
             feature_id=model.feature_id,
-            feature_code=model.feature.code if model.feature else "",
+            feature_code=model.feature.code,
             usage=model.feature_usage,
             start_period=model.start_period,
             end_period=model.end_period,
