@@ -142,8 +142,19 @@ class BaseAdminView(ModelView):
         """Check if current user is superadmin."""
         auth_backend = self._get_auth_backend(request)
         if auth_backend and hasattr(auth_backend, "is_superadmin"):
-            return auth_backend.is_superadmin(request)
+            result = auth_backend.is_superadmin(request)
+            logger.debug(
+                "_is_superadmin_check",
+                auth_backend_found=True,
+                is_superadmin=result,
+                admin_role=request.session.get("admin_role"),
+            )
+            return result
         # If no auth backend, allow all (backwards compatibility)
+        logger.warning(
+            "_is_superadmin_no_auth_backend",
+            message="No auth backend found, allowing access (backwards compatibility)",
+        )
         return True
 
     def is_accessible(self, request: Request) -> bool:
@@ -161,9 +172,22 @@ class BaseAdminView(ModelView):
             action in path for action in ["/edit/", "/create", "/delete"]
         )
 
+        logger.debug(
+            "is_accessible_check",
+            path=path,
+            is_modifying_action=is_modifying_action,
+            is_superadmin=self._is_superadmin(request),
+        )
+
         if is_modifying_action:
             # Only superadmin can access modifying actions
-            return self._is_superadmin(request)
+            result = self._is_superadmin(request)
+            logger.info(
+                "is_accessible_modifying_action",
+                path=path,
+                allowed=result,
+            )
+            return result
 
         # Allow all authenticated admins to view list and details
         return True
