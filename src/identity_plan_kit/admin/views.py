@@ -134,8 +134,21 @@ class BaseAdminView(ModelView):
         # Try to get from admin's authentication_backend
         if hasattr(request, "app") and hasattr(request.app, "state"):
             admin_auth = getattr(request.app.state, "_admin_auth_backend", None)
+            logger.debug(
+                "_get_auth_backend_check",
+                has_app=True,
+                has_state=True,
+                admin_auth_found=admin_auth is not None,
+                state_attrs=list(vars(request.app.state).keys()) if hasattr(request.app.state, "__dict__") else "no __dict__",
+            )
             if admin_auth:
                 return admin_auth
+        else:
+            logger.debug(
+                "_get_auth_backend_check",
+                has_app=hasattr(request, "app"),
+                has_state=hasattr(request, "app") and hasattr(request.app, "state"),
+            )
         return None
 
     def _is_superadmin(self, request: Request) -> bool:
