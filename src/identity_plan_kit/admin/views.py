@@ -121,7 +121,8 @@ class BaseAdminView(ModelView):
       - Admin: View-only access
 
     The permission checking uses the AdminAuthBackend from the request's
-    app state when available.
+    app state when available. Permissions are dynamically set in is_accessible()
+    based on the user's role stored in session.
     """
 
     def _get_auth_backend(self, request: Request) -> Any | None:
@@ -141,15 +142,28 @@ class BaseAdminView(ModelView):
         # If no auth backend, allow all (backwards compatibility)
         return True
 
-    def is_action_allowed(self, name: str) -> bool:
+    def is_accessible(self, request: Request) -> bool:
         """
-        Check if action is allowed.
+        Check if user can access this view and set dynamic permissions.
 
-        Note: This is called without request context, so we use class-level
-        can_* attributes. The actual permission check happens in the
-        action methods themselves.
+        This method dynamically sets can_create, can_edit, can_delete
+        based on the user's role:
+        - Superadmin (env var admin): Full permissions
+        - Admin (DB admin): View-only (no create/edit/delete buttons shown)
+
+        This approach follows Flask-Admin best practices for role-based
+        permission control.
         """
-        return super().is_action_allowed(name)
+        is_superadmin = self._is_superadmin(request)
+
+        # Dynamically set permissions based on role
+        # Superadmin gets full access, admin gets view-only
+        self.can_create = is_superadmin
+        self.can_edit = is_superadmin
+        self.can_delete = is_superadmin
+
+        # Everyone who is authenticated can access (view)
+        return True
 
     async def on_model_change(
         self, data: dict[str, Any], model: Any, is_created: bool, request: Request

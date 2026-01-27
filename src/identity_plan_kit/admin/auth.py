@@ -166,8 +166,13 @@ class AdminAuthBackend(AuthenticationBackend):
             return False
 
         # Use constant-time comparison for security
-        email_match = secrets.compare_digest(email.lower(), self._admin_email.lower())
-        password_match = secrets.compare_digest(password, self._admin_password)
+        # Encode to bytes to handle non-ASCII characters
+        email_match = secrets.compare_digest(
+            email.lower().encode("utf-8"), self._admin_email.lower().encode("utf-8")
+        )
+        password_match = secrets.compare_digest(
+            password.encode("utf-8"), self._admin_password.encode("utf-8")
+        )
 
         return email_match and password_match
 
