@@ -965,13 +965,9 @@ def setup_admin(
             )
 
     # Store auth backend in app state for permission checking in views
+    # Note: We'll also store it on the Admin's internal Starlette app after creation
     if authentication_backend is not None:
         app.state._admin_auth_backend = authentication_backend
-        logger.info(
-            "setup_admin_auth_backend_stored",
-            backend_type=type(authentication_backend).__name__,
-            app_type=type(app).__name__,
-        )
 
     # Use bundled templates for role-based permission UI if no custom templates_dir provided.
     # These templates check is_superadmin_user(request) to hide edit/delete buttons for non-superadmin.
@@ -990,6 +986,12 @@ def setup_admin(
         admin_kwargs["authentication_backend"] = authentication_backend
 
     admin = Admin(**admin_kwargs)
+
+    # Store auth backend on the Admin's internal Starlette app for permission checking.
+    # SQLAdmin creates an internal Starlette app (admin.admin) that handles /admin/* requests.
+    # When views call request.app, they get this internal app, not the FastAPI app.
+    if authentication_backend is not None:
+        admin.admin.state._admin_auth_backend = authentication_backend
 
     # Add Jinja2 global function for role-based permission checking in templates.
     # This is thread-safe because it checks request.session on each call,
