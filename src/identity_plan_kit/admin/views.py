@@ -16,7 +16,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from sqladmin import Admin, ModelView
-from starlette.responses import RedirectResponse
 
 from identity_plan_kit.shared.logging import get_logger
 
@@ -147,33 +146,27 @@ class BaseAdminView(ModelView):
         # If no auth backend, allow all (backwards compatibility)
         return True
 
-    async def edit(self, request: Request) -> Any:
-        """Override edit view to check permissions before rendering form."""
-        if not self._is_superadmin(request):
-            # Redirect to list view with permission denied
-            return RedirectResponse(
-                url=request.url_for("admin:list", identity=self.identity),
-                status_code=302,
-            )
-        return await super().edit(request)
+    def is_accessible(self, request: Request) -> bool:
+        """
+        Check if user can access this view based on role and action.
 
-    async def create(self, request: Request) -> Any:
-        """Override create view to check permissions before rendering form."""
-        if not self._is_superadmin(request):
-            return RedirectResponse(
-                url=request.url_for("admin:list", identity=self.identity),
-                status_code=302,
-            )
-        return await super().create(request)
+        - Superadmin: Full access (list, details, create, edit, delete)
+        - Admin: View-only access (list, details only)
+        """
+        # Get the current path to determine the action
+        path = request.url.path
 
-    async def delete(self, request: Request) -> Any:
-        """Override delete view to check permissions before rendering form."""
-        if not self._is_superadmin(request):
-            return RedirectResponse(
-                url=request.url_for("admin:list", identity=self.identity),
-                status_code=302,
-            )
-        return await super().delete(request)
+        # Check if this is a modifying action (edit, create, delete)
+        is_modifying_action = any(
+            action in path for action in ["/edit/", "/create", "/delete"]
+        )
+
+        if is_modifying_action:
+            # Only superadmin can access modifying actions
+            return self._is_superadmin(request)
+
+        # Allow all authenticated admins to view list and details
+        return True
 
     async def on_model_change(
         self, data: dict[str, Any], model: Any, is_created: bool, request: Request

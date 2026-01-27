@@ -34,6 +34,7 @@ dependencies = [
     "authlib>=1.4.0",
     "python-jose[cryptography]>=3.3.0",
     "passlib[bcrypt]>=1.7.4",
+    "bcrypt>=4.0.0,<5.0.0",  # Pin bcrypt <5 for passlib compatibility
     "uuid-utils>=0.10.0",
     "structlog>=24.0.0",
     "orjson>=3.10.0",
