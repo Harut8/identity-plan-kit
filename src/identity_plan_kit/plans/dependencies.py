@@ -60,16 +60,9 @@ def requires_plan(plan_code: str | None = None) -> Callable[..., Any]:
                     detail=f"Required plan: {plan_code}",
                 )
 
-        except UserPlanNotFoundError:
-            raise HTTPException(
-                status_code=status.HTTP_402_PAYMENT_REQUIRED,
-                detail="No active subscription plan",
-            ) from None
-        except PlanExpiredError:
-            raise HTTPException(
-                status_code=status.HTTP_402_PAYMENT_REQUIRED,
-                detail="Subscription plan has expired",
-            ) from None
+        except (UserPlanNotFoundError, PlanExpiredError):
+            # Let exception handlers process these with proper error codes
+            raise
 
     return Depends(dependency)
 
@@ -156,31 +149,10 @@ def requires_feature(
 
             return usage_info
 
-        except UserPlanNotFoundError:
-            raise HTTPException(
-                status_code=status.HTTP_402_PAYMENT_REQUIRED,
-                detail="No active subscription plan",
-            ) from None
-        except PlanExpiredError:
-            raise HTTPException(
-                status_code=status.HTTP_402_PAYMENT_REQUIRED,
-                detail="Subscription plan has expired",
-            ) from None
-        except FeatureNotAvailableError as e:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail=str(e),
-            ) from None
-        except QuotaExceededError as e:
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail=str(e),
-                headers={
-                    "X-Quota-Limit": str(e.limit),
-                    "X-Quota-Used": str(e.used),
-                    "X-Quota-Remaining": str(e.remaining),
-                },
-            ) from None
+        except (QuotaExceededError, UserPlanNotFoundError, PlanExpiredError, FeatureNotAvailableError):
+            # Let exception handlers process these with proper error codes
+            # Quota headers are added by quota_exceeded_handler
+            raise
 
     return Depends(dependency)
 

@@ -295,7 +295,7 @@ async def quota_exceeded_handler(request: Request, exc: QuotaExceededError) -> J
         feature=exc.feature_code,
         path=request.url.path,
     )
-    return create_error_response(
+    response = create_error_response(
         request=request,
         status_code=429,
         code=exc.code,
@@ -307,6 +307,11 @@ async def quota_exceeded_handler(request: Request, exc: QuotaExceededError) -> J
             "period": exc.period,
         },
     )
+    # Add quota headers for client visibility
+    response.headers["X-Quota-Limit"] = str(exc.limit)
+    response.headers["X-Quota-Used"] = str(exc.used)
+    response.headers["X-Quota-Remaining"] = str(exc.remaining)
+    return response
 
 
 async def plan_expired_handler(request: Request, exc: PlanExpiredError) -> JSONResponse:
