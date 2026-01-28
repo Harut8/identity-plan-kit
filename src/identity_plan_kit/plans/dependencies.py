@@ -86,6 +86,12 @@ def requires_feature(
     This allows endpoints to include usage information in their responses
     without additional database queries.
 
+    **Idempotency Support:**
+
+    When ``consume > 0`` and the request includes an ``X-Idempotency-Key`` header,
+    the quota consumption is idempotent. Duplicate requests with the same key
+    within the configured TTL window return cached results without double-deducting.
+
     Usage:
         @app.post("/api/generate")
         async def generate(
@@ -93,6 +99,7 @@ def requires_feature(
             usage: Annotated[UsageInfo, requires_feature("ai_generation", consume=1)],
         ):
             # usage contains: used, limit, remaining, period
+            # Client can include X-Idempotency-Key header for safe retries
             return {"success": True, "usage": usage_to_dict(usage)}
 
         @app.get("/api/exports")
@@ -121,11 +128,16 @@ def requires_feature(
 
         try:
             if consume > 0:
+                # Extract idempotency key from header for safe retries
+                idempotency_key = request.headers.get("X-Idempotency-Key")
+
                 # Check and consume quota - returns UsageInfo
+                # When idempotency_key provided, duplicate requests return cached result
                 usage_info = await plan_service.check_and_consume_quota(
                     user_id=user.id,
                     feature_code=feature_code,
                     amount=consume,
+                    idempotency_key=idempotency_key,
                 )
             else:
                 # Just check access and get current usage info
@@ -188,10 +200,14 @@ def FeatureUsage(  # noqa: N802 - intentionally PascalCase for type alias conven
             user: CurrentUser,
             usage: FeatureUsage("ai_generation", consume=1),
         ):
+            # Client can include X-Idempotency-Key header for safe retries
             return {"success": True, "remaining": usage.remaining}
 
     This is equivalent to:
         usage: Annotated[UsageInfo, requires_feature("ai_generation", consume=1)]
+
+    **Idempotency:** When ``consume > 0``, the ``X-Idempotency-Key`` request header
+    enables safe retries without double-deducting quota.
 
     Args:
         feature_code: Required feature code
