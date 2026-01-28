@@ -11,7 +11,10 @@ from identity_plan_kit.auth.handlers.oauth_routes import create_auth_router
 from identity_plan_kit.plans.handlers.plan_routes import create_plans_router
 from identity_plan_kit.auth.services.auth_service import AuthService
 from identity_plan_kit.config import IdentityPlanKitConfig
-from identity_plan_kit.plans.services.plan_service import PlanService
+from identity_plan_kit.plans.services.plan_service import (
+    AuthorizationCallback,
+    PlanService,
+)
 from identity_plan_kit.rbac.services.rbac_service import RBACService
 from identity_plan_kit.shared.database import DatabaseManager
 from identity_plan_kit.shared.error_formatter import (
@@ -41,6 +44,7 @@ from identity_plan_kit.shared.state_store import (
     StateStoreManager,
     check_state_store_health,
     close_state_store,
+    get_state_store_manager,
     init_state_store,
 )
 
@@ -122,6 +126,7 @@ class IdentityPlanKit:
         session_factory: async_sessionmaker[AsyncSession] | None = None,
         startup_timeout: float = 30.0,
         shutdown_drain_timeout: float = 30.0,
+        authorization_callback: AuthorizationCallback | None = None,
     ) -> None:
         """
         Initialize IdentityPlanKit.
@@ -134,6 +139,28 @@ class IdentityPlanKit:
             startup_timeout: Timeout for database connection during startup (seconds).
                 Only used when session_factory is not provided.
             shutdown_drain_timeout: Timeout for draining requests during shutdown (seconds)
+            authorization_callback: Optional callback to authorize plan management operations.
+                If provided, the callback will be invoked before assign_plan, cancel_plan,
+                extend_plan, update_plan_limits, and reset_usage operations.
+
+        Example with authorization callback:
+            ```python
+            async def check_authorization(
+                operation: str,
+                target_user_id: UUID,
+                context: dict | None
+            ) -> bool:
+                if context and context.get("is_webhook"):
+                    return True  # Verified webhooks are authorized
+                caller = context.get("caller_user_id") if context else None
+                if context and context.get("is_admin"):
+                    return True  # Admins can modify any user
+                if caller == target_user_id:
+                    return True  # Users can modify their own plans
+                return False
+
+            kit = IdentityPlanKit(config, authorization_callback=check_authorization)
+            ```
 
         Example with external session factory (recommended for existing apps):
             ```python
@@ -152,6 +179,7 @@ class IdentityPlanKit:
         self._external_session_factory = session_factory
         self._startup_timeout = startup_timeout
         self._shutdown_drain_timeout = shutdown_drain_timeout
+        self._authorization_callback = authorization_callback
 
         # Only create DatabaseManager if no external session factory provided
         self._db_manager: DatabaseManager | None = None if session_factory else DatabaseManager()
@@ -325,7 +353,12 @@ class IdentityPlanKit:
         # Initialize services with session factory
         self._auth_service = AuthService(self._config, self._session_factory)
         self._rbac_service = RBACService(self._config, self._session_factory)
-        self._plan_service = PlanService(self._config, self._session_factory)
+        self._plan_service = PlanService(
+            self._config,
+            self._session_factory,
+            state_store_manager=get_state_store_manager(),
+            authorization_callback=self._authorization_callback,
+        )
 
         # Connect service backends (Redis cache, etc.)
         await self._rbac_service.startup()

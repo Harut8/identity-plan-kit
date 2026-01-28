@@ -1,5 +1,6 @@
 """Plan service for subscription and usage management."""
 
+from collections.abc import Awaitable, Callable
 from datetime import date
 from typing import Any
 from uuid import UUID
@@ -14,6 +15,7 @@ from identity_plan_kit.plans.domain.exceptions import (
     FeatureNotFoundError,
     InvalidCustomLimitsError,
     InvalidPlanDatesError,
+    PlanAuthorizationError,
     PlanExpiredError,
     PlanNotFoundError,
     QuotaExceededError,
@@ -23,25 +25,77 @@ from identity_plan_kit.plans.dto.usage import UsageInfo
 from identity_plan_kit.plans.repositories.usage_repo import QuotaExceededInRepoError
 from identity_plan_kit.plans.uow import PlansUnitOfWork
 from identity_plan_kit.shared.logging import get_logger
+from identity_plan_kit.shared.state_store import StateStoreManager
 
 logger = get_logger(__name__)
+
+# Type for authorization callback: (operation, target_user_id, caller_context) -> bool
+AuthorizationCallback = Callable[[str, UUID, dict[str, Any] | None], Awaitable[bool]]
+
+# Prefix for quota idempotency keys in state store
+QUOTA_IDEMPOTENCY_PREFIX = "quota_idem:"
 
 # Default plan cache TTL (5 minutes)
 DEFAULT_PLAN_CACHE_TTL_SECONDS = 300
 
 
 class PlanService:
-    """Service for plan and usage operations."""
+    """Service for plan and usage operations.
+
+    Plan management methods (assign_plan, cancel_plan, extend_plan, update_plan_limits,
+    reset_usage) are **privileged operations** that modify user subscriptions.
+
+    **SECURITY: Authorization Responsibility**
+
+    This library does NOT enforce authorization by default. The calling application
+    MUST verify that the caller is authorized before invoking plan management methods:
+
+    - **Webhook handlers**: Verify webhook signatures (e.g., Stripe signature verification)
+    - **Admin endpoints**: Verify the caller has admin role/permissions
+    - **User endpoints**: Verify the target user_id matches the authenticated user
+
+    You can optionally configure an ``authorization_callback`` to enforce authorization
+    at the library level::
+
+        async def check_authorization(
+            operation: str,
+            target_user_id: UUID,
+            context: dict | None
+        ) -> bool:
+            # operation: "assign_plan", "cancel_plan", etc.
+            # target_user_id: the user being modified
+            # context: optional dict with caller info
+            caller = context.get("caller_user_id") if context else None
+            if caller == target_user_id:
+                return True  # Users can modify their own plans
+            if context.get("is_admin"):
+                return True  # Admins can modify any plan
+            if context.get("is_webhook"):
+                return True  # Verified webhooks are authorized
+            return False
+
+        kit = IdentityPlanKit(
+            config,
+            authorization_callback=check_authorization
+        )
+
+    When a callback is configured, plan management methods will raise
+    ``PlanAuthorizationError`` if the callback returns False.
+    """
 
     def __init__(
         self,
         config: IdentityPlanKitConfig,
         session_factory: async_sessionmaker[AsyncSession],
         plan_cache_ttl_seconds: int = DEFAULT_PLAN_CACHE_TTL_SECONDS,
+        state_store_manager: StateStoreManager | None = None,
+        authorization_callback: AuthorizationCallback | None = None,
     ) -> None:
         self._config = config
         self._session_factory = session_factory
         self._plan_cache = PlanCache(ttl_seconds=plan_cache_ttl_seconds)
+        self._state_store_manager = state_store_manager
+        self._authorization_callback = authorization_callback
 
     def _create_uow(
         self,
@@ -54,6 +108,47 @@ class PlanService:
             session: Optional external session for transaction participation.
         """
         return PlansUnitOfWork(self._session_factory, session=session)
+
+    async def _check_authorization(
+        self,
+        operation: str,
+        target_user_id: UUID,
+        context: dict[str, Any] | None = None,
+    ) -> None:
+        """
+        Check if the operation is authorized.
+
+        Args:
+            operation: Name of the operation (e.g., "assign_plan")
+            target_user_id: User ID being modified
+            context: Optional context dict with caller info
+
+        Raises:
+            PlanAuthorizationError: If authorization callback returns False
+        """
+        if self._authorization_callback is None:
+            # No callback configured - authorization is caller's responsibility
+            return
+
+        is_authorized = await self._authorization_callback(
+            operation, target_user_id, context
+        )
+
+        if not is_authorized:
+            caller_id = context.get("caller_user_id") if context else None
+            caller_id_str = str(caller_id) if caller_id else None
+            logger.warning(
+                "plan_operation_unauthorized",
+                operation=operation,
+                target_user_id=str(target_user_id),
+                caller_user_id=caller_id_str,
+            )
+            raise PlanAuthorizationError(
+                message=f"Not authorized to perform '{operation}' on user {target_user_id}",
+                operation=operation,
+                target_user_id=str(target_user_id),
+                caller_user_id=caller_id_str,
+            )
 
     async def get_user_plan(
         self,
@@ -98,14 +193,17 @@ class PlanService:
         if cached is not None:
             return cached
 
+        # Get fetch timestamp BEFORE DB query for stale write prevention
+        fetch_ts = self._plan_cache.get_fetch_timestamp()
+
         async with self._create_uow() as uow:
             plan = await uow.plans.get_plan_by_code(plan_code)
 
             if plan is None:
                 raise PlanNotFoundError(plan_code)
 
-            # Cache result
-            await self._plan_cache.set(plan_code, plan)
+            # Cache result with fetch timestamp to prevent stale writes
+            await self._plan_cache.set(plan_code, plan, fetched_at=fetch_ts)
 
             logger.debug(
                 "plan_loaded",
@@ -155,6 +253,7 @@ class PlanService:
         feature_code: str,
         amount: int = 1,
         session: AsyncSession | None = None,
+        idempotency_key: str | None = None,
     ) -> UsageInfo:
         """
         Check if user has quota and consume it atomically.
@@ -162,11 +261,49 @@ class PlanService:
         P0 FIX: Uses atomic check-and-consume to prevent TOCTOU race conditions.
         Two concurrent requests cannot both pass the quota check anymore.
 
+        **Idempotency Support:**
+
+        When ``idempotency_key`` is provided and a state store is configured,
+        this method caches successful results for the configured TTL
+        (``quota_idempotency_ttl_seconds``). Duplicate requests with the same
+        key within the TTL window return the cached result without consuming
+        additional quota.
+
+        This prevents double-deduction when:
+
+        - Network timeouts cause client retries
+        - Load balancers retry failed requests
+        - Users accidentally double-click submit buttons
+
+        Example::
+
+            # Generate a unique key per logical operation
+            idempotency_key = f"{user_id}:{request_id}:generate_image"
+
+            result = await kit.plan_service.check_and_consume_quota(
+                user_id=user_id,
+                feature_code="ai_generation",
+                amount=1,
+                idempotency_key=idempotency_key,
+            )
+
+        .. note::
+
+            The idempotency key should be unique per logical operation but
+            consistent across retries. Common patterns:
+
+            - ``{user_id}:{request_id}:{operation}`` - ties to HTTP request
+            - ``{user_id}:{transaction_id}`` - ties to business transaction
+            - ``{user_id}:{resource_id}:{action}`` - ties to specific action
+
         Args:
             user_id: User UUID
             feature_code: Feature code
             amount: Amount to consume
             session: Optional external session for transaction participation
+            idempotency_key: Optional key for idempotent consumption. If provided
+                and state store is configured, duplicate requests return cached
+                result instead of consuming quota again.
 
         Returns:
             UsageInfo with updated usage
@@ -177,6 +314,39 @@ class PlanService:
             FeatureNotAvailableError: If feature not in plan
             QuotaExceededError: If quota would be exceeded
         """
+        # Check idempotency cache if key provided and state store available
+        cache_key: str | None = None
+        if (
+            idempotency_key
+            and self._state_store_manager
+            and self._state_store_manager.is_initialized
+            and self._config.quota_idempotency_ttl_seconds > 0
+        ):
+            cache_key = f"{QUOTA_IDEMPOTENCY_PREFIX}{idempotency_key}"
+            try:
+                cached = await self._state_store_manager.store.get(cache_key)
+                if cached is not None and isinstance(cached, dict):
+                    logger.debug(
+                        "quota_idempotency_cache_hit",
+                        idempotency_key=idempotency_key,
+                        user_id=str(user_id),
+                        feature=feature_code,
+                    )
+                    return UsageInfo(
+                        feature_code=cached.get("feature_code", feature_code),
+                        used=cached.get("used", 0),
+                        limit=cached.get("limit", 0),
+                        period=cached.get("period"),
+                        remaining=cached.get("remaining", 0),
+                    )
+            except Exception:
+                # State store errors should not block quota consumption
+                logger.warning(
+                    "quota_idempotency_cache_read_error",
+                    idempotency_key=idempotency_key,
+                    exc_info=True,
+                )
+
         async with self._create_uow(session=session) as uow:
             # Get user's active plan
             user_plan = await uow.plans.get_user_active_plan(user_id)
@@ -240,13 +410,44 @@ class PlanService:
                 )
                 remaining = effective_limit - new_usage
 
-            return UsageInfo(
+            result = UsageInfo(
                 feature_code=feature_code,
                 used=new_usage,
                 limit=effective_limit,
                 period=limit.period.value if limit.period else None,
                 remaining=remaining,
             )
+
+            # Cache result for idempotency
+            if cache_key:
+                try:
+                    await self._state_store_manager.store.set(
+                        cache_key,
+                        {
+                            "feature_code": result.feature_code,
+                            "used": result.used,
+                            "limit": result.limit,
+                            "period": result.period,
+                            "remaining": result.remaining,
+                        },
+                        ttl_seconds=self._config.quota_idempotency_ttl_seconds,
+                    )
+                    logger.debug(
+                        "quota_idempotency_cached",
+                        idempotency_key=idempotency_key,
+                        user_id=str(user_id),
+                        feature=feature_code,
+                        ttl=self._config.quota_idempotency_ttl_seconds,
+                    )
+                except Exception:
+                    # State store errors should not fail the operation
+                    logger.warning(
+                        "quota_idempotency_cache_write_error",
+                        idempotency_key=idempotency_key,
+                        exc_info=True,
+                    )
+
+            return result
 
     async def get_usage_info(
         self,
@@ -355,12 +556,55 @@ class PlanService:
         custom_limits: dict[str, Any] | None = None,
         expire_current: bool = True,
         session: AsyncSession | None = None,
+        auth_context: dict[str, Any] | None = None,
     ) -> UserPlan:
         """
         Assign a user to a plan.
 
         Use this when a payment webhook indicates a new subscription or upgrade.
         Optionally expires the current plan to prevent overlap.
+
+        .. warning:: **SECURITY: Privileged Operation**
+
+            This method modifies a user's subscription. **You MUST verify authorization**
+            before calling:
+
+            - **Webhooks**: Verify webhook signature (e.g., ``stripe.Webhook.construct_event()``)
+            - **Admin API**: Verify caller has admin role
+            - **User API**: Verify ``user_id`` matches the authenticated user
+
+            If you configured an ``authorization_callback``, pass caller info via
+            ``auth_context`` to enable automatic authorization checks::
+
+                await kit.plan_service.assign_plan(
+                    user_id=user.id,
+                    plan_code="pro",
+                    auth_context={
+                        "caller_user_id": current_user.id,
+                        "is_admin": current_user.is_admin,
+                        "is_webhook": True,  # for webhook handlers
+                    }
+                )
+
+        .. warning:: **Idempotency Not Handled**
+
+            This method does NOT handle idempotency internally. If your webhook
+            provider retries requests (e.g., Stripe retries on timeout), duplicate
+            calls will create duplicate plan assignments.
+
+            **You must implement idempotency yourself** by:
+
+            1. Storing processed webhook event IDs in your database
+            2. Checking if an event was already processed before calling this method
+
+            Example::
+
+                # In your webhook handler:
+                if await is_event_processed(event.id):
+                    return  # Already processed, skip
+
+                await kit.plan_service.assign_plan(...)
+                await mark_event_processed(event.id)
 
         Args:
             user_id: User UUID
@@ -370,6 +614,8 @@ class PlanService:
             custom_limits: Optional custom limits override (e.g., {"api_calls": 5000})
             expire_current: If True, expires any current plan before assigning new one
             session: Optional external session for transaction participation
+            auth_context: Optional dict with caller info for authorization callback.
+                Common keys: ``caller_user_id``, ``is_admin``, ``is_webhook``
 
         Returns:
             Created UserPlan entity
@@ -378,6 +624,7 @@ class PlanService:
             PlanNotFoundError: If plan_code doesn't exist
             InvalidPlanDatesError: If date range is invalid
             InvalidCustomLimitsError: If custom_limits values are invalid
+            PlanAuthorizationError: If authorization callback returns False
 
         Example:
             # Stripe webhook: subscription created
@@ -387,6 +634,8 @@ class PlanService:
                 ends_at=datetime.fromisoformat(event.current_period_end).date(),
             )
         """
+        # Check authorization if callback is configured
+        await self._check_authorization("assign_plan", user_id, auth_context)
         # Validate inputs before hitting database
         self._validate_plan_dates(started_at, ends_at)
         self._validate_custom_limits(custom_limits)
@@ -431,20 +680,38 @@ class PlanService:
         user_id: UUID,
         immediate: bool = False,
         session: AsyncSession | None = None,
+        auth_context: dict[str, Any] | None = None,
     ) -> bool:
         """
         Cancel user's current plan.
 
         Use this when a payment webhook indicates a subscription cancellation.
 
+        .. warning:: **SECURITY: Privileged Operation**
+
+            This method modifies a user's subscription. See :meth:`assign_plan`
+            for authorization requirements and ``auth_context`` usage.
+
+        .. warning:: **Idempotency Not Handled**
+
+            This method does NOT handle idempotency internally. Duplicate webhook
+            calls are safe (cancelling an already-cancelled plan returns False),
+            but you should still deduplicate webhook events for consistency.
+
+            See :meth:`assign_plan` for idempotency implementation guidance.
+
         Args:
             user_id: User UUID
             immediate: If True, plan becomes inactive immediately.
                       If False, plan remains active until its current ends_at.
             session: Optional external session for transaction participation
+            auth_context: Optional dict with caller info for authorization callback
 
         Returns:
             True if a plan was cancelled, False if no active plan found
+
+        Raises:
+            PlanAuthorizationError: If authorization callback returns False
 
         Example:
             # Stripe webhook: subscription deleted (immediate cancellation)
@@ -453,6 +720,8 @@ class PlanService:
             # Stripe webhook: subscription scheduled for cancellation
             await kit.plan_service.cancel_plan(user_id, immediate=False)
         """
+        # Check authorization if callback is configured
+        await self._check_authorization("cancel_plan", user_id, auth_context)
         async with self._create_uow(session=session) as uow:
             result = await uow.plans.cancel_user_plan(user_id, immediate=immediate)
 
@@ -470,22 +739,39 @@ class PlanService:
         user_id: UUID,
         new_ends_at: date,
         session: AsyncSession | None = None,
+        auth_context: dict[str, Any] | None = None,
     ) -> UserPlan:
         """
         Extend user's current plan end date.
 
         Use this when a payment webhook indicates subscription renewal.
 
+        .. warning:: **SECURITY: Privileged Operation**
+
+            This method modifies a user's subscription. See :meth:`assign_plan`
+            for authorization requirements and ``auth_context`` usage.
+
+        .. warning:: **Idempotency Not Handled**
+
+            This method does NOT handle idempotency internally. Duplicate webhook
+            calls with the same ``new_ends_at`` are idempotent (setting same date
+            twice has no effect), but calls with different dates will override.
+
+            **You must deduplicate webhook events** to prevent issues where a retry
+            carries stale data. See :meth:`assign_plan` for implementation guidance.
+
         Args:
             user_id: User UUID
             new_ends_at: New plan end date
             session: Optional external session for transaction participation
+            auth_context: Optional dict with caller info for authorization callback
 
         Returns:
             Updated UserPlan entity
 
         Raises:
             UserPlanNotFoundError: If user has no active plan
+            PlanAuthorizationError: If authorization callback returns False
 
         Example:
             # Stripe webhook: invoice paid (renewal)
@@ -494,6 +780,8 @@ class PlanService:
                 new_ends_at=datetime.fromisoformat(event.current_period_end).date(),
             )
         """
+        # Check authorization if callback is configured
+        await self._check_authorization("extend_plan", user_id, auth_context)
         async with self._create_uow(session=session) as uow:
             user_plan = await uow.plans.get_user_active_plan(user_id)
             if user_plan is None:
@@ -521,6 +809,7 @@ class PlanService:
         user_id: UUID,
         custom_limits: dict[str, int],
         session: AsyncSession | None = None,
+        auth_context: dict[str, Any] | None = None,
     ) -> UserPlan:
         """
         Update custom limits for user's current plan.
@@ -528,10 +817,25 @@ class PlanService:
         Use this when you need to override plan limits for specific users
         (e.g., promotional offers, enterprise contracts).
 
+        .. warning:: **SECURITY: Privileged Operation**
+
+            This method modifies a user's quota limits, which can grant additional
+            resources. This should typically be restricted to admin users only.
+            See :meth:`assign_plan` for authorization requirements.
+
+        .. warning:: **Idempotency Not Handled**
+
+            This method does NOT handle idempotency internally. Duplicate calls
+            with the same ``custom_limits`` are idempotent, but you should still
+            deduplicate requests to avoid unnecessary database writes.
+
+            See :meth:`assign_plan` for idempotency implementation guidance.
+
         Args:
             user_id: User UUID
             custom_limits: Custom limits override (e.g., {"api_calls": 10000})
             session: Optional external session for transaction participation
+            auth_context: Optional dict with caller info for authorization callback
 
         Returns:
             Updated UserPlan entity
@@ -539,6 +843,7 @@ class PlanService:
         Raises:
             UserPlanNotFoundError: If user has no active plan
             InvalidCustomLimitsError: If custom_limits values are invalid
+            PlanAuthorizationError: If authorization callback returns False
 
         Example:
             # Give a user extra API calls
@@ -547,15 +852,21 @@ class PlanService:
                 custom_limits={"api_calls": 10000, "ai_generation": 500},
             )
         """
+        # Check authorization if callback is configured
+        await self._check_authorization("update_plan_limits", user_id, auth_context)
         # Validate inputs
         self._validate_custom_limits(custom_limits)
 
         async with self._create_uow(session=session) as uow:
-            user_plan = await uow.plans.get_user_active_plan(user_id)
+            # Use FOR UPDATE lock to prevent lost update in concurrent merges
+            # Without this, two concurrent requests could each read the same
+            # custom_limits, merge their own changes, and the second write
+            # would overwrite the first's changes (lost update problem)
+            user_plan = await uow.plans.get_user_active_plan(user_id, for_update=True)
             if user_plan is None:
                 raise UserPlanNotFoundError()
 
-            # Merge with existing custom limits
+            # Merge with existing custom limits (safe now due to row lock)
             merged_limits = {**user_plan.custom_limits, **custom_limits}
 
             updated_plan = await uow.plans.update_user_plan(
@@ -580,6 +891,7 @@ class PlanService:
         user_id: UUID,
         feature_code: str | None = None,
         session: AsyncSession | None = None,
+        auth_context: dict[str, Any] | None = None,
     ) -> None:
         """
         Reset usage counters for a user.
@@ -589,14 +901,32 @@ class PlanService:
         - Manually resetting usage (e.g., customer support)
         - Testing
 
+        .. warning:: **SECURITY: Privileged Operation**
+
+            This method resets a user's usage counters, which effectively grants
+            additional quota. This should typically be restricted to admin users
+            or automated billing systems. See :meth:`assign_plan` for authorization
+            requirements.
+
+        .. warning:: **Idempotency Not Handled**
+
+            This method does NOT handle idempotency internally. Duplicate calls
+            will reset usage multiple times, which may cause incorrect billing
+            if usage occurred between resets.
+
+            **You must deduplicate requests** when calling from webhooks.
+            See :meth:`assign_plan` for implementation guidance.
+
         Args:
             user_id: User UUID
             feature_code: Specific feature to reset (None = reset all features)
             session: Optional external session for transaction participation
+            auth_context: Optional dict with caller info for authorization callback
 
         Raises:
             UserPlanNotFoundError: If user has no active plan
             FeatureNotFoundError: If feature_code doesn't exist
+            PlanAuthorizationError: If authorization callback returns False
 
         Example:
             # Reset all usage for a user
@@ -605,6 +935,8 @@ class PlanService:
             # Reset specific feature usage
             await kit.plan_service.reset_usage(user_id, "api_calls")
         """
+        # Check authorization if callback is configured
+        await self._check_authorization("reset_usage", user_id, auth_context)
         async with self._create_uow(session=session) as uow:
             user_plan = await uow.plans.get_user_active_plan(user_id)
             if user_plan is None:
@@ -732,12 +1064,15 @@ class PlanService:
         Returns:
             List of all Plan entities with permissions and limits
         """
+        # Get fetch timestamp BEFORE DB query for stale write prevention
+        fetch_ts = self._plan_cache.get_fetch_timestamp()
+
         async with self._create_uow(session=session) as uow:
             plans = await uow.plans.get_all_plans()
 
             # Cache each plan for future single-plan lookups
             for plan in plans:
-                await self._plan_cache.set(plan.code, plan)
+                await self._plan_cache.set(plan.code, plan, fetched_at=fetch_ts)
 
             logger.debug(
                 "all_plans_loaded",

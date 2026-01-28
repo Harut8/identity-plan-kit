@@ -131,12 +131,18 @@ class PlanRepository:
 
         return self._plan_to_entity(model)
 
-    async def get_user_active_plan(self, user_id: UUID) -> UserPlan | None:
+    async def get_user_active_plan(
+        self,
+        user_id: UUID,
+        for_update: bool = False,
+    ) -> UserPlan | None:
         """
         Get user's active plan.
 
         Args:
             user_id: User UUID
+            for_update: If True, lock the row for update (prevents race conditions
+                in read-modify-write operations like custom limits merge)
 
         Returns:
             UserPlan entity or None
@@ -153,6 +159,11 @@ class PlanRepository:
             .order_by(UserPlanModel.ends_at.desc())
             .limit(1)
         )
+
+        # Apply row-level lock if requested (prevents race conditions)
+        if for_update:
+            stmt = stmt.with_for_update()
+
         result = await self._session.execute(stmt)
         model = result.scalar_one_or_none()
 

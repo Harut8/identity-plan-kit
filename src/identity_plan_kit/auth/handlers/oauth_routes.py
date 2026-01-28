@@ -294,7 +294,8 @@ def create_auth_router(config: IdentityPlanKitConfig) -> APIRouter:  # noqa: PLR
         summary="Get current user",
         description="Get information about the authenticated user",
     )
-    async def get_me(user: CurrentUser) -> ResponseModel[UserResponse]:
+    @rate_limiter.limit(config.rate_limit_profile)
+    async def get_me(request: Request, user: CurrentUser) -> ResponseModel[UserResponse]:
         """Get current authenticated user."""
         return ResponseModel.ok(
             data=UserResponse(
@@ -313,6 +314,7 @@ def create_auth_router(config: IdentityPlanKitConfig) -> APIRouter:  # noqa: PLR
         summary="Get user profile",
         description="Get complete user profile including role, permissions, and current plan",
     )
+    @rate_limiter.limit(config.rate_limit_profile)
     async def get_profile(request: Request, user: CurrentUser) -> ResponseModel[ProfileResponse]:
         """Get complete user profile with permissions and plan."""
         kit = request.app.state.identity_plan_kit

@@ -6,6 +6,7 @@ Tests cover:
 - Feature availability checks
 - Unlimited quota handling
 - Custom limit overrides
+- Idempotency for quota consumption
 """
 
 import asyncio
@@ -20,6 +21,7 @@ from identity_plan_kit.config import IdentityPlanKitConfig
 from identity_plan_kit.plans.domain.entities import PeriodType, PlanLimit, UserPlan
 from identity_plan_kit.plans.domain.exceptions import (
     FeatureNotAvailableError,
+    PlanAuthorizationError,
     PlanExpiredError,
     QuotaExceededError,
     UserPlanNotFoundError,
@@ -27,6 +29,7 @@ from identity_plan_kit.plans.domain.exceptions import (
 from identity_plan_kit.plans.dto.usage import UsageInfo
 from identity_plan_kit.plans.repositories.usage_repo import QuotaExceededInRepoError
 from identity_plan_kit.plans.services.plan_service import PlanService
+from identity_plan_kit.shared.state_store import InMemoryStateStore, StateStoreManager
 
 pytestmark = pytest.mark.anyio
 
@@ -429,3 +432,466 @@ class TestGetUsageInfo:
 
         assert result.limit == -1
         assert result.remaining == -1
+
+
+class TestQuotaIdempotency:
+    """Test suite for quota consumption idempotency - prevents double-deduction on retries."""
+
+    async def test_idempotency_key_returns_cached_result(
+        self,
+        mock_config: IdentityPlanKitConfig,
+        mock_user: User,
+        mock_user_plan: UserPlan,
+        mock_plan_limit: PlanLimit,
+    ):
+        """Same idempotency key returns cached result without consuming quota again."""
+        # Setup state store manager
+        state_manager = StateStoreManager()
+        await state_manager.init()
+
+        mock_uow = AsyncMock()
+        mock_uow.__aenter__ = AsyncMock(return_value=mock_uow)
+        mock_uow.__aexit__ = AsyncMock(return_value=None)
+        mock_uow.plans.get_user_active_plan = AsyncMock(return_value=mock_user_plan)
+        mock_uow.plans.get_plan_limit = AsyncMock(return_value=mock_plan_limit)
+        mock_uow.usage.atomic_check_and_consume = AsyncMock(return_value=50)
+
+        mock_session_factory = MagicMock()
+        service = PlanService(
+            mock_config, mock_session_factory, state_store_manager=state_manager
+        )
+
+        idempotency_key = f"{mock_user.id}:test-request-1:api_call"
+
+        with patch.object(service, "_create_uow", return_value=mock_uow):
+            # First call - should consume quota
+            result1 = await service.check_and_consume_quota(
+                mock_user.id, "api_calls", amount=1, idempotency_key=idempotency_key
+            )
+
+            # Second call with same key - should return cached result
+            result2 = await service.check_and_consume_quota(
+                mock_user.id, "api_calls", amount=1, idempotency_key=idempotency_key
+            )
+
+        # Both results should be identical
+        assert result1.used == result2.used
+        assert result1.limit == result2.limit
+        assert result1.remaining == result2.remaining
+
+        # atomic_check_and_consume should only be called ONCE (not twice)
+        assert mock_uow.usage.atomic_check_and_consume.call_count == 1
+
+        await state_manager.close()
+
+    async def test_different_idempotency_keys_consume_separately(
+        self,
+        mock_config: IdentityPlanKitConfig,
+        mock_user: User,
+        mock_user_plan: UserPlan,
+        mock_plan_limit: PlanLimit,
+    ):
+        """Different idempotency keys result in separate quota consumption."""
+        state_manager = StateStoreManager()
+        await state_manager.init()
+
+        mock_uow = AsyncMock()
+        mock_uow.__aenter__ = AsyncMock(return_value=mock_uow)
+        mock_uow.__aexit__ = AsyncMock(return_value=None)
+        mock_uow.plans.get_user_active_plan = AsyncMock(return_value=mock_user_plan)
+        mock_uow.plans.get_plan_limit = AsyncMock(return_value=mock_plan_limit)
+        # Each call returns incrementing usage
+        mock_uow.usage.atomic_check_and_consume = AsyncMock(side_effect=[50, 51])
+
+        mock_session_factory = MagicMock()
+        service = PlanService(
+            mock_config, mock_session_factory, state_store_manager=state_manager
+        )
+
+        with patch.object(service, "_create_uow", return_value=mock_uow):
+            result1 = await service.check_and_consume_quota(
+                mock_user.id,
+                "api_calls",
+                amount=1,
+                idempotency_key=f"{mock_user.id}:request-1",
+            )
+            result2 = await service.check_and_consume_quota(
+                mock_user.id,
+                "api_calls",
+                amount=1,
+                idempotency_key=f"{mock_user.id}:request-2",
+            )
+
+        # Both calls should have consumed quota
+        assert mock_uow.usage.atomic_check_and_consume.call_count == 2
+        assert result1.used == 50
+        assert result2.used == 51
+
+        await state_manager.close()
+
+    async def test_no_idempotency_key_always_consumes(
+        self,
+        mock_config: IdentityPlanKitConfig,
+        mock_user: User,
+        mock_user_plan: UserPlan,
+        mock_plan_limit: PlanLimit,
+    ):
+        """Without idempotency key, quota is consumed each time."""
+        state_manager = StateStoreManager()
+        await state_manager.init()
+
+        mock_uow = AsyncMock()
+        mock_uow.__aenter__ = AsyncMock(return_value=mock_uow)
+        mock_uow.__aexit__ = AsyncMock(return_value=None)
+        mock_uow.plans.get_user_active_plan = AsyncMock(return_value=mock_user_plan)
+        mock_uow.plans.get_plan_limit = AsyncMock(return_value=mock_plan_limit)
+        mock_uow.usage.atomic_check_and_consume = AsyncMock(side_effect=[50, 51, 52])
+
+        mock_session_factory = MagicMock()
+        service = PlanService(
+            mock_config, mock_session_factory, state_store_manager=state_manager
+        )
+
+        with patch.object(service, "_create_uow", return_value=mock_uow):
+            # Multiple calls without idempotency key
+            await service.check_and_consume_quota(mock_user.id, "api_calls", amount=1)
+            await service.check_and_consume_quota(mock_user.id, "api_calls", amount=1)
+            await service.check_and_consume_quota(mock_user.id, "api_calls", amount=1)
+
+        # All calls should consume quota
+        assert mock_uow.usage.atomic_check_and_consume.call_count == 3
+
+        await state_manager.close()
+
+    async def test_works_without_state_store(
+        self,
+        mock_config: IdentityPlanKitConfig,
+        mock_user: User,
+        mock_user_plan: UserPlan,
+        mock_plan_limit: PlanLimit,
+    ):
+        """Idempotency key is ignored when state store is not available."""
+        mock_uow = AsyncMock()
+        mock_uow.__aenter__ = AsyncMock(return_value=mock_uow)
+        mock_uow.__aexit__ = AsyncMock(return_value=None)
+        mock_uow.plans.get_user_active_plan = AsyncMock(return_value=mock_user_plan)
+        mock_uow.plans.get_plan_limit = AsyncMock(return_value=mock_plan_limit)
+        mock_uow.usage.atomic_check_and_consume = AsyncMock(side_effect=[50, 51])
+
+        mock_session_factory = MagicMock()
+        # No state store manager provided
+        service = PlanService(mock_config, mock_session_factory)
+
+        idempotency_key = f"{mock_user.id}:test-request"
+
+        with patch.object(service, "_create_uow", return_value=mock_uow):
+            # Both calls should work without errors
+            result1 = await service.check_and_consume_quota(
+                mock_user.id, "api_calls", amount=1, idempotency_key=idempotency_key
+            )
+            result2 = await service.check_and_consume_quota(
+                mock_user.id, "api_calls", amount=1, idempotency_key=idempotency_key
+            )
+
+        # Both calls consume quota (no caching without state store)
+        assert mock_uow.usage.atomic_check_and_consume.call_count == 2
+        assert result1.used == 50
+        assert result2.used == 51
+
+    async def test_state_store_error_does_not_block_consumption(
+        self,
+        mock_config: IdentityPlanKitConfig,
+        mock_user: User,
+        mock_user_plan: UserPlan,
+        mock_plan_limit: PlanLimit,
+    ):
+        """State store errors are logged but don't block quota consumption."""
+        state_manager = StateStoreManager()
+        await state_manager.init()
+
+        # Make state store raise errors
+        state_manager.store.get = AsyncMock(side_effect=Exception("Redis down"))
+        state_manager.store.set = AsyncMock(side_effect=Exception("Redis down"))
+
+        mock_uow = AsyncMock()
+        mock_uow.__aenter__ = AsyncMock(return_value=mock_uow)
+        mock_uow.__aexit__ = AsyncMock(return_value=None)
+        mock_uow.plans.get_user_active_plan = AsyncMock(return_value=mock_user_plan)
+        mock_uow.plans.get_plan_limit = AsyncMock(return_value=mock_plan_limit)
+        mock_uow.usage.atomic_check_and_consume = AsyncMock(return_value=50)
+
+        mock_session_factory = MagicMock()
+        service = PlanService(
+            mock_config, mock_session_factory, state_store_manager=state_manager
+        )
+
+        with patch.object(service, "_create_uow", return_value=mock_uow):
+            # Should not raise despite state store errors
+            result = await service.check_and_consume_quota(
+                mock_user.id,
+                "api_calls",
+                amount=1,
+                idempotency_key="test-key",
+            )
+
+        # Quota was still consumed
+        assert result.used == 50
+        mock_uow.usage.atomic_check_and_consume.assert_called_once()
+
+        await state_manager.close()
+
+    async def test_idempotency_disabled_when_ttl_is_zero(
+        self,
+        mock_user: User,
+        mock_user_plan: UserPlan,
+        mock_plan_limit: PlanLimit,
+    ):
+        """Idempotency is disabled when quota_idempotency_ttl_seconds is 0."""
+        # Config with TTL = 0
+        config = IdentityPlanKitConfig(
+            database_url="postgresql+asyncpg://test:test@localhost/test",
+            secret_key="x" * 32,
+            google_client_id="test",
+            google_client_secret="test",
+            google_redirect_uri="http://localhost/callback",
+            quota_idempotency_ttl_seconds=0,
+        )
+
+        state_manager = StateStoreManager()
+        await state_manager.init()
+
+        mock_uow = AsyncMock()
+        mock_uow.__aenter__ = AsyncMock(return_value=mock_uow)
+        mock_uow.__aexit__ = AsyncMock(return_value=None)
+        mock_uow.plans.get_user_active_plan = AsyncMock(return_value=mock_user_plan)
+        mock_uow.plans.get_plan_limit = AsyncMock(return_value=mock_plan_limit)
+        mock_uow.usage.atomic_check_and_consume = AsyncMock(side_effect=[50, 51])
+
+        mock_session_factory = MagicMock()
+        service = PlanService(
+            config, mock_session_factory, state_store_manager=state_manager
+        )
+
+        idempotency_key = f"{mock_user.id}:test-request"
+
+        with patch.object(service, "_create_uow", return_value=mock_uow):
+            await service.check_and_consume_quota(
+                mock_user.id, "api_calls", amount=1, idempotency_key=idempotency_key
+            )
+            await service.check_and_consume_quota(
+                mock_user.id, "api_calls", amount=1, idempotency_key=idempotency_key
+            )
+
+        # Both calls consume quota (idempotency disabled)
+        assert mock_uow.usage.atomic_check_and_consume.call_count == 2
+
+        await state_manager.close()
+
+
+class TestAuthorizationCallback:
+    """Test suite for authorization callback functionality (IDOR prevention)."""
+
+    async def test_authorization_callback_blocks_unauthorized_operation(
+        self,
+        mock_config: IdentityPlanKitConfig,
+        mock_user: User,
+    ):
+        """Authorization callback returning False blocks the operation."""
+        # Callback that always denies
+        async def deny_all(
+            operation: str, target_user_id: UUID, context: dict | None
+        ) -> bool:
+            return False
+
+        mock_session_factory = MagicMock()
+        service = PlanService(
+            mock_config,
+            mock_session_factory,
+            authorization_callback=deny_all,
+        )
+
+        with pytest.raises(PlanAuthorizationError) as exc_info:
+            await service.assign_plan(
+                mock_user.id,
+                "pro",
+                auth_context={"caller_user_id": UUID("00000000-0000-0000-0000-000000000001")},
+            )
+
+        assert exc_info.value.operation == "assign_plan"
+        assert exc_info.value.target_user_id == str(mock_user.id)
+
+    async def test_authorization_callback_allows_authorized_operation(
+        self,
+        mock_config: IdentityPlanKitConfig,
+        mock_user: User,
+        mock_user_plan: UserPlan,
+    ):
+        """Authorization callback returning True allows the operation."""
+        # Callback that always allows
+        async def allow_all(
+            operation: str, target_user_id: UUID, context: dict | None
+        ) -> bool:
+            return True
+
+        mock_uow = AsyncMock()
+        mock_uow.__aenter__ = AsyncMock(return_value=mock_uow)
+        mock_uow.__aexit__ = AsyncMock(return_value=None)
+        mock_uow.plans.get_user_active_plan = AsyncMock(return_value=mock_user_plan)
+        mock_uow.plans.cancel_user_plan = AsyncMock(return_value=True)
+
+        mock_session_factory = MagicMock()
+        service = PlanService(
+            mock_config,
+            mock_session_factory,
+            authorization_callback=allow_all,
+        )
+
+        with patch.object(service, "_create_uow", return_value=mock_uow):
+            result = await service.cancel_plan(mock_user.id, auth_context={"is_admin": True})
+
+        assert result is True
+
+    async def test_no_authorization_callback_allows_operation(
+        self,
+        mock_config: IdentityPlanKitConfig,
+        mock_user: User,
+        mock_user_plan: UserPlan,
+    ):
+        """Without authorization callback, operations are allowed (caller's responsibility)."""
+        mock_uow = AsyncMock()
+        mock_uow.__aenter__ = AsyncMock(return_value=mock_uow)
+        mock_uow.__aexit__ = AsyncMock(return_value=None)
+        mock_uow.plans.get_user_active_plan = AsyncMock(return_value=mock_user_plan)
+        mock_uow.plans.cancel_user_plan = AsyncMock(return_value=True)
+
+        mock_session_factory = MagicMock()
+        service = PlanService(
+            mock_config,
+            mock_session_factory,
+            authorization_callback=None,  # No callback
+        )
+
+        with patch.object(service, "_create_uow", return_value=mock_uow):
+            result = await service.cancel_plan(mock_user.id)
+
+        assert result is True
+
+    async def test_authorization_callback_receives_correct_parameters(
+        self,
+        mock_config: IdentityPlanKitConfig,
+        mock_user: User,
+    ):
+        """Authorization callback receives operation, target_user_id, and context."""
+        received_params: dict = {}
+
+        async def capture_params(
+            operation: str, target_user_id: UUID, context: dict | None
+        ) -> bool:
+            received_params["operation"] = operation
+            received_params["target_user_id"] = target_user_id
+            received_params["context"] = context
+            return False  # Deny to stop execution early
+
+        mock_session_factory = MagicMock()
+        service = PlanService(
+            mock_config,
+            mock_session_factory,
+            authorization_callback=capture_params,
+        )
+
+        auth_context = {
+            "caller_user_id": UUID("00000000-0000-0000-0000-000000000001"),
+            "is_admin": True,
+        }
+
+        with pytest.raises(PlanAuthorizationError):
+            await service.reset_usage(mock_user.id, auth_context=auth_context)
+
+        assert received_params["operation"] == "reset_usage"
+        assert received_params["target_user_id"] == mock_user.id
+        assert received_params["context"] == auth_context
+
+    async def test_authorization_callback_called_for_all_privileged_methods(
+        self,
+        mock_config: IdentityPlanKitConfig,
+        mock_user: User,
+    ):
+        """All privileged methods call the authorization callback."""
+        called_operations: list[str] = []
+
+        async def track_calls(
+            operation: str, target_user_id: UUID, context: dict | None
+        ) -> bool:
+            called_operations.append(operation)
+            return False
+
+        mock_session_factory = MagicMock()
+        service = PlanService(
+            mock_config,
+            mock_session_factory,
+            authorization_callback=track_calls,
+        )
+
+        # Call all privileged methods
+        privileged_methods = [
+            ("assign_plan", {"plan_code": "pro"}),
+            ("cancel_plan", {}),
+            ("extend_plan", {"new_ends_at": date.today() + timedelta(days=30)}),
+            ("update_plan_limits", {"custom_limits": {"api_calls": 100}}),
+            ("reset_usage", {}),
+        ]
+
+        for method_name, kwargs in privileged_methods:
+            with pytest.raises(PlanAuthorizationError):
+                method = getattr(service, method_name)
+                await method(mock_user.id, **kwargs)
+
+        assert called_operations == [
+            "assign_plan",
+            "cancel_plan",
+            "extend_plan",
+            "update_plan_limits",
+            "reset_usage",
+        ]
+
+    async def test_authorization_context_with_admin_role(
+        self,
+        mock_config: IdentityPlanKitConfig,
+        mock_user: User,
+        mock_user_plan: UserPlan,
+    ):
+        """Admin role in context grants access to any user's plan."""
+
+        async def admin_only_callback(
+            operation: str, target_user_id: UUID, context: dict | None
+        ) -> bool:
+            if context and context.get("is_admin"):
+                return True
+            return False
+
+        mock_uow = AsyncMock()
+        mock_uow.__aenter__ = AsyncMock(return_value=mock_uow)
+        mock_uow.__aexit__ = AsyncMock(return_value=None)
+        mock_uow.plans.get_user_active_plan = AsyncMock(return_value=mock_user_plan)
+        mock_uow.plans.cancel_user_plan = AsyncMock(return_value=True)
+
+        mock_session_factory = MagicMock()
+        service = PlanService(
+            mock_config,
+            mock_session_factory,
+            authorization_callback=admin_only_callback,
+        )
+
+        # Non-admin is denied
+        with pytest.raises(PlanAuthorizationError):
+            with patch.object(service, "_create_uow", return_value=mock_uow):
+                await service.cancel_plan(
+                    mock_user.id,
+                    auth_context={"caller_user_id": UUID("00000000-0000-0000-0000-000000000001")},
+                )
+
+        # Admin is allowed
+        with patch.object(service, "_create_uow", return_value=mock_uow):
+            result = await service.cancel_plan(mock_user.id, auth_context={"is_admin": True})
+
+        assert result is True

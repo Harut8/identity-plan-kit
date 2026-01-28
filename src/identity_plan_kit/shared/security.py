@@ -1,10 +1,12 @@
 """Security utilities for token generation and verification."""
 
+import base64
 import hashlib
 import secrets
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from cryptography.fernet import Fernet, InvalidToken
 from jose import JWTError, jwt
 from passlib.context import CryptContext
 
@@ -249,3 +251,81 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
         True if password matches
     """
     return pwd_context.verify(plain_password, hashed_password)
+
+
+# =============================================================================
+# SYMMETRIC ENCRYPTION FOR CACHE DATA
+# =============================================================================
+
+
+def _derive_fernet_key(secret_key: str) -> bytes:
+    """
+    Derive a Fernet-compatible key from the application secret.
+
+    Fernet requires a 32-byte base64-encoded key. We derive this from
+    the secret_key using SHA-256 to ensure consistent key length.
+
+    Args:
+        secret_key: The application secret key
+
+    Returns:
+        Base64-encoded 32-byte key suitable for Fernet
+    """
+    # SHA-256 produces exactly 32 bytes
+    key_bytes = hashlib.sha256(secret_key.encode()).digest()
+    return base64.urlsafe_b64encode(key_bytes)
+
+
+def encrypt_for_cache(data: str, secret_key: str) -> str:
+    """
+    Encrypt data for safe storage in cache.
+
+    Uses Fernet symmetric encryption which provides:
+    - AES-128-CBC encryption
+    - HMAC-SHA256 authentication
+    - Timestamp for optional TTL validation
+
+    Args:
+        data: The plaintext data to encrypt
+        secret_key: The application secret key (minimum 32 characters)
+
+    Returns:
+        Base64-encoded encrypted ciphertext
+
+    Example:
+        >>> encrypted = encrypt_for_cache("sensitive_token", secret_key)
+        >>> # Store encrypted in cache
+    """
+    _validate_secret_key(secret_key)
+    fernet_key = _derive_fernet_key(secret_key)
+    fernet = Fernet(fernet_key)
+    encrypted = fernet.encrypt(data.encode())
+    return encrypted.decode()
+
+
+def decrypt_from_cache(encrypted_data: str, secret_key: str) -> str | None:
+    """
+    Decrypt data retrieved from cache.
+
+    Args:
+        encrypted_data: The encrypted ciphertext
+        secret_key: The application secret key
+
+    Returns:
+        Decrypted plaintext, or None if decryption fails
+        (indicates tampering or wrong key)
+
+    Example:
+        >>> decrypted = decrypt_from_cache(encrypted, secret_key)
+        >>> if decrypted is None:
+        ...     # Data was tampered or key changed
+    """
+    try:
+        _validate_secret_key(secret_key)
+        fernet_key = _derive_fernet_key(secret_key)
+        fernet = Fernet(fernet_key)
+        decrypted = fernet.decrypt(encrypted_data.encode())
+        return decrypted.decode()
+    except (InvalidToken, ValueError) as e:
+        logger.warning("cache_decryption_failed", error=str(e))
+        return None

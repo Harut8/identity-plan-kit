@@ -9,7 +9,7 @@ import asyncio
 from collections.abc import Callable
 from datetime import date, timedelta
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import select, text
@@ -40,14 +40,17 @@ async def create_test_data(session: AsyncSession) -> tuple[UUID, int, int, int]:
     from identity_plan_kit.plans.models.user_plan import UserPlanModel
     from identity_plan_kit.rbac.models.role import RoleModel
 
+    # Use UUID for unique identifiers to avoid collisions across tests
+    unique_id = uuid4().hex[:8]
+
     # Create role
-    role = RoleModel(code=f"test_role_{id(session)}", name="Test Role")
+    role = RoleModel(code=f"test_role_{unique_id}", name="Test Role")
     session.add(role)
     await session.flush()
 
     # Create user
     user = UserModel(
-        email=f"test_{id(session)}@example.com",
+        email=f"test_{unique_id}@example.com",
         role_id=role.id,
         is_active=True,
         is_verified=True,
@@ -56,12 +59,12 @@ async def create_test_data(session: AsyncSession) -> tuple[UUID, int, int, int]:
     await session.flush()
 
     # Create plan
-    plan = PlanModel(code=f"test_plan_{id(session)}", name="Test Plan")
+    plan = PlanModel(code=f"test_plan_{unique_id}", name="Test Plan")
     session.add(plan)
     await session.flush()
 
     # Create feature
-    feature = FeatureModel(code=f"test_feature_{id(session)}", name="Test Feature")
+    feature = FeatureModel(code=f"test_feature_{unique_id}", name="Test Feature")
     session.add(feature)
     await session.flush()
 

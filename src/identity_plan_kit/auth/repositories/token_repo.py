@@ -146,6 +146,9 @@ class RefreshTokenRepository:
         Uses batch deletion to prevent long-running transactions and
         table-level locks on large datasets.
 
+        Uses FOR UPDATE SKIP LOCKED to allow concurrent cleanup operations
+        to process different batches of tokens without conflicts.
+
         Should be run periodically via background job.
 
         Args:
@@ -157,7 +160,8 @@ class RefreshTokenRepository:
         # Import here - delete is only needed for cleanup operations
         from sqlalchemy import delete  # noqa: PLC0415
 
-        # First, get IDs to delete (with limit)
+        # Select IDs to delete with SKIP LOCKED to allow concurrent cleanup
+        # Each concurrent call will get a different batch of rows
         select_stmt = (
             select(RefreshTokenModel.id)
             .where(
@@ -165,6 +169,7 @@ class RefreshTokenRepository:
                 | (RefreshTokenModel.revoked_at.is_not(None))
             )
             .limit(batch_size)
+            .with_for_update(skip_locked=True)
         )
         result = await self._session.execute(select_stmt)
         ids_to_delete = [row[0] for row in result.fetchall()]
@@ -172,12 +177,13 @@ class RefreshTokenRepository:
         if not ids_to_delete:
             return 0
 
-        # Delete by IDs
+        # Delete by IDs and get actual count
         delete_stmt = delete(RefreshTokenModel).where(RefreshTokenModel.id.in_(ids_to_delete))
-        await self._session.execute(delete_stmt)
+        delete_result = await self._session.execute(delete_stmt)
         await self._session.flush()
 
-        count = len(ids_to_delete)
+        # Use rowcount from DELETE to get actual deleted count
+        count = delete_result.rowcount
         logger.info(
             "refresh_tokens_cleaned",
             count=count,

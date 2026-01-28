@@ -326,6 +326,17 @@ class IdentityPlanKitConfig(BaseSettings):
         "Allows clients to safely retry refresh requests within this window.",
     )
 
+    # Quota consumption idempotency
+    quota_idempotency_ttl_seconds: int = Field(
+        default=60,
+        ge=0,
+        le=300,
+        description="TTL for quota consumption idempotency cache in seconds. "
+        "When an idempotency_key is provided to check_and_consume_quota(), "
+        "duplicate requests within this window return the cached result "
+        "instead of consuming quota again. Set to 0 to disable idempotency.",
+    )
+
     # Rate limiting
     rate_limit_login: str = Field(
         default="20/minute",
@@ -342,6 +353,14 @@ class IdentityPlanKitConfig(BaseSettings):
     rate_limit_logout: str = Field(
         default="10/minute",
         description="Rate limit for logout endpoint",
+    )
+    rate_limit_profile: str = Field(
+        default="60/minute",
+        description="Rate limit for profile endpoints (/auth/me, /auth/profile)",
+    )
+    rate_limit_plans: str = Field(
+        default="60/minute",
+        description="Rate limit for plan endpoints (/plans)",
     )
 
     # Proxy settings

@@ -11,6 +11,7 @@ from identity_plan_kit.plans.dto.responses import (
     PlansListResponse,
 )
 from identity_plan_kit.shared.logging import get_logger
+from identity_plan_kit.shared.rate_limiter import get_rate_limiter
 from identity_plan_kit.shared.schemas import ResponseModel
 
 logger = get_logger(__name__)
@@ -27,6 +28,7 @@ def create_plans_router(config: IdentityPlanKitConfig) -> APIRouter:
         FastAPI router with plans endpoints
     """
     router = APIRouter(tags=["plans"])
+    rate_limiter = get_rate_limiter()
 
     @router.get(
         "",
@@ -35,6 +37,7 @@ def create_plans_router(config: IdentityPlanKitConfig) -> APIRouter:
         description="Get all available plans with their features and limits. "
         "This endpoint is optimized to fetch all data in minimal database queries.",
     )
+    @rate_limiter.limit(config.rate_limit_plans)
     async def get_all_plans(request: Request) -> ResponseModel[PlansListResponse]:
         """
         Get all plans with features and limits.
@@ -80,6 +83,7 @@ def create_plans_router(config: IdentityPlanKitConfig) -> APIRouter:
         summary="Get all features",
         description="Get all available features that can be used in plans.",
     )
+    @rate_limiter.limit(config.rate_limit_plans)
     async def get_all_features(request: Request) -> ResponseModel[FeaturesListResponse]:
         """
         Get all features.

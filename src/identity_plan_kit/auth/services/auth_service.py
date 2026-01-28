@@ -37,6 +37,8 @@ from identity_plan_kit.shared.security import (
     create_access_token,
     create_refresh_token,
     decode_token,
+    decrypt_from_cache,
+    encrypt_for_cache,
     hash_password,
     hash_token,
     verify_password,
@@ -347,17 +349,28 @@ class AuthService:
 
                 # Return the EXACT same tokens that were generated on first request
                 # This ensures true idempotency - client gets identical response
-                cached_access = cached_data.get("access_token")
-                cached_refresh = cached_data.get("refresh_token")
+                # SECURITY: Tokens are encrypted in cache - decrypt them
+                encrypted_access = cached_data.get("access_token_enc")
+                encrypted_refresh = cached_data.get("refresh_token_enc")
 
-                if cached_access and cached_refresh:
-                    return user, cached_access, cached_refresh
+                if encrypted_access and encrypted_refresh:
+                    cached_access = decrypt_from_cache(encrypted_access, self._secret_key)
+                    cached_refresh = decrypt_from_cache(encrypted_refresh, self._secret_key)
 
-                # Fallback: cache entry malformed, proceed with normal flow
-                logger.warning(
-                    "token_refresh_idempotency_cache_malformed",
-                    user_id=str(user.id),
-                )
+                    if cached_access and cached_refresh:
+                        return user, cached_access, cached_refresh
+
+                    # Decryption failed - possible key rotation or tampering
+                    logger.warning(
+                        "token_refresh_idempotency_decryption_failed",
+                        user_id=str(user.id),
+                    )
+                else:
+                    # Fallback: cache entry malformed, proceed with normal flow
+                    logger.warning(
+                        "token_refresh_idempotency_cache_malformed",
+                        user_id=str(user.id),
+                    )
 
         async with self._create_uow() as uow:
             # Find token by hash with row lock (prevents race condition)
@@ -405,7 +418,8 @@ class AuthService:
 
                 # P1 SECURITY FIX: Deactivate user to prevent further access
                 # User must contact support to reactivate
-                user = await uow.users.get_by_id(stored_token.user_id)
+                # Use FOR UPDATE to prevent race condition with concurrent requests
+                user = await uow.users.get_by_id(stored_token.user_id, for_update=True)
                 if user and user.is_active:
                     await uow.users.deactivate(
                         stored_token.user_id,
@@ -418,8 +432,11 @@ class AuthService:
 
                 raise TokenInvalidError("Token has been revoked - account secured")
 
-            # Get user
-            user = await uow.users.get_by_id(stored_token.user_id)
+            # Get user with FOR UPDATE lock to prevent race condition
+            # where user is deactivated between this check and token creation
+            # Without this, a deactivated user could get new tokens if the
+            # deactivation happens after this read but before the commit
+            user = await uow.users.get_by_id(stored_token.user_id, for_update=True)
             if user is None:
                 raise UserNotFoundError()
 
@@ -452,14 +469,15 @@ class AuthService:
 
             # Cache the actual tokens for idempotency
             # This ensures retries get the EXACT same tokens (true idempotency)
-            # Security note: Short TTL limits exposure window, and tokens
-            # are already transmitted over network. State store should be secured.
+            # SECURITY: Encrypt tokens before storing in cache to prevent
+            # exposure if cache (Redis) is compromised. Uses Fernet encryption
+            # with key derived from secret_key.
             await state_store.set(
                 idempotency_key,
                 {
                     "user_id": str(user.id),
-                    "access_token": access_token,
-                    "refresh_token": new_refresh_token,
+                    "access_token_enc": encrypt_for_cache(access_token, self._secret_key),
+                    "refresh_token_enc": encrypt_for_cache(new_refresh_token, self._secret_key),
                 },
                 ttl_seconds=self._config.token_refresh_idempotency_ttl_seconds,
             )
@@ -610,8 +628,9 @@ class AuthService:
         self._validate_password(password)
 
         async with self._create_uow() as uow:
-            # Get user with lock to prevent race conditions
-            user = await uow.users.get_by_id(user_id)
+            # Get user with FOR UPDATE lock to prevent race conditions
+            # This ensures user isn't deactivated between this check and password set
+            user = await uow.users.get_by_id(user_id, for_update=True)
 
             if user is None:
                 raise UserNotFoundError()

@@ -469,3 +469,119 @@ class TestHighContention:
             assert elapsed < 0.4, (
                 f"Reader took {elapsed:.2f}s, likely blocked by write lock"
             )
+
+
+class TestStaleWritePrevention:
+    """
+    Test stale write prevention after invalidation.
+
+    These tests verify that the cache rejects writes that fetch data
+    before an invalidation occurs, preventing stale data from being
+    re-cached after an update.
+    """
+
+    async def test_stale_write_rejected_after_invalidation(self):
+        """Writes with fetch_ts before invalidation are rejected."""
+        cache = PlanCache(ttl_seconds=60)
+        plan = create_test_plan("pro")
+
+        # Simulate: Request A fetches plan at T=100
+        fetch_ts_before = cache.get_fetch_timestamp()
+
+        # Simulate: Admin invalidates plan at T=101
+        await asyncio.sleep(0.001)  # Ensure time advances
+        await cache.invalidate("pro")
+
+        # Request A tries to cache stale data
+        result = await cache.set("pro", plan, fetched_at=fetch_ts_before)
+
+        # Stale write should be rejected
+        assert result is False
+        assert await cache.get("pro") is None
+
+    async def test_fresh_write_accepted_after_invalidation(self):
+        """Writes with fetch_ts after invalidation are accepted."""
+        cache = PlanCache(ttl_seconds=60)
+        plan = create_test_plan("pro")
+
+        # Invalidate first
+        await cache.invalidate("pro")
+        await asyncio.sleep(0.001)  # Ensure time advances
+
+        # Now fetch and cache
+        fetch_ts_after = cache.get_fetch_timestamp()
+        result = await cache.set("pro", plan, fetched_at=fetch_ts_after)
+
+        # Fresh write should succeed
+        assert result is True
+        assert await cache.get("pro") == plan
+
+    async def test_stale_write_rejected_after_invalidate_all(self):
+        """Writes with fetch_ts before invalidate_all are rejected."""
+        cache = PlanCache(ttl_seconds=60)
+        plans = [create_test_plan(f"plan_{i}") for i in range(5)]
+
+        # Fetch timestamps before invalidate_all
+        fetch_timestamps = [cache.get_fetch_timestamp() for _ in range(5)]
+
+        await asyncio.sleep(0.001)
+        await cache.invalidate_all()
+
+        # All stale writes should be rejected
+        for i, (plan, fetch_ts) in enumerate(zip(plans, fetch_timestamps)):
+            result = await cache.set(f"plan_{i}", plan, fetched_at=fetch_ts)
+            assert result is False
+
+    async def test_concurrent_invalidation_and_set(self):
+        """
+        Simulates race between fetch-set and invalidation.
+
+        Timeline:
+        - T=0: Request A fetches plan from DB (fetch_ts=0)
+        - T=1: Admin updates plan, calls invalidate()
+        - T=2: Request A tries to set stale data (should be rejected)
+        """
+        cache = PlanCache(ttl_seconds=60)
+        plan_v1 = create_test_plan("pro", "Pro v1")
+        plan_v2 = create_test_plan("pro", "Pro v2")
+
+        # Request A: fetch timestamp
+        fetch_ts_a = cache.get_fetch_timestamp()
+
+        # Concurrent operations
+        async def slow_db_fetch():
+            """Simulates slow DB query."""
+            await asyncio.sleep(0.1)
+            # Try to cache stale data
+            return await cache.set("pro", plan_v1, fetched_at=fetch_ts_a)
+
+        async def admin_update():
+            """Admin invalidates then caches new version."""
+            await asyncio.sleep(0.05)  # Invalidate happens during slow fetch
+            await cache.invalidate("pro")
+            # Admin could also set new version here
+            fresh_ts = cache.get_fetch_timestamp()
+            await cache.set("pro", plan_v2, fetched_at=fresh_ts)
+
+        results = await asyncio.gather(slow_db_fetch(), admin_update())
+
+        # Stale write should have been rejected
+        assert results[0] is False
+
+        # Cache should have v2 (fresh data)
+        cached = await cache.get("pro")
+        assert cached is not None
+        assert cached.name == "Pro v2"
+
+    async def test_set_without_fetch_ts_always_succeeds(self):
+        """For backwards compatibility, set without fetch_ts always succeeds."""
+        cache = PlanCache(ttl_seconds=60)
+        plan = create_test_plan("pro")
+
+        # Invalidate
+        await cache.invalidate("pro")
+
+        # Set without fetch_ts (backwards compatible mode)
+        result = await cache.set("pro", plan)  # No fetched_at
+        assert result is True
+        assert await cache.get("pro") == plan

@@ -22,12 +22,18 @@ class UserRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
-    async def get_by_id(self, user_id: UUID) -> User | None:
+    async def get_by_id(
+        self,
+        user_id: UUID,
+        for_update: bool = False,
+    ) -> User | None:
         """
         Get user by ID.
 
         Args:
             user_id: User UUID
+            for_update: If True, lock the row for update (prevents race conditions
+                in operations that depend on current user state like is_active)
 
         Returns:
             User entity or None if not found
@@ -35,6 +41,10 @@ class UserRepository:
         stmt = (
             select(UserModel).options(selectinload(UserModel.role)).where(UserModel.id == user_id)
         )
+
+        if for_update:
+            stmt = stmt.with_for_update()
+
         result = await self._session.execute(stmt)
         model = result.scalar_one_or_none()
 

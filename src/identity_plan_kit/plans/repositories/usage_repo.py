@@ -121,7 +121,7 @@ class UsageRepository:
         """
         Atomically check quota and consume if within limit.
 
-        P0 FIX: Prevents TOCTOU race condition by using conditional UPDATE
+        P0 FIX: Prevents TOCTOU race condition by using conditional UPDATE/INSERT
         that only succeeds if the resulting usage is within the limit.
 
         For unlimited quotas (limit=-1), this always succeeds.
@@ -145,41 +145,45 @@ class UsageRepository:
         if limit == -1:
             return await self.record_usage(user_plan_id, feature_id, amount, period)
 
-        # First, try to update existing record with atomic limit check
-        # This UPDATE only affects rows where current_usage + amount <= limit
-        update_stmt = (
-            update(FeatureUsageModel)
-            .where(
-                and_(
-                    FeatureUsageModel.user_plan_id == user_plan_id,
-                    FeatureUsageModel.feature_id == feature_id,
-                    FeatureUsageModel.start_period == start,
-                    FeatureUsageModel.end_period == end,
-                    # Atomic check: only update if result is within limit
-                    FeatureUsageModel.feature_usage + amount <= limit,
-                )
-            )
-            .values(feature_usage=FeatureUsageModel.feature_usage + amount)
-            .returning(FeatureUsageModel.feature_usage)
+        # Check if initial amount exceeds limit (fast fail)
+        if amount > limit:
+            raise QuotaExceededInRepoError(current_usage=0, limit=limit, requested=amount)
+
+        # Use INSERT...ON CONFLICT DO UPDATE with WHERE clause for atomic operation
+        # This handles both new record creation and existing record update atomically
+        #
+        # The WHERE clause on ON CONFLICT DO UPDATE ensures:
+        # - INSERT succeeds if no conflict and amount <= limit (guaranteed by check above)
+        # - UPDATE only happens if current_usage + amount <= limit
+        #
+        # If WHERE clause fails (limit would be exceeded), RETURNING returns nothing
+        upsert_stmt = insert(FeatureUsageModel).values(
+            id=uuid7(),
+            user_plan_id=user_plan_id,
+            feature_id=feature_id,
+            feature_usage=amount,
+            start_period=start,
+            end_period=end,
         )
-        result = await self._session.execute(update_stmt)
+
+        upsert_stmt = upsert_stmt.on_conflict_do_update(
+            constraint="uq_usage_plan_feature_period",
+            set_={"feature_usage": FeatureUsageModel.feature_usage + amount},
+            # Only update if the new total is within the limit
+            where=FeatureUsageModel.feature_usage + amount <= limit,
+        ).returning(FeatureUsageModel.feature_usage)
+
+        result = await self._session.execute(upsert_stmt)
         new_usage = result.scalar_one_or_none()
 
         if new_usage is not None:
             await self._session.flush()
             return new_usage
 
-        # UPDATE didn't match - either no record exists or limit would be exceeded
-        # Check if record exists to determine which case
+        # RETURNING was None - this means ON CONFLICT DO UPDATE's WHERE clause
+        # didn't match (limit would be exceeded)
+        # Get current usage for the error message
         current = await self.get_current_usage(user_plan_id, feature_id, period)
-
-        if current == 0:
-            # No existing record - check if initial amount is within limit
-            if amount > limit:
-                raise QuotaExceededInRepoError(current_usage=0, limit=limit, requested=amount)
-            # Create new record (INSERT part of upsert)
-            return await self.record_usage(user_plan_id, feature_id, amount, period)
-        # Record exists but update failed - quota would be exceeded
         raise QuotaExceededInRepoError(current_usage=current, limit=limit, requested=amount)
 
     async def get_all_usage(

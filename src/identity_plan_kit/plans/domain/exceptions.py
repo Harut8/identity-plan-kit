@@ -192,3 +192,33 @@ class UserNotFoundError(NotFoundError):
         self.user_id = user_id
         msg = f"User not found: {user_id}" if user_id else "User not found"
         super().__init__(message=msg, details={"user_id": user_id} if user_id else None)
+
+
+class PlanAuthorizationError(AuthorizationError):
+    """Raised when a plan operation is not authorized.
+
+    This exception is raised when the authorization callback returns False
+    for a privileged plan operation.
+    """
+
+    code = "PLAN_AUTHORIZATION_ERROR"
+    message = "Not authorized to perform this operation"
+
+    def __init__(
+        self,
+        message: str,
+        operation: str,
+        target_user_id: str,
+        caller_user_id: str | None = None,
+    ) -> None:
+        self.operation = operation
+        self.target_user_id = target_user_id
+        self.caller_user_id = caller_user_id
+        super().__init__(
+            message=message,
+            details={
+                "operation": operation,
+                "target_user_id": target_user_id,
+                "caller_user_id": caller_user_id,
+            },
+        )

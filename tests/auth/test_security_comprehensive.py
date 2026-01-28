@@ -31,6 +31,8 @@ from identity_plan_kit.shared.security import (
     create_access_token,
     create_refresh_token,
     decode_token,
+    decrypt_from_cache,
+    encrypt_for_cache,
     hash_token,
 )
 
@@ -625,3 +627,109 @@ class TestJTIUniqueness:
         payload = decode_token(token, secret, mock_config.algorithm)
         # jti may or may not be present for access tokens
         # The important thing is access tokens are validated by signature, not DB lookup
+
+
+class TestCacheEncryption:
+    """Tests for cache data encryption (SECURITY FIX for plaintext token storage)."""
+
+    def test_encrypt_decrypt_round_trip(
+        self,
+        mock_config: IdentityPlanKitConfig,
+    ):
+        """Encryption and decryption round trip works correctly."""
+        secret = mock_config.secret_key.get_secret_value()
+        original = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.test_payload.signature"
+
+        encrypted = encrypt_for_cache(original, secret)
+        decrypted = decrypt_from_cache(encrypted, secret)
+
+        assert decrypted == original
+
+    def test_encrypted_data_not_plaintext(
+        self,
+        mock_config: IdentityPlanKitConfig,
+    ):
+        """Encrypted data should not contain plaintext."""
+        secret = mock_config.secret_key.get_secret_value()
+        sensitive = "my-super-secret-jwt-token-12345"
+
+        encrypted = encrypt_for_cache(sensitive, secret)
+
+        # Encrypted data should not contain the original
+        assert sensitive not in encrypted
+        # Should be base64-encoded Fernet ciphertext
+        assert encrypted.startswith("gAAAAA")  # Fernet version byte
+
+    def test_different_encryption_each_time(
+        self,
+        mock_config: IdentityPlanKitConfig,
+    ):
+        """Same plaintext should produce different ciphertext (IV randomness)."""
+        secret = mock_config.secret_key.get_secret_value()
+        plaintext = "same-data-to-encrypt"
+
+        encrypted1 = encrypt_for_cache(plaintext, secret)
+        encrypted2 = encrypt_for_cache(plaintext, secret)
+
+        # Due to random IV, same plaintext produces different ciphertext
+        assert encrypted1 != encrypted2
+
+        # But both decrypt to same value
+        assert decrypt_from_cache(encrypted1, secret) == plaintext
+        assert decrypt_from_cache(encrypted2, secret) == plaintext
+
+    def test_wrong_key_returns_none(
+        self,
+        mock_config: IdentityPlanKitConfig,
+    ):
+        """Decryption with wrong key returns None (not raises exception)."""
+        secret1 = mock_config.secret_key.get_secret_value()
+        secret2 = "a-completely-different-secret-key-32chars"
+
+        encrypted = encrypt_for_cache("sensitive-data", secret1)
+        decrypted = decrypt_from_cache(encrypted, secret2)
+
+        assert decrypted is None
+
+    def test_tampered_ciphertext_returns_none(
+        self,
+        mock_config: IdentityPlanKitConfig,
+    ):
+        """Tampered ciphertext returns None (HMAC validation fails)."""
+        secret = mock_config.secret_key.get_secret_value()
+
+        encrypted = encrypt_for_cache("sensitive-data", secret)
+        # Tamper with the ciphertext
+        tampered = encrypted[:-5] + "XXXXX"
+
+        decrypted = decrypt_from_cache(tampered, secret)
+        assert decrypted is None
+
+    def test_invalid_base64_returns_none(
+        self,
+        mock_config: IdentityPlanKitConfig,
+    ):
+        """Invalid base64 input returns None."""
+        secret = mock_config.secret_key.get_secret_value()
+
+        decrypted = decrypt_from_cache("not-valid-base64!!!", secret)
+        assert decrypted is None
+
+    def test_encryption_validates_secret_key_length(self):
+        """Encryption validates minimum secret key length."""
+        short_key = "tooshort"
+
+        with pytest.raises(ValueError, match="at least"):
+            encrypt_for_cache("data", short_key)
+
+    def test_decryption_validates_secret_key_length(
+        self,
+        mock_config: IdentityPlanKitConfig,
+    ):
+        """Decryption validates minimum secret key length."""
+        secret = mock_config.secret_key.get_secret_value()
+        encrypted = encrypt_for_cache("data", secret)
+
+        # Trying to decrypt with short key returns None (validation fails)
+        result = decrypt_from_cache(encrypted, "tooshort")
+        assert result is None

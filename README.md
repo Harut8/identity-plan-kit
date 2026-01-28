@@ -13,6 +13,183 @@ Modern FastAPI library for authentication, RBAC, subscription plans, and usage t
 - **Account Lockout**: Brute-force protection
 - **CLI Tools**: Database migrations and management
 
+---
+
+## What IPK Provides vs What You Must Implement
+
+### Provided Out of the Box
+
+| Feature | Description |
+|---------|-------------|
+| **Google OAuth Authentication** | Complete OAuth 2.0 flow with CSRF protection |
+| **JWT Token Management** | Access/refresh token generation, validation, and rotation |
+| **Token Theft Detection** | Automatic account deactivation when revoked token is reused |
+| **Default Roles** | Pre-configured `admin` and `user` roles |
+| **Default Plans** | Pre-configured `free` and `pro` plans |
+| **Permission Infrastructure** | `check_permission()`, `require_permission()` methods |
+| **Atomic Quota Checking** | Race-condition safe quota consumption (TOCTOU protected) |
+| **Account Lockout** | Brute-force protection with configurable thresholds |
+| **Token Cleanup** | Automatic expired token removal |
+| **Health Checks** | Kubernetes-ready `/health/live` and `/health/ready` probes |
+| **Graceful Shutdown** | Request draining before shutdown |
+| **Database Migrations** | All tables created via `ipk db upgrade` |
+| **Prometheus Metrics** | Optional observability (requires `[metrics]` extra) |
+| **Audit Logging** | Security events logged automatically |
+| **Idempotent Token Refresh** | Duplicate refresh requests return same tokens (30s window) |
+| **Idempotent Quota Consumption** | When `idempotency_key` provided, prevents double-deduction |
+| **Rate Limiting** | Configurable per-endpoint rate limits |
+
+### You Must Implement
+
+| Responsibility | Why | Example |
+|----------------|-----|---------|
+| **Define Features** | IPK doesn't know what features your app has | `"api_calls"`, `"ai_generations"`, `"storage_gb"` |
+| **Assign Features to Plans** | Business decision about what's included | Free: 100 API calls, Pro: unlimited |
+| **Set Plan Limits** | Your pricing/quota decisions | `{"api_calls": 1000, "ai_generations": 50}` |
+| **Define Permission Codes** | App-specific access control | `"admin.users.delete"`, `"reports.export"` |
+| **Assign Permissions to Roles** | Which roles can do what | Admin gets `"admin.*"`, User gets `"feature.use"` |
+| **Payment Webhook Integration** | IPK doesn't handle payments | Call `plan_service.assign_plan()` from Stripe webhook |
+| **Webhook Deduplication** | Payment providers retry webhooks | Check `event_id` before processing (see below) |
+| **Quota Checks in Routes** | IPK doesn't auto-enforce quotas | Call `check_and_consume_quota()` in your endpoints |
+| **Authorization for Plan Ops** | IPK doesn't verify callers by default | Verify webhook signatures, check admin role |
+
+---
+
+## Critical Warnings
+
+### Production Deployments (Multi-Instance)
+
+> **Redis is REQUIRED for multi-instance deployments**
+
+Without Redis, each instance has its own:
+- OAuth state storage (login fails if callback hits different instance)
+- Rate limit counters (users bypass limits via different instances)
+- Permission cache (inconsistent permissions across instances)
+
+```bash
+# Set Redis URL for production
+IPK_REDIS_URL=redis://localhost:6379/0
+IPK_REQUIRE_REDIS=true  # Fail-fast if Redis unavailable
+```
+
+### Token Theft Protection
+
+When a refresh token is used **after being revoked**, IPK assumes token theft:
+1. ALL tokens for that user are revoked
+2. User account is **automatically deactivated**
+3. User must contact support to reactivate
+
+This is intentional security behavior, not a bug.
+
+### Webhook Idempotency (NOT Auto-Handled)
+
+**Plan management methods do NOT handle idempotency.** If your webhook provider retries requests (Stripe retries on timeout), duplicate calls will create issues.
+
+**You MUST implement deduplication:**
+
+```python
+@app.post("/webhooks/stripe")
+async def stripe_webhook(request: Request):
+    event = stripe.Webhook.construct_event(...)
+
+    # CRITICAL: Check if already processed
+    if await is_event_processed(event.id):
+        return {"status": "already_processed"}
+
+    if event.type == "checkout.session.completed":
+        await kit.plan_service.assign_plan(
+            user_id=UUID(event.data.object.client_reference_id),
+            plan_code="pro",
+        )
+
+    await mark_event_processed(event.id)
+    return {"status": "ok"}
+```
+
+### Authorization is Your Responsibility
+
+Plan management methods (`assign_plan`, `cancel_plan`, `update_plan_limits`, `reset_usage`) are **privileged operations**. IPK does NOT verify the caller is authorized.
+
+**You MUST verify authorization before calling:**
+
+```python
+# Option 1: Verify in your code before calling
+@app.post("/admin/users/{user_id}/plan")
+async def admin_assign_plan(user_id: UUID, current_user: User = Depends(CurrentUser(kit))):
+    # Verify caller is admin
+    await kit.rbac_service.require_permission(
+        current_user.id, current_user.role_id, "admin.plans.manage"
+    )
+    await kit.plan_service.assign_plan(user_id=user_id, plan_code="pro")
+
+# Option 2: Configure authorization callback
+async def check_authorization(operation: str, target_user_id: UUID, context: dict | None) -> bool:
+    if context and context.get("is_webhook"):
+        return True  # Verified webhooks are authorized
+    if context and context.get("is_admin"):
+        return True
+    return False
+
+kit = IdentityPlanKit(config, authorization_callback=check_authorization)
+```
+
+---
+
+## Integration Examples
+
+### Quota Tracking in Routes
+
+```python
+@app.post("/generate")
+async def generate(user: User = Depends(CurrentUser(kit))):
+    usage = await kit.plan_service.check_and_consume_quota(
+        user_id=user.id,
+        feature_code="ai_generations",
+        amount=1,
+        idempotency_key=request.headers.get("X-Idempotency-Key"),  # Safe retries
+    )
+
+    if not usage.has_access:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Quota exceeded: {usage.used}/{usage.limit}"
+        )
+
+    # Your feature logic here
+    return {"remaining": usage.remaining}
+```
+
+### Permission Enforcement
+
+```python
+@app.delete("/admin/users/{user_id}")
+async def delete_user(user_id: UUID, current_user: User = Depends(CurrentUser(kit))):
+    await kit.rbac_service.require_permission(
+        user_id=current_user.id,
+        role_id=current_user.role_id,
+        permission_code="admin.users.delete",
+    )
+    # Delete logic here
+```
+
+### Idempotency for Quota Consumption
+
+```python
+# Generate a unique key per logical operation
+idempotency_key = f"{user.id}:{request_id}:generate_image"
+
+# First request: checks quota, consumes 1, caches result
+# Retry request: returns cached result, no double-deduction
+result = await kit.plan_service.check_and_consume_quota(
+    user_id=user.id,
+    feature_code="ai_generation",
+    amount=1,
+    idempotency_key=idempotency_key,
+)
+```
+
+---
+
 ## Installation
 
 ```bash
@@ -347,6 +524,26 @@ All configuration is via environment variables or `IdentityPlanKitConfig`:
 | `IPK_METRICS_PATH` | Path for metrics endpoint | `/metrics` |
 | `IPK_ENABLE_AUTO_CLEANUP` | Auto cleanup expired tokens | `true` |
 | `IPK_CLEANUP_INTERVAL_HOURS` | Cleanup interval in hours | `6.0` |
+| `IPK_DATABASE_STATEMENT_TIMEOUT_MS` | PostgreSQL statement timeout | `30000` |
+| `IPK_TOKEN_REFRESH_IDEMPOTENCY_TTL_SECONDS` | Token refresh idempotency window | `30` |
+| `IPK_QUOTA_IDEMPOTENCY_TTL_SECONDS` | Quota consumption idempotency window | `60` |
+| `IPK_REQUIRE_REDIS` | Fail if Redis unavailable | Auto (true in prod) |
+
+### Important Configuration Notes
+
+**Database Statement Timeout**: Long-running queries are killed after 30s by default. Adjust for migrations:
+
+```bash
+# For API servers (shorter timeout)
+IPK_DATABASE_STATEMENT_TIMEOUT_MS=10000  # 10 seconds
+
+# For migration scripts (longer timeout)
+IPK_DATABASE_STATEMENT_TIMEOUT_MS=300000  # 5 minutes
+```
+
+**Token Refresh Idempotency**: Duplicate refresh requests within 30s return the same tokens. This prevents "token revoked" errors when clients retry due to network issues.
+
+**Quota Idempotency**: When `idempotency_key` is provided to `check_and_consume_quota()`, duplicate requests within 60s return cached results without double-deducting.
 
 ## Prometheus Metrics (Optional)
 
