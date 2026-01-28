@@ -1150,7 +1150,7 @@ class PlanService:
         This is an optimized method that loads all plans with their
         nested relationships in a minimal number of queries.
 
-        Plans are cached individually after being fetched for subsequent
+        Plans are cached as a complete list and individually for subsequent
         single-plan lookups.
 
         Args:
@@ -1159,15 +1159,19 @@ class PlanService:
         Returns:
             List of all Plan entities with permissions and limits
         """
+        # Check cache first
+        cached_plans = await self._plan_cache.get_all()
+        if cached_plans is not None:
+            return cached_plans
+
         # Get fetch timestamp BEFORE DB query for stale write prevention
         fetch_ts = self._plan_cache.get_fetch_timestamp()
 
         async with self._create_uow(session=session) as uow:
             plans = await uow.plans.get_all_plans()
 
-            # Cache each plan for future single-plan lookups
-            for plan in plans:
-                await self._plan_cache.set(plan.code, plan, fetched_at=fetch_ts)
+            # Cache the complete list and individual plans
+            await self._plan_cache.set_all(plans, fetched_at=fetch_ts)
 
             logger.debug(
                 "all_plans_loaded",

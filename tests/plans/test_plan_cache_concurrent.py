@@ -585,3 +585,108 @@ class TestStaleWritePrevention:
         result = await cache.set("pro", plan)  # No fetched_at
         assert result is True
         assert await cache.get("pro") == plan
+
+
+class TestAllPlansCache:
+    """Tests for the all-plans cache (get_all/set_all)."""
+
+    async def test_get_all_returns_none_when_empty(self):
+        """get_all returns None when cache is empty."""
+        cache = PlanCache(ttl_seconds=60)
+        result = await cache.get_all()
+        assert result is None
+
+    async def test_set_all_and_get_all(self):
+        """set_all caches plans, get_all returns them."""
+        cache = PlanCache(ttl_seconds=60)
+        plans = [create_test_plan(f"plan_{i}") for i in range(3)]
+
+        result = await cache.set_all(plans)
+        assert result is True
+
+        cached = await cache.get_all()
+        assert cached is not None
+        assert len(cached) == 3
+        assert all(p.code in [f"plan_{i}" for i in range(3)] for p in cached)
+
+    async def test_set_all_populates_individual_cache(self):
+        """set_all also populates individual plan cache entries."""
+        cache = PlanCache(ttl_seconds=60)
+        plans = [create_test_plan(f"plan_{i}") for i in range(3)]
+
+        await cache.set_all(plans)
+
+        # Individual plans should be cached
+        for i in range(3):
+            cached = await cache.get(f"plan_{i}")
+            assert cached is not None
+            assert cached.code == f"plan_{i}"
+
+    async def test_invalidate_clears_all_plans_cache(self):
+        """Invalidating a single plan clears the all-plans cache."""
+        cache = PlanCache(ttl_seconds=60)
+        plans = [create_test_plan(f"plan_{i}") for i in range(3)]
+
+        await cache.set_all(plans)
+        assert await cache.get_all() is not None
+
+        # Invalidate a single plan
+        await cache.invalidate("plan_1")
+
+        # All-plans cache should be cleared
+        assert await cache.get_all() is None
+
+        # Other individual plans should still be cached
+        assert await cache.get("plan_0") is not None
+        assert await cache.get("plan_2") is not None
+
+    async def test_invalidate_all_clears_all_plans_cache(self):
+        """invalidate_all clears the all-plans cache."""
+        cache = PlanCache(ttl_seconds=60)
+        plans = [create_test_plan(f"plan_{i}") for i in range(3)]
+
+        await cache.set_all(plans)
+        assert await cache.get_all() is not None
+
+        await cache.invalidate_all()
+
+        assert await cache.get_all() is None
+
+    async def test_all_plans_cache_expires(self):
+        """All-plans cache respects TTL."""
+        cache = PlanCache(ttl_seconds=1)
+        plans = [create_test_plan(f"plan_{i}") for i in range(3)]
+
+        await cache.set_all(plans)
+        assert await cache.get_all() is not None
+
+        # Wait for expiration
+        await asyncio.sleep(1.1)
+
+        assert await cache.get_all() is None
+
+    async def test_set_all_stale_write_rejected(self):
+        """set_all with stale fetch_ts is rejected after invalidate_all."""
+        cache = PlanCache(ttl_seconds=60)
+        plans = [create_test_plan(f"plan_{i}") for i in range(3)]
+
+        # Get fetch timestamp before invalidation
+        fetch_ts = cache.get_fetch_timestamp()
+
+        await asyncio.sleep(0.001)
+        await cache.invalidate_all()
+
+        # Stale write should be rejected
+        result = await cache.set_all(plans, fetched_at=fetch_ts)
+        assert result is False
+        assert await cache.get_all() is None
+
+    async def test_disabled_cache_returns_none(self):
+        """Disabled cache (ttl=0) returns None for get_all."""
+        cache = PlanCache(ttl_seconds=0)
+        plans = [create_test_plan(f"plan_{i}") for i in range(3)]
+
+        result = await cache.set_all(plans)
+        assert result is False
+
+        assert await cache.get_all() is None

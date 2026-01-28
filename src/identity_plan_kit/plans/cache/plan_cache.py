@@ -27,6 +27,20 @@ class PlanCacheEntry:
         return datetime.now(UTC) > self.expires_at
 
 
+@dataclass
+class AllPlansCacheEntry:
+    """Cache entry for the complete list of all plans."""
+
+    plans: list[Plan]
+    expires_at: datetime
+    fetched_at: float = field(default_factory=time.monotonic)
+
+    @property
+    def is_expired(self) -> bool:
+        """Check if entry has expired."""
+        return datetime.now(UTC) > self.expires_at
+
+
 class PlanCache:
     """
     In-memory plan cache.
@@ -69,6 +83,8 @@ class PlanCache:
         self._invalidated_at: dict[str, float] = {}
         # Global invalidation timestamp for invalidate_all()
         self._global_invalidated_at: float = 0.0
+        # Cache for the complete list of all plans
+        self._all_plans_cache: AllPlansCacheEntry | None = None
 
     async def get(self, plan_code: str) -> Plan | None:
         """
@@ -174,12 +190,80 @@ class PlanCache:
         self._cache[plan_code] = entry
         return True
 
+    async def get_all(self) -> list[Plan] | None:
+        """
+        Get cached list of all plans.
+
+        This operation is lock-free for better performance under high concurrency.
+
+        Returns:
+            List of all Plan entities or None if not cached/expired
+        """
+        if not self._enabled:
+            return None
+
+        entry = self._all_plans_cache
+        if entry is None:
+            return None
+
+        if entry.is_expired:
+            return None
+
+        logger.debug("all_plans_cache_hit", count=len(entry.plans))
+        return entry.plans
+
+    async def set_all(
+        self,
+        plans: list[Plan],
+        fetched_at: float | None = None,
+    ) -> bool:
+        """
+        Cache the complete list of all plans.
+
+        Also populates individual plan entries for single-plan lookups.
+
+        Args:
+            plans: List of all Plan entities to cache
+            fetched_at: Monotonic timestamp when plans were fetched from DB.
+                If provided, rejects stale writes after invalidation.
+
+        Returns:
+            True if cached, False if rejected as stale
+        """
+        if not self._enabled:
+            return False
+
+        # Check for stale write if fetched_at is provided
+        if fetched_at is not None and fetched_at < self._global_invalidated_at:
+            logger.debug(
+                "all_plans_cache_stale_write_rejected",
+                reason="global_invalidation",
+                fetched_at=fetched_at,
+                invalidated_at=self._global_invalidated_at,
+            )
+            return False
+
+        # Cache the all-plans list
+        self._all_plans_cache = AllPlansCacheEntry(
+            plans=plans,
+            expires_at=datetime.now(UTC) + self._ttl,
+            fetched_at=fetched_at or time.monotonic(),
+        )
+
+        # Also populate individual plan entries
+        for plan in plans:
+            await self.set(plan.code, plan, fetched_at=fetched_at)
+
+        logger.debug("all_plans_cached", count=len(plans))
+        return True
+
     async def invalidate(self, plan_code: str) -> None:
         """
         Invalidate cached plan by code.
 
         Records the invalidation timestamp to prevent stale writes from
         concurrent requests that fetched data before invalidation.
+        Also invalidates the all-plans cache since it contains stale data.
 
         Args:
             plan_code: Plan code to invalidate
@@ -189,6 +273,8 @@ class PlanCache:
         self._invalidated_at[plan_code] = time.monotonic()
         # dict.pop() is atomic in Python
         self._cache.pop(plan_code, None)
+        # Also invalidate the all-plans cache since it now contains stale data
+        self._all_plans_cache = None
         logger.debug("plan_cache_invalidated", plan_code=plan_code)
 
     async def invalidate_all(self) -> None:
@@ -202,6 +288,7 @@ class PlanCache:
             # Record global invalidation timestamp BEFORE clearing
             self._global_invalidated_at = time.monotonic()
             self._cache.clear()
+            self._all_plans_cache = None
             # Also clear key-specific invalidation timestamps to prevent memory growth
             self._invalidated_at.clear()
             logger.info("plan_cache_cleared")
