@@ -23,14 +23,22 @@ class BaseError(Exception):
         self.details = details
         super().__init__(self.message)
 
+    @property
+    def context(self) -> dict[str, Any] | None:
+        """Alias for details to support context naming convention."""
+        return self.details
+
     def to_dict(self) -> dict[str, Any]:
         """Convert exception to error response dict."""
+        error_content: dict[str, Any] = {
+            "code": self.code,
+            "message": self.message,
+        }
+        if self.details:
+            error_content["context"] = self.details
         return {
-            "error": {
-                "code": self.code,
-                "message": self.message,
-                "details": self.details,
-            }
+            "success": False,
+            "error": error_content,
         }
 
 

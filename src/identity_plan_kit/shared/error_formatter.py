@@ -113,10 +113,11 @@ class DefaultErrorFormatter(ErrorFormatter):
     Produces responses in the format:
         ```json
         {
+            "success": false,
             "error": {
                 "code": "ERROR_CODE",
                 "message": "Human-readable message",
-                "details": { ... }
+                "context": { ... }
             }
         }
         ```
@@ -131,15 +132,16 @@ class DefaultErrorFormatter(ErrorFormatter):
         details: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Format error in the default library format."""
-        content: dict[str, Any] = {
-            "error": {
-                "code": code,
-                "message": message,
-            }
+        error_content: dict[str, Any] = {
+            "code": code,
+            "message": message,
         }
         if details:
-            content["error"]["details"] = details
-        return content
+            error_content["context"] = details
+        return {
+            "success": False,
+            "error": error_content,
+        }
 
     def create_response(
         self,

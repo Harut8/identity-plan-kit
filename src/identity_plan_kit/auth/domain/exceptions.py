@@ -35,6 +35,27 @@ class TokenInvalidError(AuthError):
     message = "Invalid token"
 
 
+class RefreshTokenMissingError(AuthError):
+    """Refresh token not provided."""
+
+    code = "REFRESH_TOKEN_MISSING"
+    message = "Refresh token not provided"
+
+
+class RefreshTokenInvalidError(AuthError):
+    """Refresh token is invalid."""
+
+    code = "REFRESH_TOKEN_INVALID"
+    message = "Invalid refresh token"
+
+
+class RefreshTokenExpiredError(AuthError):
+    """Refresh token has expired."""
+
+    code = "REFRESH_TOKEN_EXPIRED"
+    message = "Refresh token has expired"
+
+
 class UserNotFoundError(NotFoundError):
     """User not found."""
 

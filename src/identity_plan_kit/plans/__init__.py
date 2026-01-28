@@ -9,6 +9,10 @@ from identity_plan_kit.plans.domain.entities import Feature, Plan, PlanLimit, Us
 from identity_plan_kit.plans.domain.exceptions import (
     FeatureNotAvailableError,
     FeatureNotFoundError,
+    InvalidCustomLimitsError,
+    InvalidPlanDatesError,
+    PlanAssignmentError,
+    PlanAuthorizationError,
     PlanExpiredError,
     PlanNotFoundError,
     QuotaExceededError,
@@ -26,7 +30,11 @@ __all__ = [
     # Exceptions
     "FeatureNotAvailableError",
     "FeatureNotFoundError",
+    "InvalidCustomLimitsError",
+    "InvalidPlanDatesError",
     "Plan",
+    "PlanAssignmentError",
+    "PlanAuthorizationError",
     "PlanExpiredError",
     "PlanLimit",
     "PlanNotFoundError",

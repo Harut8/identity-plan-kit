@@ -9,6 +9,10 @@ from fastapi.responses import JSONResponse
 
 from identity_plan_kit.auth.domain.exceptions import (
     AuthError,
+    OAuthError,
+    RefreshTokenExpiredError,
+    RefreshTokenInvalidError,
+    RefreshTokenMissingError,
     TokenExpiredError,
     TokenInvalidError,
     UserInactiveError,
@@ -16,6 +20,7 @@ from identity_plan_kit.auth.domain.exceptions import (
 )
 from identity_plan_kit.plans.domain.exceptions import (
     FeatureNotAvailableError,
+    PlanAuthorizationError,
     PlanExpiredError,
     PlanNotFoundError,
     QuotaExceededError,
@@ -183,6 +188,59 @@ async def token_invalid_handler(request: Request, exc: TokenInvalidError) -> JSO
     )
 
 
+async def refresh_token_missing_handler(
+    request: Request, exc: RefreshTokenMissingError
+) -> JSONResponse:
+    """Handle missing refresh token errors."""
+    return create_error_response(
+        request=request,
+        status_code=401,
+        code=exc.code,
+        message="Refresh token not provided. Please log in again.",
+    )
+
+
+async def refresh_token_invalid_handler(
+    request: Request, exc: RefreshTokenInvalidError
+) -> JSONResponse:
+    """Handle invalid refresh token errors."""
+    return create_error_response(
+        request=request,
+        status_code=401,
+        code=exc.code,
+        message="Invalid refresh token. Please log in again.",
+    )
+
+
+async def refresh_token_expired_handler(
+    request: Request, exc: RefreshTokenExpiredError
+) -> JSONResponse:
+    """Handle expired refresh token errors."""
+    return create_error_response(
+        request=request,
+        status_code=401,
+        code=exc.code,
+        message="Refresh token has expired. Please log in again.",
+    )
+
+
+async def oauth_error_handler(request: Request, exc: OAuthError) -> JSONResponse:
+    """Handle OAuth errors."""
+    logger.warning(
+        "oauth_error",
+        error_code=exc.code,
+        provider=exc.provider,
+        path=request.url.path,
+    )
+    return create_error_response(
+        request=request,
+        status_code=401,
+        code=exc.code,
+        message=exc.message,
+        details={"provider": exc.provider} if exc.provider else None,
+    )
+
+
 async def user_inactive_handler(request: Request, exc: UserInactiveError) -> JSONResponse:
     """Handle inactive user errors."""
     return create_error_response(
@@ -205,9 +263,10 @@ async def user_not_found_handler(request: Request, exc: UserNotFoundError) -> JS
 
 async def permission_denied_handler(request: Request, exc: PermissionDeniedError) -> JSONResponse:
     """Handle permission denied errors."""
+    permission = exc.permission_code
     logger.warning(
         "permission_denied",
-        permission=exc.permission_code,
+        permission=permission,
         path=request.url.path,
     )
     return create_error_response(
@@ -215,7 +274,7 @@ async def permission_denied_handler(request: Request, exc: PermissionDeniedError
         status_code=403,
         code=exc.code,
         message=exc.message,
-        details={"permission": exc.permission_code} if exc.permission_code else None,
+        details={"permission": permission} if permission else None,
     )
 
 
@@ -294,6 +353,33 @@ async def plan_not_found_handler(request: Request, exc: PlanNotFoundError) -> JS
         status_code=404,
         code=exc.code,
         message=exc.message,
+    )
+
+
+async def plan_authorization_error_handler(
+    request: Request,
+    exc: PlanAuthorizationError,
+) -> JSONResponse:
+    """Handle plan authorization errors.
+
+    Raised when a plan operation is not authorized (e.g., unauthorized plan assignment).
+    """
+    logger.warning(
+        "plan_authorization_error",
+        operation=exc.operation,
+        target_user_id=exc.target_user_id,
+        caller_user_id=exc.caller_user_id,
+        path=request.url.path,
+    )
+    return create_error_response(
+        request=request,
+        status_code=403,
+        code=exc.code,
+        message=exc.message,
+        details={
+            "operation": exc.operation,
+            "target_user_id": exc.target_user_id,
+        },
     )
 
 
@@ -478,6 +564,10 @@ def register_exception_handlers(
     # Auth errors
     app.add_exception_handler(TokenExpiredError, token_expired_handler)
     app.add_exception_handler(TokenInvalidError, token_invalid_handler)
+    app.add_exception_handler(RefreshTokenMissingError, refresh_token_missing_handler)
+    app.add_exception_handler(RefreshTokenInvalidError, refresh_token_invalid_handler)
+    app.add_exception_handler(RefreshTokenExpiredError, refresh_token_expired_handler)
+    app.add_exception_handler(OAuthError, oauth_error_handler)
     app.add_exception_handler(UserInactiveError, user_inactive_handler)
     app.add_exception_handler(UserNotFoundError, user_not_found_handler)
     app.add_exception_handler(AuthError, auth_error_handler)
@@ -492,6 +582,7 @@ def register_exception_handlers(
     app.add_exception_handler(FeatureNotAvailableError, feature_not_available_handler)
     app.add_exception_handler(UserPlanNotFoundError, user_plan_not_found_handler)
     app.add_exception_handler(PlanNotFoundError, plan_not_found_handler)
+    app.add_exception_handler(PlanAuthorizationError, plan_authorization_error_handler)
 
     # Base error (catch-all for domain errors)
     app.add_exception_handler(BaseError, base_error_handler)

@@ -21,9 +21,19 @@ class PermissionDeniedError(RBACError):
         permission: str | None = None,
         message: str | None = None,
     ) -> None:
-        self.permission = permission
+        self._permission = permission
         msg = message or (f"Permission denied: {permission}" if permission else "Permission denied")
         super().__init__(message=msg, details={"permission": permission} if permission else None)
+
+    @property
+    def permission(self) -> str | None:
+        """Get the permission code."""
+        return self._permission
+
+    @property
+    def permission_code(self) -> str | None:
+        """Alias for permission to support permission_code naming convention."""
+        return self._permission
 
 
 class RoleNotFoundError(NotFoundError):
