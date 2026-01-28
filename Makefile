@@ -20,6 +20,9 @@ ENV_FILE ?= $(shell \
 	else echo ""; \
 	fi)
 
+# PyPI config file (override with: make publish PYPIRC=path/to/.pypirc)
+PYPIRC ?= $(HOME)/.pypirc
+
 help: ## Show this help message
 	@echo "Usage: make [target]"
 	@echo ""
@@ -116,13 +119,33 @@ build-wheels: ## Build binary wheels for distribution
 	@echo "✓ Wheels built in dist/"
 	@ls -lh dist/*.whl
 
-publish-test: build ## Publish package to TestPyPI
+publish-test: build ## Publish package to TestPyPI (uses ~/.pypirc if present)
 	@echo "Publishing to TestPyPI..."
+ifeq ($(wildcard $(PYPIRC)),)
 	$(UV) publish --index testpypi
+else
+	@echo "Using credentials from $(PYPIRC)"
+	@TOKEN=$$(awk '/^\[testpypi\]/{found=1} found && /^password/{print $$3; exit}' $(PYPIRC)); \
+	if [ -n "$$TOKEN" ]; then \
+		$(UV) publish --index testpypi --token "$$TOKEN"; \
+	else \
+		$(UV) publish --index testpypi; \
+	fi
+endif
 
-publish: build ## Publish package to PyPI
+publish: build ## Publish package to PyPI (uses ~/.pypirc if present)
 	@echo "Publishing to PyPI..."
+ifeq ($(wildcard $(PYPIRC)),)
 	$(UV) publish
+else
+	@echo "Using credentials from $(PYPIRC)"
+	@TOKEN=$$(awk '/^\[pypi\]/{found=1} found && /^password/{print $$3; exit}' $(PYPIRC)); \
+	if [ -n "$$TOKEN" ]; then \
+		$(UV) publish --token "$$TOKEN"; \
+	else \
+		$(UV) publish; \
+	fi
+endif
 
 ci: check test-cov ## Run all CI checks (lint, format, typecheck, tests with coverage)
 	@echo "✓ All CI checks passed!"
