@@ -90,15 +90,47 @@ class PlanService:
         session_factory: async_sessionmaker[AsyncSession],
         plan_cache_ttl_seconds: int = DEFAULT_PLAN_CACHE_TTL_SECONDS,
         user_plan_cache_ttl_seconds: int = DEFAULT_PLAN_CACHE_TTL_SECONDS,
+        redis_url: str | None = None,
+        require_redis: bool = False,
         state_store_manager: StateStoreManager | None = None,
         authorization_callback: AuthorizationCallback | None = None,
     ) -> None:
         self._config = config
         self._session_factory = session_factory
-        self._plan_cache = PlanCache(ttl_seconds=plan_cache_ttl_seconds)
-        self._user_plan_cache = UserPlanCache(ttl_seconds=user_plan_cache_ttl_seconds)
+        self._plan_cache = PlanCache(
+            ttl_seconds=plan_cache_ttl_seconds,
+            redis_url=redis_url,
+            require_redis=require_redis,
+        )
+        self._user_plan_cache = UserPlanCache(
+            ttl_seconds=user_plan_cache_ttl_seconds,
+            redis_url=redis_url,
+            require_redis=require_redis,
+        )
         self._state_store_manager = state_store_manager
         self._authorization_callback = authorization_callback
+
+    async def startup(self) -> None:
+        """
+        Start the plan service.
+
+        Connects to Redis if configured for distributed caching.
+        Call this during application startup.
+        """
+        await self._plan_cache.connect()
+        await self._user_plan_cache.connect()
+        logger.info("plan_service_started")
+
+    async def shutdown(self) -> None:
+        """
+        Shutdown the plan service.
+
+        Disconnects from Redis if configured.
+        Call this during application shutdown.
+        """
+        await self._plan_cache.disconnect()
+        await self._user_plan_cache.disconnect()
+        logger.info("plan_service_stopped")
 
     def _create_uow(
         self,
@@ -1067,10 +1099,10 @@ class PlanService:
         session: AsyncSession | None = None,
     ) -> tuple[UserPlan, Plan] | None:
         """
-        Get user's active plan with full plan details in a single query.
+        Get user's active plan with full plan details.
 
         This is an optimized method that returns both the UserPlan and full Plan
-        (with permissions and limits) without making separate database calls.
+        (with permissions and limits). Results are cached for performance.
 
         Use this when you need both the user's subscription info AND the plan
         details (e.g., for profile responses).
@@ -1089,8 +1121,32 @@ class PlanService:
                 # Access user_plan.started_at, user_plan.ends_at, etc.
                 # Access plan.permissions, plan.limits, etc.
         """
+        # Check cache first
+        cached = await self._user_plan_cache.get(user_id)
+        if cached is not None:
+            user_plan, plan = cached
+            # Check if plan has expired since caching
+            if user_plan.is_expired:
+                await self._user_plan_cache.invalidate(user_id)
+                return None
+            logger.debug("user_plan_cache_hit", user_id=str(user_id))
+            return cached
+
+        # Cache miss - fetch from DB
+        fetch_ts = self._user_plan_cache.get_fetch_timestamp()
+
         async with self._create_uow(session=session) as uow:
-            return await uow.plans.get_user_active_plan_with_details(user_id)
+            result = await uow.plans.get_user_active_plan_with_details(user_id)
+
+            if result is not None:
+                user_plan, plan = result
+                # Cache the result
+                await self._user_plan_cache.set(
+                    user_id, user_plan, plan, fetched_at=fetch_ts
+                )
+                logger.debug("user_plan_cached", user_id=str(user_id))
+
+            return result
 
     # =========================================================================
     # Cache Management

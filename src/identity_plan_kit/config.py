@@ -243,7 +243,14 @@ class IdentityPlanKitConfig(BaseSettings):
         default=60,
         ge=0,
         le=3600,
-        description="Permission cache TTL (0 to disable)",
+        description="Permission cache TTL in seconds (0 to disable)",
+    )
+    plan_cache_ttl_seconds: int = Field(
+        default=300,
+        ge=0,
+        le=3600,
+        description="Plan cache TTL in seconds (0 to disable). "
+        "Applies to both plan data and user plan assignments.",
     )
 
     # Redis (for distributed deployments)

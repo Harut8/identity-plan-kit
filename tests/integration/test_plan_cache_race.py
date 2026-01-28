@@ -23,7 +23,7 @@ from uuid import uuid4
 
 import pytest
 
-from identity_plan_kit.plans.cache.plan_cache import PlanCache
+from identity_plan_kit.plans.cache.plan_cache import PlanCache, InMemoryPlanCache
 from identity_plan_kit.plans.domain.entities import Plan
 
 
@@ -308,7 +308,8 @@ class TestCacheInvalidationTiming:
 
         This is conservative - we prefer rejecting potentially stale data.
         """
-        cache = PlanCache(ttl_seconds=300)
+        # Use InMemoryPlanCache directly for internal attribute access
+        cache = InMemoryPlanCache(ttl_seconds=300)
 
         # Manually set invalidation timestamp
         invalidation_time = time.monotonic()

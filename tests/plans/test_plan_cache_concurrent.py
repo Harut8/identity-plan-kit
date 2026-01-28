@@ -16,7 +16,11 @@ from uuid import uuid4
 
 import pytest
 
-from identity_plan_kit.plans.cache.plan_cache import PlanCache, PlanCacheEntry
+from identity_plan_kit.plans.cache.plan_cache import (
+    PlanCache,
+    InMemoryPlanCache,
+    PlanCacheEntry,
+)
 from identity_plan_kit.plans.domain.entities import Plan
 
 pytestmark = pytest.mark.anyio
@@ -355,7 +359,8 @@ class TestExpirationRace:
 
     async def test_is_expired_check_is_atomic(self):
         """The is_expired check shouldn't cause issues during access."""
-        cache = PlanCache(ttl_seconds=300)
+        # Use InMemoryPlanCache directly for internal attribute access
+        cache = InMemoryPlanCache(ttl_seconds=300)
 
         # Create entry that's close to expiring
         plan = create_test_plan("test_plan")
@@ -428,7 +433,8 @@ class TestHighContention:
 
     async def test_lock_free_get_performance(self):
         """Lock-free gets should not be blocked by write operations."""
-        cache = PlanCache(ttl_seconds=300)
+        # Use InMemoryPlanCache directly for internal attribute access
+        cache = InMemoryPlanCache(ttl_seconds=300)
 
         # Pre-populate
         for i in range(100):

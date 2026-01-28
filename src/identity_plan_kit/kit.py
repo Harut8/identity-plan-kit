@@ -356,12 +356,17 @@ class IdentityPlanKit:
         self._plan_service = PlanService(
             self._config,
             self._session_factory,
+            plan_cache_ttl_seconds=self._config.plan_cache_ttl_seconds,
+            user_plan_cache_ttl_seconds=self._config.plan_cache_ttl_seconds,
+            redis_url=self._config.redis_url,
+            require_redis=self._config.require_redis or False,
             state_store_manager=get_state_store_manager(),
             authorization_callback=self._authorization_callback,
         )
 
         # Connect service backends (Redis cache, etc.)
         await self._rbac_service.startup()
+        await self._plan_service.startup()
 
         # Initialize health checker with component checks
         self._health_checker = init_health_checker(version=__version__)
@@ -423,6 +428,9 @@ class IdentityPlanKit:
         # Shutdown services
         if self._rbac_service:
             await self._rbac_service.shutdown()
+
+        if self._plan_service:
+            await self._plan_service.shutdown()
 
         await close_state_store()
 

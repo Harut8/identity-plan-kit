@@ -1,14 +1,119 @@
-"""Plan cache for fast plan lookups."""
+"""Plan cache for fast plan lookups with Redis support."""
 
 import asyncio
+import json
 import time
+from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from uuid import UUID
 
-from identity_plan_kit.plans.domain.entities import Plan
+from identity_plan_kit.plans.domain.entities import Plan, PlanLimit, PeriodType
 from identity_plan_kit.shared.logging import get_logger
 
 logger = get_logger(__name__)
+
+# Optional Redis support
+try:
+    import redis.asyncio as redis
+
+    REDIS_AVAILABLE = True
+except ImportError:
+    redis = None  # type: ignore[assignment]
+    REDIS_AVAILABLE = False
+
+
+# Keys for Redis
+ALL_PLANS_KEY = "_all_plans"
+
+
+def _plan_to_dict(plan: Plan) -> dict:
+    """Convert Plan entity to JSON-serializable dict."""
+    return {
+        "id": str(plan.id),
+        "code": plan.code,
+        "name": plan.name,
+        "permissions": list(plan.permissions),
+        "limits": {
+            code: {
+                "id": str(limit.id),
+                "plan_id": str(limit.plan_id),
+                "feature_id": str(limit.feature_id),
+                "feature_code": limit.feature_code,
+                "limit": limit.limit,
+                "period": limit.period.value if limit.period else None,
+            }
+            for code, limit in plan.limits.items()
+        },
+    }
+
+
+def _dict_to_plan(data: dict) -> Plan:
+    """Convert dict back to Plan entity."""
+    limits = {}
+    for code, limit_data in data.get("limits", {}).items():
+        limits[code] = PlanLimit(
+            id=UUID(limit_data["id"]),
+            plan_id=UUID(limit_data["plan_id"]),
+            feature_id=UUID(limit_data["feature_id"]),
+            feature_code=limit_data["feature_code"],
+            limit=limit_data["limit"],
+            period=PeriodType(limit_data["period"]) if limit_data["period"] else None,
+        )
+    return Plan(
+        id=UUID(data["id"]),
+        code=data["code"],
+        name=data["name"],
+        permissions=set(data.get("permissions", [])),
+        limits=limits,
+    )
+
+
+class AbstractPlanCache(ABC):
+    """Abstract base class for plan caching."""
+
+    @abstractmethod
+    async def get(self, plan_code: str) -> Plan | None:
+        """Get cached plan by code."""
+        pass
+
+    @abstractmethod
+    async def set(
+        self,
+        plan_code: str,
+        plan: Plan,
+        fetched_at: float | None = None,
+    ) -> bool:
+        """Cache plan by code."""
+        pass
+
+    @abstractmethod
+    async def get_all(self) -> list[Plan] | None:
+        """Get cached list of all plans."""
+        pass
+
+    @abstractmethod
+    async def set_all(
+        self,
+        plans: list[Plan],
+        fetched_at: float | None = None,
+    ) -> bool:
+        """Cache the complete list of all plans."""
+        pass
+
+    @abstractmethod
+    async def invalidate(self, plan_code: str) -> None:
+        """Invalidate cached plan by code."""
+        pass
+
+    @abstractmethod
+    async def invalidate_all(self) -> None:
+        """Invalidate all cached plans."""
+        pass
+
+    def get_fetch_timestamp(self) -> float:
+        """Get a monotonic timestamp for stale write prevention."""
+        return time.monotonic()
 
 
 @dataclass
@@ -17,8 +122,6 @@ class PlanCacheEntry:
 
     plan: Plan
     expires_at: datetime
-    # Monotonic timestamp when this entry was fetched from DB
-    # Used to detect stale writes after invalidation
     fetched_at: float = field(default_factory=time.monotonic)
 
     @property
@@ -41,7 +144,7 @@ class AllPlansCacheEntry:
         return datetime.now(UTC) > self.expires_at
 
 
-class PlanCache:
+class InMemoryPlanCache(AbstractPlanCache):
     """
     In-memory plan cache.
 
@@ -56,15 +159,11 @@ class PlanCache:
     This cache prevents stale writes after invalidation using a timestamp-based
     approach. When invalidate() is called, it records the invalidation time.
     Subsequent set() calls only succeed if their fetch timestamp is newer than
-    the last invalidation. This prevents the following race:
+    the last invalidation.
 
-    1. Request A: get() cache miss, starts DB fetch at T=100
-    2. Admin: update_plan() called, invalidate() called at T=101
-    3. Request A: set() called with plan fetched at T=100 - REJECTED (T=100 < T=101)
-
-    Note: Uses fine-grained locking to minimize contention. Read operations
-    (get) are lock-free since dict operations are atomic in Python. Write
-    operations (set, invalidate) use a lock only for cache-wide operations.
+    Warning:
+        For multi-instance deployments, use RedisPlanCache instead.
+        In-memory cache invalidation only affects the local instance.
     """
 
     def __init__(self, ttl_seconds: int = 300) -> None:
@@ -75,23 +174,17 @@ class PlanCache:
             ttl_seconds: Cache TTL in seconds (default: 5 minutes, 0 to disable)
         """
         self._ttl = timedelta(seconds=ttl_seconds)
+        self._ttl_seconds = ttl_seconds
         self._cache: dict[str, PlanCacheEntry] = {}
         self._write_lock = asyncio.Lock()
         self._enabled = ttl_seconds > 0
-        # Track when each key was last invalidated (monotonic time)
-        # Used to reject stale writes that started before invalidation
         self._invalidated_at: dict[str, float] = {}
-        # Global invalidation timestamp for invalidate_all()
         self._global_invalidated_at: float = 0.0
-        # Cache for the complete list of all plans
         self._all_plans_cache: AllPlansCacheEntry | None = None
 
     async def get(self, plan_code: str) -> Plan | None:
         """
         Get cached plan by code.
-
-        This operation is lock-free for better performance under high concurrency.
-        Expired entries are lazily cleaned up on next write operation.
 
         Args:
             plan_code: Plan code (e.g., "free", "pro")
@@ -102,36 +195,15 @@ class PlanCache:
         if not self._enabled:
             return None
 
-        # Lock-free read - dict.get() is atomic in Python
         entry = self._cache.get(plan_code)
 
         if entry is None:
             return None
 
         if entry.is_expired:
-            # Don't delete here to avoid race conditions
-            # Expired entries will be cleaned up on next write
             return None
 
         return entry.plan
-
-    def get_fetch_timestamp(self) -> float:
-        """
-        Get a monotonic timestamp to associate with a DB fetch.
-
-        Call this BEFORE fetching from the database, then pass the timestamp
-        to set() to enable stale write prevention.
-
-        Example::
-
-            fetch_ts = cache.get_fetch_timestamp()
-            plan = await db.get_plan(plan_code)  # Slow DB query
-            await cache.set(plan_code, plan, fetched_at=fetch_ts)
-
-        Returns:
-            Monotonic timestamp
-        """
-        return time.monotonic()
 
     async def set(
         self,
@@ -146,9 +218,6 @@ class PlanCache:
             plan_code: Plan code
             plan: Plan entity to cache
             fetched_at: Monotonic timestamp when the plan was fetched from DB.
-                If provided, the cache will reject stale writes that occurred
-                before the last invalidation. If not provided, the write is
-                always accepted (for backwards compatibility).
 
         Returns:
             True if the entry was cached, False if rejected as stale
@@ -156,28 +225,21 @@ class PlanCache:
         if not self._enabled:
             return False
 
-        # Check for stale write if fetched_at is provided
         if fetched_at is not None:
-            # Check global invalidation
             if fetched_at < self._global_invalidated_at:
                 logger.debug(
                     "plan_cache_stale_write_rejected",
                     plan_code=plan_code,
                     reason="global_invalidation",
-                    fetched_at=fetched_at,
-                    invalidated_at=self._global_invalidated_at,
                 )
                 return False
 
-            # Check key-specific invalidation
             key_invalidated_at = self._invalidated_at.get(plan_code, 0.0)
             if fetched_at < key_invalidated_at:
                 logger.debug(
                     "plan_cache_stale_write_rejected",
                     plan_code=plan_code,
                     reason="key_invalidation",
-                    fetched_at=fetched_at,
-                    invalidated_at=key_invalidated_at,
                 )
                 return False
 
@@ -186,19 +248,11 @@ class PlanCache:
             expires_at=datetime.now(UTC) + self._ttl,
             fetched_at=fetched_at or time.monotonic(),
         )
-        # dict assignment is atomic in Python, no lock needed for single key
         self._cache[plan_code] = entry
         return True
 
     async def get_all(self) -> list[Plan] | None:
-        """
-        Get cached list of all plans.
-
-        This operation is lock-free for better performance under high concurrency.
-
-        Returns:
-            List of all Plan entities or None if not cached/expired
-        """
+        """Get cached list of all plans."""
         if not self._enabled:
             return None
 
@@ -217,40 +271,23 @@ class PlanCache:
         plans: list[Plan],
         fetched_at: float | None = None,
     ) -> bool:
-        """
-        Cache the complete list of all plans.
-
-        Also populates individual plan entries for single-plan lookups.
-
-        Args:
-            plans: List of all Plan entities to cache
-            fetched_at: Monotonic timestamp when plans were fetched from DB.
-                If provided, rejects stale writes after invalidation.
-
-        Returns:
-            True if cached, False if rejected as stale
-        """
+        """Cache the complete list of all plans."""
         if not self._enabled:
             return False
 
-        # Check for stale write if fetched_at is provided
         if fetched_at is not None and fetched_at < self._global_invalidated_at:
             logger.debug(
                 "all_plans_cache_stale_write_rejected",
                 reason="global_invalidation",
-                fetched_at=fetched_at,
-                invalidated_at=self._global_invalidated_at,
             )
             return False
 
-        # Cache the all-plans list
         self._all_plans_cache = AllPlansCacheEntry(
             plans=plans,
             expires_at=datetime.now(UTC) + self._ttl,
             fetched_at=fetched_at or time.monotonic(),
         )
 
-        # Also populate individual plan entries
         for plan in plans:
             await self.set(plan.code, plan, fetched_at=fetched_at)
 
@@ -258,50 +295,23 @@ class PlanCache:
         return True
 
     async def invalidate(self, plan_code: str) -> None:
-        """
-        Invalidate cached plan by code.
-
-        Records the invalidation timestamp to prevent stale writes from
-        concurrent requests that fetched data before invalidation.
-        Also invalidates the all-plans cache since it contains stale data.
-
-        Args:
-            plan_code: Plan code to invalidate
-        """
-        # Record invalidation timestamp BEFORE removing entry
-        # This ensures any concurrent set() with older fetch_ts will be rejected
+        """Invalidate cached plan by code."""
         self._invalidated_at[plan_code] = time.monotonic()
-        # dict.pop() is atomic in Python
         self._cache.pop(plan_code, None)
-        # Also invalidate the all-plans cache since it now contains stale data
         self._all_plans_cache = None
         logger.debug("plan_cache_invalidated", plan_code=plan_code)
 
     async def invalidate_all(self) -> None:
-        """
-        Invalidate all cached plans.
-
-        Records a global invalidation timestamp to prevent any stale writes
-        from concurrent requests that fetched data before invalidation.
-        """
+        """Invalidate all cached plans."""
         async with self._write_lock:
-            # Record global invalidation timestamp BEFORE clearing
             self._global_invalidated_at = time.monotonic()
             self._cache.clear()
             self._all_plans_cache = None
-            # Also clear key-specific invalidation timestamps to prevent memory growth
             self._invalidated_at.clear()
             logger.info("plan_cache_cleared")
 
     async def cleanup_expired(self) -> int:
-        """
-        Remove expired entries from cache.
-
-        Call this periodically to prevent memory growth from expired entries.
-
-        Returns:
-            Number of entries removed
-        """
+        """Remove expired entries from cache."""
         async with self._write_lock:
             expired_keys = [
                 key for key, entry in self._cache.items() if entry.is_expired
@@ -310,10 +320,7 @@ class PlanCache:
                 del self._cache[key]
 
             if expired_keys:
-                logger.debug(
-                    "plan_cache_cleanup",
-                    removed_count=len(expired_keys),
-                )
+                logger.debug("plan_cache_cleanup", removed_count=len(expired_keys))
 
             return len(expired_keys)
 
@@ -321,3 +328,356 @@ class PlanCache:
     def size(self) -> int:
         """Get current cache size."""
         return len(self._cache)
+
+
+class RedisPlanCache(AbstractPlanCache):
+    """
+    Redis-backed plan cache for distributed deployments.
+
+    Use this when running multiple application instances behind a load balancer.
+    Ensures cache invalidation propagates to all instances.
+
+    Requires: pip install redis
+    """
+
+    def __init__(
+        self,
+        redis_url: str = "redis://localhost:6379/0",
+        ttl_seconds: int = 300,
+        key_prefix: str = "ipk:plan:",
+    ) -> None:
+        """
+        Initialize Redis plan cache.
+
+        Args:
+            redis_url: Redis connection URL
+            ttl_seconds: Cache TTL in seconds (0 to disable)
+            key_prefix: Prefix for cache keys
+        """
+        if not REDIS_AVAILABLE:
+            raise ImportError(
+                "Redis support requires the 'redis' package. Install with: pip install redis"
+            )
+
+        self._redis_url = redis_url
+        self._ttl_seconds = ttl_seconds
+        self._key_prefix = key_prefix
+        self._enabled = ttl_seconds > 0
+        self._client: redis.Redis[bytes] | None = None
+
+    def _make_key(self, plan_code: str) -> str:
+        """Create cache key for plan."""
+        return f"{self._key_prefix}{plan_code}"
+
+    async def connect(
+        self,
+        max_retries: int = 3,
+        base_delay: float = 0.5,
+    ) -> None:
+        """Connect to Redis with exponential backoff retry."""
+        self._client = redis.from_url(
+            self._redis_url,
+            encoding="utf-8",
+            decode_responses=False,
+        )
+
+        last_error: Exception | None = None
+        for attempt in range(max_retries):
+            try:
+                await self._client.ping()
+                logger.info(
+                    "redis_plan_cache_connected",
+                    url=self._redis_url.split("@")[-1],
+                )
+                return
+            except Exception as e:
+                last_error = e
+                if attempt < max_retries - 1:
+                    delay = base_delay * (2**attempt)
+                    logger.warning(
+                        "redis_plan_cache_connection_retry",
+                        attempt=attempt + 1,
+                        max_retries=max_retries,
+                        delay=delay,
+                        error=str(e),
+                    )
+                    await asyncio.sleep(delay)
+
+        await self._client.aclose()
+        self._client = None
+        raise ConnectionError(
+            f"Failed to connect to Redis after {max_retries} attempts: {last_error}"
+        )
+
+    async def disconnect(self) -> None:
+        """Disconnect from Redis."""
+        if self._client:
+            await self._client.aclose()
+            self._client = None
+
+    async def get(self, plan_code: str) -> Plan | None:
+        """Get cached plan by code."""
+        if not self._enabled or not self._client:
+            return None
+
+        key = self._make_key(plan_code)
+        value = await self._client.get(key)
+        if value is None:
+            return None
+
+        try:
+            data = json.loads(value)
+            return _dict_to_plan(data)
+        except (json.JSONDecodeError, TypeError, KeyError) as e:
+            logger.warning(
+                "plan_cache_json_decode_error",
+                plan_code=plan_code,
+                error=str(e),
+            )
+            await self.invalidate(plan_code)
+            return None
+
+    async def set(
+        self,
+        plan_code: str,
+        plan: Plan,
+        fetched_at: float | None = None,
+    ) -> bool:
+        """Cache plan by code."""
+        if not self._enabled or not self._client:
+            return False
+
+        key = self._make_key(plan_code)
+        try:
+            value = json.dumps(_plan_to_dict(plan))
+        except (TypeError, ValueError) as e:
+            logger.warning(
+                "plan_cache_json_encode_error",
+                plan_code=plan_code,
+                error=str(e),
+            )
+            return False
+
+        await self._client.setex(key, self._ttl_seconds, value)
+        return True
+
+    async def get_all(self) -> list[Plan] | None:
+        """Get cached list of all plans."""
+        if not self._enabled or not self._client:
+            return None
+
+        key = self._make_key(ALL_PLANS_KEY)
+        value = await self._client.get(key)
+        if value is None:
+            return None
+
+        try:
+            data = json.loads(value)
+            plans = [_dict_to_plan(p) for p in data]
+            logger.debug("all_plans_cache_hit", count=len(plans))
+            return plans
+        except (json.JSONDecodeError, TypeError, KeyError) as e:
+            logger.warning(
+                "all_plans_cache_json_decode_error",
+                error=str(e),
+            )
+            await self._client.delete(key)
+            return None
+
+    async def set_all(
+        self,
+        plans: list[Plan],
+        fetched_at: float | None = None,
+    ) -> bool:
+        """Cache the complete list of all plans."""
+        if not self._enabled or not self._client:
+            return False
+
+        key = self._make_key(ALL_PLANS_KEY)
+        try:
+            value = json.dumps([_plan_to_dict(p) for p in plans])
+        except (TypeError, ValueError) as e:
+            logger.warning(
+                "all_plans_cache_json_encode_error",
+                error=str(e),
+            )
+            return False
+
+        await self._client.setex(key, self._ttl_seconds, value)
+
+        # Also cache individual plans
+        for plan in plans:
+            await self.set(plan.code, plan, fetched_at=fetched_at)
+
+        logger.debug("all_plans_cached", count=len(plans))
+        return True
+
+    async def invalidate(self, plan_code: str) -> None:
+        """Invalidate cached plan by code."""
+        if not self._client:
+            return
+
+        key = self._make_key(plan_code)
+        all_key = self._make_key(ALL_PLANS_KEY)
+        await self._client.delete(key, all_key)
+        logger.debug("plan_cache_invalidated", plan_code=plan_code)
+
+    async def invalidate_all(self) -> None:
+        """Invalidate all cached plans."""
+        if not self._client:
+            return
+
+        pattern = f"{self._key_prefix}*"
+        cursor = 0
+        deleted = 0
+
+        while True:
+            cursor, keys = await self._client.scan(cursor, match=pattern, count=100)
+            if keys:
+                deleted += await self._client.delete(*keys)
+            if cursor == 0:
+                break
+
+        logger.info("plan_cache_cleared", deleted=deleted)
+
+
+class RedisRequiredError(Exception):
+    """Raised when Redis is required but not available for plan cache."""
+
+    pass
+
+
+class PlanCache(AbstractPlanCache):
+    """
+    Plan cache with automatic backend selection.
+
+    Uses Redis if redis_url is provided, otherwise falls back to in-memory.
+    This is the recommended class to use for plan caching.
+
+    Example:
+        ```python
+        # In-memory (single instance)
+        cache = PlanCache(ttl_seconds=300)
+
+        # Redis (multi-instance, fail if unavailable)
+        cache = PlanCache(
+            ttl_seconds=300,
+            redis_url="redis://localhost:6379/0",
+            require_redis=True,
+        )
+        await cache.connect()  # Required for Redis
+        ```
+    """
+
+    def __init__(
+        self,
+        ttl_seconds: int = 300,
+        redis_url: str | None = None,
+        key_prefix: str = "ipk:plan:",
+        require_redis: bool = False,
+    ) -> None:
+        """
+        Initialize plan cache.
+
+        Args:
+            ttl_seconds: Cache TTL in seconds (0 to disable)
+            redis_url: Redis URL for distributed caching (optional)
+            key_prefix: Prefix for Redis keys
+            require_redis: If True, fail if Redis is not available.
+
+        Raises:
+            RedisRequiredError: If require_redis=True and Redis is not available.
+        """
+        self._redis_url = redis_url
+        self._ttl_seconds = ttl_seconds
+        self._key_prefix = key_prefix
+
+        if require_redis:
+            if not redis_url:
+                raise RedisRequiredError(
+                    "Redis is required (require_redis=True) for plan cache but "
+                    "redis_url is not configured."
+                )
+            if not REDIS_AVAILABLE:
+                raise RedisRequiredError(
+                    "Redis is required (require_redis=True) for plan cache but "
+                    "the redis package is not installed. Install with: pip install redis"
+                )
+
+        if redis_url and REDIS_AVAILABLE:
+            self._backend: AbstractPlanCache = RedisPlanCache(
+                redis_url=redis_url,
+                ttl_seconds=ttl_seconds,
+                key_prefix=key_prefix,
+            )
+            self._is_redis = True
+        else:
+            if redis_url and not REDIS_AVAILABLE:
+                logger.warning(
+                    "redis_not_available_for_plan_cache",
+                    message="Redis URL provided but redis package not installed. "
+                    "Using in-memory cache.",
+                )
+            self._backend = InMemoryPlanCache(ttl_seconds=ttl_seconds)
+            self._is_redis = False
+
+    async def connect(self) -> None:
+        """Connect to Redis (if using Redis backend)."""
+        if self._is_redis and isinstance(self._backend, RedisPlanCache):
+            await self._backend.connect()
+
+    async def disconnect(self) -> None:
+        """Disconnect from Redis (if using Redis backend)."""
+        if self._is_redis and isinstance(self._backend, RedisPlanCache):
+            await self._backend.disconnect()
+
+    async def get(self, plan_code: str) -> Plan | None:
+        """Get cached plan by code."""
+        return await self._backend.get(plan_code)
+
+    async def set(
+        self,
+        plan_code: str,
+        plan: Plan,
+        fetched_at: float | None = None,
+    ) -> bool:
+        """Cache plan by code."""
+        return await self._backend.set(plan_code, plan, fetched_at=fetched_at)
+
+    async def get_all(self) -> list[Plan] | None:
+        """Get cached list of all plans."""
+        return await self._backend.get_all()
+
+    async def set_all(
+        self,
+        plans: list[Plan],
+        fetched_at: float | None = None,
+    ) -> bool:
+        """Cache the complete list of all plans."""
+        return await self._backend.set_all(plans, fetched_at=fetched_at)
+
+    async def invalidate(self, plan_code: str) -> None:
+        """Invalidate cached plan by code."""
+        await self._backend.invalidate(plan_code)
+
+    async def invalidate_all(self) -> None:
+        """Invalidate all cached plans."""
+        await self._backend.invalidate_all()
+
+    async def cleanup_expired(self) -> int:
+        """Remove expired entries from cache (in-memory only)."""
+        if isinstance(self._backend, InMemoryPlanCache):
+            return await self._backend.cleanup_expired()
+        return 0
+
+    @property
+    def size(self) -> int:
+        """Get current cache size (in-memory only)."""
+        if isinstance(self._backend, InMemoryPlanCache):
+            return self._backend.size
+        return -1
+
+    @property
+    def is_redis(self) -> bool:
+        """Check if using Redis backend."""
+        return self._is_redis
