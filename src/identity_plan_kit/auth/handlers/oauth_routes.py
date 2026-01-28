@@ -48,7 +48,9 @@ def create_auth_router(config: IdentityPlanKitConfig) -> APIRouter:  # noqa: PLR
     router = APIRouter(tags=["auth"])
 
     rate_limiter = get_rate_limiter()
-    state_store = get_state_store()
+    # NOTE: Don't capture state_store here - get it lazily inside each endpoint
+    # This ensures Redis is connected before the store is used
+    # (setup() runs before startup() which connects to Redis)
 
     @router.get(
         "/google/login",
@@ -70,6 +72,8 @@ def create_auth_router(config: IdentityPlanKitConfig) -> APIRouter:  # noqa: PLR
         user_agent_hash = hashlib.sha256(user_agent.encode()).hexdigest()[:16]
         nonce = secrets.token_urlsafe(8)
 
+        # Get state store lazily to ensure Redis is connected after startup()
+        state_store = get_state_store()
         await state_store.set(
             f"oauth_state:{state}",
             {
@@ -126,6 +130,8 @@ def create_auth_router(config: IdentityPlanKitConfig) -> APIRouter:  # noqa: PLR
             )
 
         # Atomically get and delete state (one-time use)
+        # Get state store lazily to ensure Redis is connected after startup()
+        state_store = get_state_store()
         stored_state = await state_store.get_and_delete(f"oauth_state:{state}")
         if stored_state is None:
             # SECURITY FIX: Add diagnostic info for multi-instance deployments
