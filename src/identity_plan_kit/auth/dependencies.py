@@ -1,6 +1,7 @@
 """Auth FastAPI dependencies."""
 
-from typing import Annotated
+from collections.abc import Callable, Coroutine
+from typing import Annotated, Any
 
 from fastapi import Cookie, Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -19,6 +20,84 @@ logger = get_logger(__name__)
 
 # Bearer token security scheme
 bearer_scheme = HTTPBearer(auto_error=False)
+
+
+def current_user(
+    include_role: bool = True,
+) -> Callable[..., Coroutine[Any, Any, User]]:
+    """
+    Create a parameterized current user dependency.
+
+    Use this when you need to control whether role is loaded:
+
+    Example::
+
+        # Skip role loading for better performance
+        @router.get("/generate")
+        async def generate(
+            user: Annotated[User, Depends(current_user(include_role=False))],
+        ):
+            ...
+
+    Args:
+        include_role: If True, eagerly load the user's role (default: True).
+            Set to False to skip the role query when role info is not needed.
+
+    Returns:
+        FastAPI dependency function
+    """
+
+    async def _get_user(
+        request: Request,
+        credentials: Annotated[
+            HTTPAuthorizationCredentials | None,
+            Depends(bearer_scheme),
+        ] = None,
+        access_token: Annotated[str | None, Cookie(alias="access_token")] = None,
+    ) -> User:
+        token: str | None = None
+        if credentials:
+            token = credentials.credentials
+        elif access_token:
+            token = access_token
+
+        if not token:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Not authenticated",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+        kit = request.app.state.identity_plan_kit
+        auth_service = kit.auth_service
+
+        try:
+            return await auth_service.get_user_from_token(token, include_role=include_role)
+        except TokenExpiredError:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Token has expired",
+                headers={"WWW-Authenticate": "Bearer"},
+            ) from None
+        except (TokenInvalidError, AuthError):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid token",
+                headers={"WWW-Authenticate": "Bearer"},
+            ) from None
+        except UserNotFoundError:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="User not found",
+                headers={"WWW-Authenticate": "Bearer"},
+            ) from None
+        except UserInactiveError:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="User account is inactive",
+            ) from None
+
+    return _get_user
 
 
 async def get_current_user(
@@ -137,3 +216,7 @@ async def get_optional_user(
 # Type aliases for dependency injection
 CurrentUser = Annotated[User, Depends(get_current_user)]
 OptionalUser = Annotated[User | None, Depends(get_optional_user)]
+
+# Optimized variant that skips role loading (saves 1 DB query)
+# Use when role info is not needed for the endpoint
+CurrentUserNoRole = Annotated[User, Depends(current_user(include_role=False))]

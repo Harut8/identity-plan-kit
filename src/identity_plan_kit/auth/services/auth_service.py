@@ -98,12 +98,19 @@ class AuthService:
         """Get Google OAuth service."""
         return self._google_oauth
 
-    async def get_user_from_token(self, token: str) -> User:
+    async def get_user_from_token(
+        self,
+        token: str,
+        include_role: bool = True,
+    ) -> User:
         """
         Get user from access token.
 
         Args:
             token: JWT access token
+            include_role: If True, eagerly load the user's role (default: True).
+                Set to False to skip the role query when role info is not needed,
+                reducing database queries for better performance.
 
         Returns:
             User entity
@@ -134,7 +141,7 @@ class AuthService:
             raise TokenInvalidError("Missing user ID in token")
 
         async with self._create_uow() as uow:
-            user = await uow.users.get_by_id(UUID(user_id))
+            user = await uow.users.get_by_id(UUID(user_id), include_role=include_role)
 
             if user is None:
                 raise UserNotFoundError()

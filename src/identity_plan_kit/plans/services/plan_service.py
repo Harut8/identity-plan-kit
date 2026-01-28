@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from identity_plan_kit.config import IdentityPlanKitConfig
 from identity_plan_kit.plans.cache.plan_cache import PlanCache
+from identity_plan_kit.plans.cache.user_plan_cache import UserPlanCache
 from identity_plan_kit.plans.domain.entities import Feature, Plan, UserPlan
 from identity_plan_kit.plans.domain.exceptions import (
     FeatureNotAvailableError,
@@ -88,12 +89,14 @@ class PlanService:
         config: IdentityPlanKitConfig,
         session_factory: async_sessionmaker[AsyncSession],
         plan_cache_ttl_seconds: int = DEFAULT_PLAN_CACHE_TTL_SECONDS,
+        user_plan_cache_ttl_seconds: int = DEFAULT_PLAN_CACHE_TTL_SECONDS,
         state_store_manager: StateStoreManager | None = None,
         authorization_callback: AuthorizationCallback | None = None,
     ) -> None:
         self._config = config
         self._session_factory = session_factory
         self._plan_cache = PlanCache(ttl_seconds=plan_cache_ttl_seconds)
+        self._user_plan_cache = UserPlanCache(ttl_seconds=user_plan_cache_ttl_seconds)
         self._state_store_manager = state_store_manager
         self._authorization_callback = authorization_callback
 
@@ -234,12 +237,29 @@ class PlanService:
             Database errors and other infrastructure failures will propagate.
         """
         try:
+            # Check user plan cache first
+            cached_user_plan = await self._user_plan_cache.get(user_id)
+            if cached_user_plan is not None:
+                _user_plan, plan = cached_user_plan
+                limit = plan.get_feature_limit(feature_code)
+                return limit is not None
+
             async with self._create_uow(session=session) as uow:
-                user_plan = await uow.plans.get_user_active_plan(user_id)
-                if user_plan is None:
+                # Fetch from database and cache
+                fetch_ts = self._user_plan_cache.get_fetch_timestamp()
+                result = await uow.plans.get_user_active_plan_with_details(user_id)
+                if result is None:
                     return False
 
-                limit = await uow.plans.get_plan_limit(user_plan.plan_id, feature_code)
+                user_plan, plan = result
+
+                # Cache the result
+                await self._user_plan_cache.set(
+                    user_id, user_plan, plan, fetched_at=fetch_ts
+                )
+
+                # Extract limit from already-loaded plan (no extra query needed)
+                limit = plan.get_feature_limit(feature_code)
                 return limit is not None
 
         except (UserPlanNotFoundError, FeatureNotAvailableError):
@@ -347,17 +367,41 @@ class PlanService:
                     exc_info=True,
                 )
 
+        # Check user plan cache first
+        cached_user_plan = await self._user_plan_cache.get(user_id)
+        user_plan: UserPlan | None = None
+        plan: Plan | None = None
+
+        if cached_user_plan is not None:
+            user_plan, plan = cached_user_plan
+            logger.debug(
+                "user_plan_cache_hit",
+                user_id=str(user_id),
+                plan_code=user_plan.plan_code,
+            )
+
         async with self._create_uow(session=session) as uow:
-            # Get user's active plan
-            user_plan = await uow.plans.get_user_active_plan(user_id)
-            if user_plan is None:
-                raise UserPlanNotFoundError()
+            # If not in cache, fetch from database
+            if user_plan is None or plan is None:
+                fetch_ts = self._user_plan_cache.get_fetch_timestamp()
+                result = await uow.plans.get_user_active_plan_with_details(user_id)
+                if result is None:
+                    raise UserPlanNotFoundError()
+
+                user_plan, plan = result
+
+                # Cache the result
+                await self._user_plan_cache.set(
+                    user_id, user_plan, plan, fetched_at=fetch_ts
+                )
 
             if user_plan.is_expired:
+                # Invalidate cache for expired plans
+                await self._user_plan_cache.invalidate(user_id)
                 raise PlanExpiredError()
 
-            # Get feature limit
-            limit = await uow.plans.get_plan_limit(user_plan.plan_id, feature_code)
+            # Extract limit from already-loaded plan (no extra query needed)
+            limit = plan.get_feature_limit(feature_code)
             if limit is None:
                 raise FeatureNotAvailableError(feature_code, user_plan.plan_code)
 
@@ -464,12 +508,31 @@ class PlanService:
         Returns:
             UsageInfo with current usage
         """
-        async with self._create_uow() as uow:
-            user_plan = await uow.plans.get_user_active_plan(user_id)
-            if user_plan is None:
-                raise UserPlanNotFoundError()
+        # Check user plan cache first
+        cached_user_plan = await self._user_plan_cache.get(user_id)
+        user_plan: UserPlan | None = None
+        plan: Plan | None = None
 
-            limit = await uow.plans.get_plan_limit(user_plan.plan_id, feature_code)
+        if cached_user_plan is not None:
+            user_plan, plan = cached_user_plan
+
+        async with self._create_uow() as uow:
+            # If not in cache, fetch from database
+            if user_plan is None or plan is None:
+                fetch_ts = self._user_plan_cache.get_fetch_timestamp()
+                result = await uow.plans.get_user_active_plan_with_details(user_id)
+                if result is None:
+                    raise UserPlanNotFoundError()
+
+                user_plan, plan = result
+
+                # Cache the result
+                await self._user_plan_cache.set(
+                    user_id, user_plan, plan, fetched_at=fetch_ts
+                )
+
+            # Extract limit from already-loaded plan (no extra query needed)
+            limit = plan.get_feature_limit(feature_code)
             if limit is None:
                 raise FeatureNotAvailableError(feature_code, user_plan.plan_code)
 
@@ -666,6 +729,9 @@ class PlanService:
                 custom_limits=custom_limits,
             )
 
+            # Invalidate user plan cache
+            await self._user_plan_cache.invalidate(user_id)
+
             logger.info(
                 "plan_assigned",
                 user_id=str(user_id),
@@ -726,6 +792,9 @@ class PlanService:
             result = await uow.plans.cancel_user_plan(user_id, immediate=immediate)
 
             if result:
+                # Invalidate user plan cache
+                await self._user_plan_cache.invalidate(user_id)
+
                 logger.info(
                     "plan_cancelled",
                     user_id=str(user_id),
@@ -794,6 +863,9 @@ class PlanService:
 
             if updated_plan is None:
                 raise UserPlanNotFoundError()
+
+            # Invalidate user plan cache
+            await self._user_plan_cache.invalidate(user_id)
 
             logger.info(
                 "plan_extended",
@@ -876,6 +948,9 @@ class PlanService:
 
             if updated_plan is None:
                 raise UserPlanNotFoundError()
+
+            # Invalidate user plan cache
+            await self._user_plan_cache.invalidate(user_id)
 
             logger.info(
                 "plan_limits_updated",
@@ -1040,6 +1115,26 @@ class PlanService:
         Call this when plans are modified globally.
         """
         await self._plan_cache.invalidate_all()
+
+    async def invalidate_user_plan_cache(self, user_id: UUID) -> None:
+        """
+        Invalidate cached user plan by user ID.
+
+        Call this when a user's plan assignment changes.
+
+        Args:
+            user_id: User UUID to invalidate
+        """
+        await self._user_plan_cache.invalidate(user_id)
+        logger.debug("user_plan_cache_invalidated", user_id=str(user_id))
+
+    async def invalidate_all_user_plan_cache(self) -> None:
+        """
+        Invalidate all cached user plans.
+
+        Call this when plans are modified globally (e.g., plan limits change).
+        """
+        await self._user_plan_cache.invalidate_all()
 
     # =========================================================================
     # Plan Listing Methods (for public display)

@@ -26,6 +26,7 @@ class UserRepository:
         self,
         user_id: UUID,
         for_update: bool = False,
+        include_role: bool = True,
     ) -> User | None:
         """
         Get user by ID.
@@ -34,13 +35,16 @@ class UserRepository:
             user_id: User UUID
             for_update: If True, lock the row for update (prevents race conditions
                 in operations that depend on current user state like is_active)
+            include_role: If True, eagerly load the user's role (default: True).
+                Set to False to skip the role query when role info is not needed.
 
         Returns:
             User entity or None if not found
         """
-        stmt = (
-            select(UserModel).options(selectinload(UserModel.role)).where(UserModel.id == user_id)
-        )
+        stmt = select(UserModel).where(UserModel.id == user_id)
+
+        if include_role:
+            stmt = stmt.options(selectinload(UserModel.role))
 
         if for_update:
             stmt = stmt.with_for_update()
@@ -57,6 +61,7 @@ class UserRepository:
         self,
         email: str,
         for_update: bool = False,
+        include_role: bool = True,
     ) -> User | None:
         """
         Get user by email address.
@@ -64,13 +69,16 @@ class UserRepository:
         Args:
             email: User email
             for_update: If True, lock the row for update
+            include_role: If True, eagerly load the user's role (default: True).
+                Set to False to skip the role query when role info is not needed.
 
         Returns:
             User entity or None if not found
         """
-        stmt = (
-            select(UserModel).options(selectinload(UserModel.role)).where(UserModel.email == email)
-        )
+        stmt = select(UserModel).where(UserModel.email == email)
+
+        if include_role:
+            stmt = stmt.options(selectinload(UserModel.role))
 
         if for_update:
             stmt = stmt.with_for_update()
