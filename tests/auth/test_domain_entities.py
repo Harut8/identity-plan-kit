@@ -23,6 +23,7 @@ class TestUserEntity:
             id=UUID("12345678-1234-1234-1234-123456789012"),
             email="test@example.com",
             role_id=1,
+            display_name="Test User",
         )
 
         assert user.email == "test@example.com"
@@ -36,6 +37,7 @@ class TestUserEntity:
             id=UUID("12345678-1234-1234-1234-123456789012"),
             email="test@example.com",
             role_id=1,
+            display_name="Test User",
             is_active=True,
         )
 
@@ -49,6 +51,7 @@ class TestUserEntity:
             id=UUID("12345678-1234-1234-1234-123456789012"),
             email="test@example.com",
             role_id=1,
+            display_name="Test User",
             is_active=False,
         )
 
@@ -61,6 +64,7 @@ class TestUserEntity:
             id=UUID("12345678-1234-1234-1234-123456789012"),
             email="test@example.com",
             role_id=1,
+            display_name="Test User",
             is_active=False,
         )
 
@@ -74,6 +78,7 @@ class TestUserEntity:
             id=UUID("12345678-1234-1234-1234-123456789012"),
             email="test@example.com",
             role_id=1,
+            display_name="Test User",
             is_active=True,
         )
 
@@ -86,6 +91,7 @@ class TestUserEntity:
             id=UUID("12345678-1234-1234-1234-123456789012"),
             email="test@example.com",
             role_id=1,
+            display_name="Test User",
             is_verified=False,
         )
 
@@ -99,6 +105,7 @@ class TestUserEntity:
             id=UUID("12345678-1234-1234-1234-123456789012"),
             email="test@example.com",
             role_id=1,
+            display_name="Test User",
             is_verified=True,
         )
 

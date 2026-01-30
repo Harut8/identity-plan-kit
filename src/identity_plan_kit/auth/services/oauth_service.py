@@ -56,17 +56,44 @@ RETRY_MAX_WAIT = 5.0  # seconds
 
 # P2 FIX: Bulkhead - maximum concurrent calls to Google OAuth
 DEFAULT_MAX_CONCURRENT_CALLS = 10
+# Timeout for semaphore acquisition (prevents indefinite waiting)
+SEMAPHORE_ACQUIRE_TIMEOUT = 30.0  # seconds
 
 
 @dataclass
 class GoogleUserInfo:
-    """Google user information from OAuth."""
+    """
+    Google user information from OAuth.
 
-    id: str
+    Fields map to Google's userinfo endpoint response:
+    https://www.googleapis.com/oauth2/v3/userinfo
+
+    Example response:
+    {
+        "sub": "110248495921238986420",
+        "email": "user@gmail.com",
+        "email_verified": true,
+        "name": "Иван Иванов",
+        "given_name": "Иван",
+        "family_name": "Иванов",
+        "picture": "https://lh3.googleusercontent.com/...",
+        "locale": "ru"
+    }
+    """
+
+    id: str  # Google's 'sub' field - unique user identifier
     email: str
-    name: str | None
-    picture: str | None
     email_verified: bool
+    name: str | None  # Full display name
+    given_name: str | None  # First name
+    family_name: str | None  # Last name
+    picture: str | None  # Profile picture URL
+
+
+class SemaphoreTimeoutError(Exception):
+    """Raised when semaphore acquisition times out."""
+
+    pass
 
 
 class GoogleOAuthService:
@@ -76,6 +103,7 @@ class GoogleOAuthService:
     Features:
     - Instance-scoped circuit breaker (P2 FIX: doesn't leak state between instances)
     - Bulkhead pattern with semaphore (P2 FIX: prevents connection pool exhaustion)
+    - Semaphore acquisition timeout (prevents indefinite waiting)
     - Retry with exponential backoff for transient errors
     - Configurable timeouts
     """
@@ -84,11 +112,13 @@ class GoogleOAuthService:
         self,
         config: IdentityPlanKitConfig,
         max_concurrent_calls: int = DEFAULT_MAX_CONCURRENT_CALLS,
+        semaphore_timeout: float = SEMAPHORE_ACQUIRE_TIMEOUT,
     ) -> None:
         self._config = config
         self._client_id = config.google_client_id
         self._client_secret = config.google_client_secret.get_secret_value()
         self._redirect_uri = config.google_redirect_uri
+        self._semaphore_timeout = semaphore_timeout
 
         # P2 FIX: Instance-scoped circuit breaker (doesn't leak between test runs)
         self._circuit_breaker = CircuitBreaker(
@@ -107,7 +137,34 @@ class GoogleOAuthService:
         logger.debug(
             "google_oauth_service_initialized",
             max_concurrent_calls=max_concurrent_calls,
+            semaphore_timeout=semaphore_timeout,
         )
+
+    async def _acquire_semaphore(self) -> None:
+        """
+        Acquire semaphore with timeout.
+
+        Raises:
+            SemaphoreTimeoutError: If semaphore cannot be acquired within timeout
+        """
+        try:
+            acquired = await asyncio.wait_for(
+                self._semaphore.acquire(),
+                timeout=self._semaphore_timeout,
+            )
+            if not acquired:
+                raise SemaphoreTimeoutError(
+                    f"Failed to acquire OAuth semaphore within {self._semaphore_timeout}s"
+                )
+        except TimeoutError as e:
+            logger.warning(
+                "oauth_semaphore_timeout",
+                provider="google",
+                timeout=self._semaphore_timeout,
+            )
+            raise SemaphoreTimeoutError(
+                f"OAuth semaphore acquisition timed out after {self._semaphore_timeout}s"
+            ) from e
 
     def get_authorization_url(self, state: str | None = None) -> tuple[str, str]:
         """
@@ -164,6 +221,15 @@ class GoogleOAuthService:
                 message="Google OAuth service temporarily unavailable",
                 provider="google",
             ) from e
+        except SemaphoreTimeoutError as e:
+            logger.warning(
+                "oauth_semaphore_timeout",
+                provider="google",
+            )
+            raise OAuthError(
+                message="Google OAuth service is overloaded, please try again later",
+                provider="google",
+            ) from e
 
     async def _exchange_code_internal(self, code: str) -> dict[str, Any]:
         """Internal method for code exchange with retry, circuit breaker, and bulkhead."""
@@ -177,56 +243,60 @@ class GoogleOAuthService:
             reraise=True,
         )
         async def _do_exchange() -> dict[str, Any]:
-            # P2 FIX: Bulkhead - limit concurrent calls to Google
-            async with self._semaphore, AsyncOAuth2Client(
-                client_id=self._client_id,
-                client_secret=self._client_secret,
-                redirect_uri=self._redirect_uri,
-                timeout=HTTP_TIMEOUT,
-            ) as client:
-                try:
-                    token = await client.fetch_token(
-                        GOOGLE_TOKEN_URL,
-                        code=code,
-                    )
-                    logger.debug("oauth_code_exchanged", provider="google")
-                    return dict(token)
-                except httpx.TimeoutException:
-                    logger.warning(
-                        "oauth_code_exchange_timeout",
-                        provider="google",
-                    )
-                    # Re-raise as retryable if it's a timeout
-                    raise
-                except httpx.HTTPStatusError as e:
-                    # HTTP errors (4xx, 5xx) - don't retry 4xx
-                    if HTTP_CLIENT_ERROR_MIN <= e.response.status_code < HTTP_CLIENT_ERROR_MAX:
-                        logger.exception(
-                            "oauth_code_exchange_client_error",
+            # P2 FIX: Bulkhead with timeout - limit concurrent calls to Google
+            await self._acquire_semaphore()
+            try:
+                async with AsyncOAuth2Client(
+                    client_id=self._client_id,
+                    client_secret=self._client_secret,
+                    redirect_uri=self._redirect_uri,
+                    timeout=HTTP_TIMEOUT,
+                ) as client:
+                    try:
+                        token = await client.fetch_token(
+                            GOOGLE_TOKEN_URL,
+                            code=code,
+                        )
+                        logger.debug("oauth_code_exchanged", provider="google")
+                        return dict(token)
+                    except httpx.TimeoutException:
+                        logger.warning(
+                            "oauth_code_exchange_timeout",
+                            provider="google",
+                        )
+                        # Re-raise as retryable if it's a timeout
+                        raise
+                    except httpx.HTTPStatusError as e:
+                        # HTTP errors (4xx, 5xx) - don't retry 4xx
+                        if HTTP_CLIENT_ERROR_MIN <= e.response.status_code < HTTP_CLIENT_ERROR_MAX:
+                            logger.exception(
+                                "oauth_code_exchange_client_error",
+                                provider="google",
+                                status=e.response.status_code,
+                            )
+                            raise OAuthError(
+                                message=f"Failed to exchange code: {e}",
+                                provider="google",
+                            ) from e
+                        # 5xx errors are transient, will be retried
+                        logger.warning(
+                            "oauth_code_exchange_server_error",
                             provider="google",
                             status=e.response.status_code,
+                        )
+                        raise
+                    except Exception as e:
+                        logger.exception(
+                            "oauth_code_exchange_failed",
+                            provider="google",
+                            error=str(e),
                         )
                         raise OAuthError(
                             message=f"Failed to exchange code: {e}",
                             provider="google",
                         ) from e
-                    # 5xx errors are transient, will be retried
-                    logger.warning(
-                        "oauth_code_exchange_server_error",
-                        provider="google",
-                        status=e.response.status_code,
-                    )
-                    raise
-                except Exception as e:
-                    logger.exception(
-                        "oauth_code_exchange_failed",
-                        provider="google",
-                        error=str(e),
-                    )
-                    raise OAuthError(
-                        message=f"Failed to exchange code: {e}",
-                        provider="google",
-                    ) from e
+            finally:
+                self._semaphore.release()
 
         return await _do_exchange()
 
@@ -255,6 +325,15 @@ class GoogleOAuthService:
                 message="Google OAuth service temporarily unavailable",
                 provider="google",
             ) from e
+        except SemaphoreTimeoutError as e:
+            logger.warning(
+                "oauth_semaphore_timeout",
+                provider="google",
+            )
+            raise OAuthError(
+                message="Google OAuth service is overloaded, please try again later",
+                provider="google",
+            ) from e
 
     async def _get_user_info_internal(self, access_token: str) -> GoogleUserInfo:
         """Internal method for user info fetch with retry, circuit breaker, and bulkhead."""
@@ -268,8 +347,10 @@ class GoogleOAuthService:
             reraise=True,
         )
         async def _do_fetch() -> GoogleUserInfo:
-            # P2 FIX: Bulkhead - limit concurrent calls to Google
-            async with self._semaphore, httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
+            # P2 FIX: Bulkhead with timeout - limit concurrent calls to Google
+            await self._acquire_semaphore()
+            try:
+                async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
                     try:
                         response = await client.get(
                             GOOGLE_USERINFO_URL,
@@ -287,9 +368,11 @@ class GoogleOAuthService:
                         return GoogleUserInfo(
                             id=data["sub"],
                             email=data["email"],
-                            name=data.get("name"),
-                            picture=data.get("picture"),
                             email_verified=data.get("email_verified", False),
+                            name=data.get("name"),
+                            given_name=data.get("given_name"),
+                            family_name=data.get("family_name"),
+                            picture=data.get("picture"),
                         )
                     except httpx.TimeoutException:
                         logger.warning(
@@ -327,6 +410,8 @@ class GoogleOAuthService:
                             message=f"Failed to get user info: {e}",
                             provider="google",
                         ) from e
+            finally:
+                self._semaphore.release()
 
         return await _do_fetch()
 

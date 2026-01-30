@@ -127,6 +127,8 @@ def create_test_user(
         email: str = "test@example.com",
         role_code: str = "user",
         is_active: bool = True,
+        display_name: str | None = None,
+        picture_url: str | None = None,
     ) -> UUID:
         # Check if role exists
         result = await db_session.execute(
@@ -135,9 +137,15 @@ def create_test_user(
         row = result.fetchone()
         role_id = row[0] if row else await create_test_role(code=role_code, name=role_code.title())
 
+        # Default display_name to email prefix if not provided
+        if display_name is None:
+            display_name = email.split("@")[0]
+
         user = UserModel(
             email=email,
             role_id=role_id,
+            display_name=display_name,
+            picture_url=picture_url,
             is_active=is_active,
             is_verified=True,
         )

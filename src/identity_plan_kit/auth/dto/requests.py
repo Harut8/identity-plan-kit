@@ -42,3 +42,19 @@ class LogoutRequest(BaseRequest):
         default=False,
         description="Revoke all sessions (logout everywhere)",
     )
+
+
+class UpdateProfileRequest(BaseRequest):
+    """Profile update request."""
+
+    display_name: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=100,
+        description="User display name (1-100 characters)",
+    )
+    picture_url: str | None = Field(
+        default=None,
+        max_length=500,
+        description="Profile picture URL (max 500 characters, or empty string to clear)",
+    )

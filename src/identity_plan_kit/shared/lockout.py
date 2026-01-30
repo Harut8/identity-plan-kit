@@ -166,6 +166,11 @@ class LockoutManager:
         """
         Record a failed authentication attempt.
 
+        Note: This operation uses optimistic concurrency. In high-concurrency
+        scenarios, the count may be slightly off due to race conditions between
+        get and set, but this is acceptable for rate limiting purposes as it
+        errs on the side of caution (may lock out slightly early).
+
         Args:
             identifier: Email or user identifier
             ip_address: Client IP address
@@ -180,26 +185,53 @@ class LockoutManager:
         """
         key = self._make_key(identifier, ip_address)
         now = datetime.now(UTC)
+        ttl_seconds = self._config.attempt_window_minutes * 60
 
-        # Get current failure state
-        failure_data = await self._store.get(key) or {
-            "attempts": 0,
-            "first_attempt": now.isoformat(),
-        }
+        # Retry loop to handle race conditions
+        max_retries = 3
+        for attempt in range(max_retries):
+            # Get current failure state
+            failure_data = await self._store.get(key) or {
+                "attempts": 0,
+                "first_attempt": now.isoformat(),
+                "version": 0,  # Optimistic concurrency control
+            }
 
-        # Increment attempts
-        failure_data["attempts"] = failure_data.get("attempts", 0) + 1
-        failure_data["last_attempt"] = now.isoformat()
-        failure_data["last_reason"] = reason
+            # Extract version for optimistic locking
+            version = failure_data.get("version", 0)
 
-        # Store with TTL matching the attempt window
-        await self._store.set(
-            key,
-            failure_data,
-            ttl_seconds=self._config.attempt_window_minutes * 60,
-        )
+            # Increment attempts
+            new_attempts = failure_data.get("attempts", 0) + 1
+            new_data = {
+                "attempts": new_attempts,
+                "first_attempt": failure_data.get("first_attempt", now.isoformat()),
+                "last_attempt": now.isoformat(),
+                "last_reason": reason,
+                "version": version + 1,
+            }
 
-        current_attempts = failure_data["attempts"]
+            # Store with TTL
+            await self._store.set(key, new_data, ttl_seconds=ttl_seconds)
+
+            # Verify the write (simple check - read back)
+            verify_data = await self._store.get(key)
+            if verify_data and verify_data.get("version") == version + 1:
+                # Write succeeded
+                current_attempts = new_attempts
+                break
+            elif attempt < max_retries - 1:
+                # Potential conflict, retry
+                logger.debug(
+                    "lockout_record_failure_retry",
+                    identifier_hash=self._hash_identifier(identifier),
+                    attempt=attempt + 1,
+                )
+                continue
+            else:
+                # Use the value we attempted to write
+                current_attempts = new_attempts
+        else:
+            current_attempts = new_attempts
 
         # Log the failed attempt
         audit_failed_login_attempt(

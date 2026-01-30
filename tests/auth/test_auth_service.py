@@ -361,6 +361,7 @@ class TestRefreshTokens:
             id=mock_user.id,
             email=mock_user.email,
             role_id=mock_user.role_id,
+            display_name="Test User",
             is_active=True,
             is_verified=True,
         )
@@ -529,12 +530,16 @@ class TestAuthenticateGoogle:
         mock_google_user = MagicMock()
         mock_google_user.id = "google_123"
         mock_google_user.email = "newuser@gmail.com"
+        mock_google_user.name = "New User"
+        mock_google_user.picture = "https://lh3.googleusercontent.com/a-/test"
         mock_google_user.email_verified = True
 
         new_user = User(
             id=UUID("12345678-1234-1234-1234-123456789099"),
             email="newuser@gmail.com",
             role_id=2,
+            display_name="New User",
+            picture_url="https://lh3.googleusercontent.com/a-/test",
             is_active=True,
             is_verified=True,
         )
@@ -604,12 +609,15 @@ class TestAuthenticateGoogle:
         mock_google_user = MagicMock()
         mock_google_user.id = "google_123"
         mock_google_user.email = "inactive@gmail.com"
+        mock_google_user.name = "Inactive User"
+        mock_google_user.picture = None
         mock_google_user.email_verified = True
 
         inactive_user = User(
             id=UUID("12345678-1234-1234-1234-123456789099"),
             email="inactive@gmail.com",
             role_id=2,
+            display_name="Inactive User",
             is_active=False,
             is_verified=True,
         )

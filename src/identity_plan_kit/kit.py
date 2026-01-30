@@ -350,8 +350,13 @@ class IdentityPlanKit:
             trust_proxy=self._config.trust_proxy_headers,
         )
 
-        # Initialize services with session factory
-        self._auth_service = AuthService(self._config, self._session_factory)
+        # Initialize services with session factory and extension config
+        extension_config = self._config.extension_config
+        self._auth_service = AuthService(
+            self._config,
+            self._session_factory,
+            extension_config=extension_config,
+        )
         self._rbac_service = RBACService(self._config, self._session_factory)
         self._plan_service = PlanService(
             self._config,

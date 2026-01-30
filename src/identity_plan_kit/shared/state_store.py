@@ -6,8 +6,21 @@ import json
 import re
 from abc import ABC, abstractmethod
 from datetime import UTC, datetime, timedelta
+from enum import Enum
 from typing import TYPE_CHECKING
 
+from identity_plan_kit.shared.constants import (
+    MAX_KEY_DISPLAY_LENGTH,
+    REDIS_CIRCUIT_FAILURE_THRESHOLD,
+    REDIS_CIRCUIT_HALF_OPEN_MAX_CALLS,
+    REDIS_CIRCUIT_RECOVERY_TIMEOUT,
+    REDIS_RETRY_ATTEMPTS,
+    REDIS_RETRY_BASE_DELAY,
+    REDIS_SOCKET_CONNECT_TIMEOUT,
+    REDIS_SOCKET_TIMEOUT,
+    STATE_STORE_MAX_CONSECUTIVE_ERRORS,
+    STATE_STORE_MAX_KEY_LENGTH,
+)
 from identity_plan_kit.shared.logging import get_logger
 
 if TYPE_CHECKING:
@@ -18,9 +31,17 @@ JsonValue = dict[str, object] | list[object] | str | int | float | bool | None
 
 logger = get_logger(__name__)
 
+
+class RedisCircuitState(Enum):
+    """Circuit breaker states for Redis."""
+
+    CLOSED = "closed"
+    OPEN = "open"
+    HALF_OPEN = "half_open"
+
 # Key validation: alphanumeric, underscores, hyphens, colons, and dots only
-# Max length 256 chars to prevent memory issues
-_KEY_PATTERN = re.compile(r"^[a-zA-Z0-9_\-:.]{1,256}$")
+# Max length STATE_STORE_MAX_KEY_LENGTH chars to prevent memory issues
+_KEY_PATTERN = re.compile(rf"^[a-zA-Z0-9_\-:.]{{1,{STATE_STORE_MAX_KEY_LENGTH}}}$")
 
 
 class InvalidKeyError(ValueError):
@@ -33,7 +54,7 @@ def _validate_key(key: str) -> None:
     """
     Validate state store key format.
 
-    Keys must be 1-256 characters and contain only:
+    Keys must be 1-STATE_STORE_MAX_KEY_LENGTH characters and contain only:
     - Alphanumeric characters (a-z, A-Z, 0-9)
     - Underscores (_), hyphens (-), colons (:), dots (.)
 
@@ -46,9 +67,11 @@ def _validate_key(key: str) -> None:
     if not key:
         raise InvalidKeyError("State store key cannot be empty")
     if not _KEY_PATTERN.match(key):
+        truncated = key[:MAX_KEY_DISPLAY_LENGTH]
+        ellipsis = "..." if len(key) > MAX_KEY_DISPLAY_LENGTH else ""
         raise InvalidKeyError(
-            f"Invalid state store key format: '{key[:50]}{'...' if len(key) > 50 else ''}'. "
-            "Keys must be 1-256 characters containing only alphanumeric, "
+            f"Invalid state store key format: '{truncated}{ellipsis}'. "
+            f"Keys must be 1-{STATE_STORE_MAX_KEY_LENGTH} characters containing only alphanumeric, "
             "underscore, hyphen, colon, or dot characters."
         )
 
@@ -94,11 +117,13 @@ class InMemoryStateStore(StateStore):
     For multi-instance deployments, use Redis-backed store.
     """
 
-    # Maximum entries before aggressive cleanup
-    MAX_ENTRIES = 10000
+    # Import constants - using module-level imports
+    from identity_plan_kit.shared.constants import (
+        DEFAULT_MAX_CACHE_ENTRIES as MAX_ENTRIES,
+    )
 
     # Maximum consecutive errors before logging critical warning
-    MAX_CONSECUTIVE_ERRORS = 5
+    MAX_CONSECUTIVE_ERRORS = STATE_STORE_MAX_CONSECUTIVE_ERRORS
 
     def __init__(self) -> None:
         self._store: dict[str, tuple[JsonValue, datetime]] = {}
@@ -271,6 +296,11 @@ class RedisStateStore(StateStore):
     Use this when running multiple application instances behind a load balancer.
     Ensures OAuth state tokens are validated correctly across all instances.
 
+    Features:
+    - Circuit breaker pattern: Fails fast when Redis is unavailable
+    - Retry with exponential backoff: Handles transient failures
+    - Configurable timeouts: Prevents hanging connections
+
     Requires: pip install redis
 
     Example:
@@ -284,10 +314,17 @@ class RedisStateStore(StateStore):
         ```
     """
 
+    # Circuit breaker configuration (from constants)
+    CIRCUIT_FAILURE_THRESHOLD = REDIS_CIRCUIT_FAILURE_THRESHOLD
+    CIRCUIT_RECOVERY_TIMEOUT = REDIS_CIRCUIT_RECOVERY_TIMEOUT
+    CIRCUIT_HALF_OPEN_MAX_CALLS = REDIS_CIRCUIT_HALF_OPEN_MAX_CALLS
+
     def __init__(
         self,
         redis_url: str = "redis://localhost:6379/0",
         key_prefix: str = "ipk:",
+        socket_timeout: float = REDIS_SOCKET_TIMEOUT,
+        socket_connect_timeout: float = REDIS_SOCKET_CONNECT_TIMEOUT,
     ) -> None:
         """
         Initialize Redis state store.
@@ -295,6 +332,8 @@ class RedisStateStore(StateStore):
         Args:
             redis_url: Redis connection URL (redis://host:port/db)
             key_prefix: Prefix for all keys (default: "ipk:")
+            socket_timeout: Timeout for socket operations (default: 5s)
+            socket_connect_timeout: Timeout for connection establishment (default: 5s)
         """
         if not REDIS_AVAILABLE:
             raise ImportError(
@@ -303,21 +342,164 @@ class RedisStateStore(StateStore):
 
         self._redis_url = redis_url
         self._key_prefix = key_prefix
+        self._socket_timeout = socket_timeout
+        self._socket_connect_timeout = socket_connect_timeout
         self._client: redis.Redis[bytes] | None = None
+
+        # Circuit breaker state
+        self._circuit_state = RedisCircuitState.CLOSED
+        self._circuit_failures = 0
+        self._circuit_successes = 0
+        self._circuit_opened_at: datetime | None = None
+        self._circuit_half_open_calls = 0
+        self._circuit_lock = asyncio.Lock()
 
     def _make_key(self, key: str) -> str:
         """Add prefix to key."""
         return f"{self._key_prefix}{key}"
 
+    async def _check_circuit(self) -> bool:
+        """
+        Check if circuit allows request.
+
+        Returns:
+            True if request should proceed, False if circuit is open
+        """
+        async with self._circuit_lock:
+            if self._circuit_state == RedisCircuitState.CLOSED:
+                return True
+
+            if self._circuit_state == RedisCircuitState.OPEN:
+                # Check if recovery timeout has passed
+                if self._circuit_opened_at is not None:
+                    elapsed = (datetime.now(UTC) - self._circuit_opened_at).total_seconds()
+                    if elapsed >= self.CIRCUIT_RECOVERY_TIMEOUT:
+                        self._circuit_state = RedisCircuitState.HALF_OPEN
+                        self._circuit_half_open_calls = 0
+                        self._circuit_successes = 0
+                        logger.info("redis_circuit_half_open", store="state_store")
+                        return True
+                return False
+
+            if self._circuit_state == RedisCircuitState.HALF_OPEN:
+                if self._circuit_half_open_calls < self.CIRCUIT_HALF_OPEN_MAX_CALLS:
+                    self._circuit_half_open_calls += 1
+                    return True
+                return False
+
+            return False
+
+    async def _record_success(self) -> None:
+        """Record a successful Redis operation."""
+        async with self._circuit_lock:
+            self._circuit_successes += 1
+            if self._circuit_state == RedisCircuitState.HALF_OPEN:
+                if self._circuit_successes >= 2:  # 2 successes to close
+                    self._circuit_state = RedisCircuitState.CLOSED
+                    self._circuit_failures = 0
+                    logger.info("redis_circuit_closed", store="state_store")
+
+    async def _record_failure(self) -> None:
+        """Record a failed Redis operation."""
+        async with self._circuit_lock:
+            self._circuit_failures += 1
+            if self._circuit_state == RedisCircuitState.CLOSED:
+                if self._circuit_failures >= self.CIRCUIT_FAILURE_THRESHOLD:
+                    self._circuit_state = RedisCircuitState.OPEN
+                    self._circuit_opened_at = datetime.now(UTC)
+                    logger.warning(
+                        "redis_circuit_open",
+                        store="state_store",
+                        failures=self._circuit_failures,
+                    )
+            elif self._circuit_state == RedisCircuitState.HALF_OPEN:
+                # Any failure in half-open reopens circuit
+                self._circuit_state = RedisCircuitState.OPEN
+                self._circuit_opened_at = datetime.now(UTC)
+                logger.warning("redis_circuit_reopened", store="state_store")
+
+    async def _execute_with_retry(
+        self,
+        operation: str,
+        func: callable,
+        *args: object,
+        **kwargs: object,
+    ) -> object:
+        """
+        Execute a Redis operation with retry and circuit breaker.
+
+        Args:
+            operation: Name of the operation for logging
+            func: Async function to execute
+            *args, **kwargs: Arguments to pass to func
+
+        Returns:
+            Result of the operation
+
+        Raises:
+            RuntimeError: If circuit is open
+            Exception: If all retries fail
+        """
+        # Check circuit breaker
+        if not await self._check_circuit():
+            logger.warning(
+                "redis_circuit_rejected",
+                store="state_store",
+                operation=operation,
+            )
+            raise RuntimeError("Redis state store circuit breaker is open")
+
+        last_error: Exception | None = None
+        for attempt in range(REDIS_RETRY_ATTEMPTS):
+            try:
+                result = await func(*args, **kwargs)
+                await self._record_success()
+                return result
+            except (redis.ConnectionError, redis.TimeoutError, OSError) as e:
+                last_error = e
+                await self._record_failure()
+                if attempt < REDIS_RETRY_ATTEMPTS - 1:
+                    delay = REDIS_RETRY_BASE_DELAY * (2**attempt)
+                    logger.warning(
+                        "redis_operation_retry",
+                        store="state_store",
+                        operation=operation,
+                        attempt=attempt + 1,
+                        delay=delay,
+                        error=str(e),
+                    )
+                    await asyncio.sleep(delay)
+            except Exception as e:
+                # Non-retryable errors
+                logger.exception(
+                    "redis_operation_error",
+                    store="state_store",
+                    operation=operation,
+                    error=str(e),
+                )
+                raise
+
+        # All retries exhausted
+        logger.error(
+            "redis_operation_failed",
+            store="state_store",
+            operation=operation,
+            attempts=REDIS_RETRY_ATTEMPTS,
+            error=str(last_error),
+        )
+        raise last_error  # type: ignore[misc]
+
     async def start(self) -> None:
-        """Connect to Redis."""
+        """Connect to Redis with configurable timeouts."""
         self._client = redis.from_url(
             self._redis_url,
             encoding="utf-8",
             decode_responses=False,
+            socket_timeout=self._socket_timeout,
+            socket_connect_timeout=self._socket_connect_timeout,
         )
-        # Test connection
-        await self._client.ping()
+        # Test connection with retry
+        await self._execute_with_retry("ping", self._client.ping)
         logger.info("redis_state_store_connected", url=self._redis_url.split("@")[-1])
 
     async def stop(self) -> None:
@@ -328,50 +510,71 @@ class RedisStateStore(StateStore):
             logger.debug("redis_state_store_disconnected")
 
     async def set(self, key: str, value: JsonValue, ttl_seconds: int = 300) -> None:
-        """Store a value with TTL."""
+        """Store a value with TTL, with retry and circuit breaker."""
         _validate_key(key)
         if not self._client:
             raise RuntimeError("Redis client not connected. Call start() first.")
 
         full_key = self._make_key(key)
-        # Serialize value to JSON
         serialized = json.dumps(value)
-        await self._client.setex(full_key, ttl_seconds, serialized)
+        await self._execute_with_retry(
+            "setex",
+            self._client.setex,
+            full_key,
+            ttl_seconds,
+            serialized,
+        )
 
     async def get(self, key: str) -> JsonValue | None:
-        """Get a value by key. Returns None if expired or not found."""
+        """Get a value by key with retry and circuit breaker."""
         _validate_key(key)
         if not self._client:
             raise RuntimeError("Redis client not connected. Call start() first.")
 
         full_key = self._make_key(key)
-        value = await self._client.get(full_key)
+        try:
+            value = await self._execute_with_retry("get", self._client.get, full_key)
+        except RuntimeError:
+            # Circuit breaker open - return None (graceful degradation)
+            logger.warning("redis_get_circuit_open", key=key[:50])
+            return None
         if value is None:
             return None
         return json.loads(value)
 
     async def delete(self, key: str) -> bool:
-        """Delete a key. Returns True if key existed."""
+        """Delete a key with retry and circuit breaker."""
         _validate_key(key)
         if not self._client:
             raise RuntimeError("Redis client not connected. Call start() first.")
 
         full_key = self._make_key(key)
-        result = await self._client.delete(full_key)
-        return result > 0
+        try:
+            result = await self._execute_with_retry("delete", self._client.delete, full_key)
+            return result > 0
+        except RuntimeError:
+            # Circuit breaker open - return False (graceful degradation)
+            logger.warning("redis_delete_circuit_open", key=key[:50])
+            return False
 
     async def exists(self, key: str) -> bool:
-        """Check if key exists."""
+        """Check if key exists with retry and circuit breaker."""
         _validate_key(key)
         if not self._client:
             raise RuntimeError("Redis client not connected. Call start() first.")
 
         full_key = self._make_key(key)
-        return await self._client.exists(full_key) > 0
+        try:
+            result = await self._execute_with_retry("exists", self._client.exists, full_key)
+            return result > 0
+        except RuntimeError:
+            # Circuit breaker open - return False (graceful degradation)
+            logger.warning("redis_exists_circuit_open", key=key[:50])
+            return False
 
     async def get_and_delete(self, key: str) -> JsonValue | None:
         """
-        Get a value and delete it atomically (for one-time use tokens).
+        Get a value and delete it atomically with retry and circuit breaker.
 
         Uses Redis GETDEL command for atomic operation.
         """
@@ -380,8 +583,12 @@ class RedisStateStore(StateStore):
             raise RuntimeError("Redis client not connected. Call start() first.")
 
         full_key = self._make_key(key)
-        # GETDEL is atomic - gets and deletes in one operation
-        value = await self._client.getdel(full_key)
+        try:
+            value = await self._execute_with_retry("getdel", self._client.getdel, full_key)
+        except RuntimeError:
+            # Circuit breaker open - return None (graceful degradation)
+            logger.warning("redis_getdel_circuit_open", key=key[:50])
+            return None
         if value is None:
             return None
         return json.loads(value)

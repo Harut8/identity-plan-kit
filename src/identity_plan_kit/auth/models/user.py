@@ -43,6 +43,19 @@ class UserModel(BaseModel):
         nullable=True,
         default=None,
     )
+    # Display name from OAuth provider (e.g., Google 'name' field).
+    # User-editable. Defaults to email prefix on registration.
+    display_name: Mapped[str] = mapped_column(
+        String(100),
+        nullable=False,
+    )
+    # Profile picture URL from OAuth provider.
+    # Nullable because not all users have profile pictures.
+    picture_url: Mapped[str | None] = mapped_column(
+        String(500),
+        nullable=True,
+        default=None,
+    )
     is_active: Mapped[bool] = mapped_column(
         Boolean,
         default=True,

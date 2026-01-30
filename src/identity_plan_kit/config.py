@@ -44,6 +44,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    from identity_plan_kit.shared.registry import ExtensionConfig
+
 
 class Environment(str, Enum):
     """Application environment."""
@@ -401,6 +403,49 @@ class IdentityPlanKitConfig(BaseSettings):
         description="Superadmin password for SQLAdmin panel access. "
         "Must be at least 8 characters. Required if admin_email is set.",
     )
+
+    # Extension configuration for custom models/entities/DTOs
+    # Not a Pydantic field - excluded from env var parsing
+    _extension_config: "ExtensionConfig | None" = None
+
+    @property
+    def extension_config(self) -> "ExtensionConfig | None":
+        """
+        Get the extension configuration.
+
+        Extension config allows customizing model/entity/DTO classes
+        used by the library. This enables extending the built-in models
+        with additional fields without modifying library code.
+
+        Example:
+            ```python
+            from identity_plan_kit.shared.registry import (
+                ExtensionConfig, ModelRegistry, EntityRegistry
+            )
+
+            extension_config = ExtensionConfig(
+                models=ModelRegistry(user_model=ExtendedUserModel),
+                entities=EntityRegistry(user_entity=ExtendedUser),
+            )
+            config = IdentityPlanKitConfig(
+                # ... other config ...
+            )
+            config.set_extension_config(extension_config)
+            ```
+        """
+        return self._extension_config
+
+    def set_extension_config(self, extension_config: "ExtensionConfig | None") -> None:
+        """
+        Set the extension configuration.
+
+        This must be called after creating the config if you want to use
+        custom model/entity/DTO classes.
+
+        Args:
+            extension_config: Extension configuration with custom classes
+        """
+        object.__setattr__(self, "_extension_config", extension_config)
 
     @model_validator(mode="after")
     def _set_require_redis_default(self) -> "IdentityPlanKitConfig":

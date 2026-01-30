@@ -21,7 +21,12 @@ ENV_FILE ?= $(shell \
 	fi)
 
 # PyPI config file (override with: make publish PYPIRC=path/to/.pypirc)
-PYPIRC ?= $(HOME)/.pypirc
+# Searches: .pypirc (local), ~/.pypirc (home)
+PYPIRC ?= $(shell \
+	if [ -f .pypirc ]; then echo ".pypirc"; \
+	elif [ -f $(HOME)/.pypirc ]; then echo "$(HOME)/.pypirc"; \
+	else echo ""; \
+	fi)
 
 help: ## Show this help message
 	@echo "Usage: make [target]"

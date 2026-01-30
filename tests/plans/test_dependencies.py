@@ -41,6 +41,7 @@ def mock_user():
         id=uuid4(),
         email="test@example.com",
         role_id=uuid4(),
+        display_name="Test User",
         is_active=True,
         created_at=date.today(),
     )

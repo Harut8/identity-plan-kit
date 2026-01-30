@@ -43,6 +43,7 @@ async def create_test_user_with_role(session: AsyncSession, email_suffix: str) -
     user = UserModel(
         email=f"token_test_{email_suffix}@example.com",
         role_id=role.id,
+        display_name=f"Token Test {email_suffix}",
         is_active=True,
         is_verified=True,
     )

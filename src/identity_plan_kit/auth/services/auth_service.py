@@ -1,6 +1,9 @@
 """Authentication service."""
 
+from __future__ import annotations
+
 from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -25,6 +28,10 @@ from identity_plan_kit.shared.audit import (
     audit_user_logout,
     audit_user_registered,
 )
+from identity_plan_kit.shared.constants import (
+    USER_DISPLAY_NAME_MAX_LENGTH,
+    USER_PICTURE_URL_MAX_LENGTH,
+)
 from identity_plan_kit.shared.lockout import AccountLockedError, LockoutConfig, LockoutManager
 from identity_plan_kit.shared.logging import get_logger
 from identity_plan_kit.shared.security import (
@@ -45,6 +52,9 @@ from identity_plan_kit.shared.security import (
 )
 from identity_plan_kit.shared.state_store import get_state_store
 
+if TYPE_CHECKING:
+    from identity_plan_kit.shared.registry import ExtensionConfig
+
 logger = get_logger(__name__)
 
 # Key prefix for refresh idempotency tracking
@@ -62,7 +72,17 @@ class AuthService:
         config: IdentityPlanKitConfig,
         session_factory: async_sessionmaker[AsyncSession],
         lockout_config: LockoutConfig | None = None,
+        extension_config: ExtensionConfig | None = None,
     ) -> None:
+        """
+        Initialize AuthService.
+
+        Args:
+            config: Library configuration
+            session_factory: SQLAlchemy async session factory
+            lockout_config: Optional lockout configuration for brute-force protection
+            extension_config: Optional extension configuration for custom model/entity classes
+        """
         self._config = config
         self._session_factory = session_factory
         self._google_oauth = GoogleOAuthService(config)
@@ -70,6 +90,7 @@ class AuthService:
         self._algorithm = config.algorithm
         self._lockout_config = lockout_config or LockoutConfig()
         self._lockout_manager: LockoutManager | None = None
+        self._extension_config = extension_config
 
     def _create_uow(
         self,
@@ -82,7 +103,11 @@ class AuthService:
             session: Optional external session for transaction participation.
                 If provided, the UoW will use this session instead of creating a new one.
         """
-        return AuthUnitOfWork(self._session_factory, session=session)
+        return AuthUnitOfWork(
+            self._session_factory,
+            session=session,
+            extension_config=self._extension_config,
+        )
 
     def _get_lockout_manager(self) -> LockoutManager:
         """Get or create lockout manager (lazy initialization)."""
@@ -219,12 +244,35 @@ class AuthService:
             if plan is None:
                 raise ValueError(f"Default plan '{plan_code}' not found")
 
+            # Determine display_name: use Google's name, fallback to email prefix
+            # Handle edge cases: empty string, None, or too long
+            display_name = google_user.name
+            if not display_name or not display_name.strip():
+                # Fallback to email prefix if name is empty/whitespace
+                display_name = google_user.email.split("@")[0]
+            else:
+                display_name = display_name.strip()
+
+            # Truncate if too long (max USER_DISPLAY_NAME_MAX_LENGTH chars for database column)
+            if len(display_name) > USER_DISPLAY_NAME_MAX_LENGTH:
+                display_name = display_name[:USER_DISPLAY_NAME_MAX_LENGTH]
+
+            # Handle picture_url: truncate if too long (max USER_PICTURE_URL_MAX_LENGTH chars)
+            picture_url = google_user.picture
+            if picture_url and len(picture_url) > USER_PICTURE_URL_MAX_LENGTH:
+                # URL is too long, skip it rather than truncate (would be invalid)
+                picture_url = None
+
             # Race-condition safe: get existing user or create new one
+            # Note: display_name and picture_url only used for NEW users
+            # Existing users keep their current profile (don't overwrite on re-login)
             user, created = await uow.users.get_or_create_with_provider(
                 email=google_user.email,
                 role_id=role.id,
                 provider_code="google",
                 external_user_id=google_user.id,
+                display_name=display_name,
+                picture_url=picture_url,
                 is_verified=google_user.email_verified,
             )
 
@@ -592,6 +640,42 @@ class AuthService:
         )
 
         return access_token, refresh_token
+
+    # =========================================================================
+    # PROFILE MANAGEMENT
+    # =========================================================================
+
+    async def update_profile(
+        self,
+        user_id: UUID,
+        display_name: str | None = None,
+        picture_url: str | None = ...,  # Use ... as sentinel
+    ) -> User:
+        """
+        Update user profile (display_name, picture_url).
+
+        Args:
+            user_id: User UUID
+            display_name: New display name (1-100 chars)
+            picture_url: New picture URL (max 500 chars, or None to clear)
+
+        Returns:
+            Updated user entity
+
+        Raises:
+            UserNotFoundError: If user doesn't exist
+        """
+        async with self._create_uow() as uow:
+            user = await uow.users.update_profile(
+                user_id=user_id,
+                display_name=display_name,
+                picture_url=picture_url,
+            )
+
+            if user is None:
+                raise UserNotFoundError()
+
+            return user
 
     # =========================================================================
     # PASSWORD MANAGEMENT

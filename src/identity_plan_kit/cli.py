@@ -356,7 +356,7 @@ def show_info(
                     netloc = f"{netloc}:{parsed.port}"
                 masked_parsed = parsed._replace(netloc=netloc)
                 db_url = urlunparse(masked_parsed)
-        except Exception:
+        except (ValueError, AttributeError, TypeError):
             # Fallback: just indicate URL is set but can't be parsed
             db_url = "[database URL set but could not be parsed for display]"
     table.add_row("Database URL", db_url)

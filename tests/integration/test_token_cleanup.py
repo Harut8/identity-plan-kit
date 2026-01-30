@@ -54,6 +54,7 @@ async def test_user(db_session: AsyncSession):
     user = UserModel(
         email=f"cleanup-test-{uuid4()}@example.com",
         role_id=role_id,
+        display_name="Cleanup Test User",
         is_active=True,
         is_verified=True,
     )

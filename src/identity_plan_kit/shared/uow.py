@@ -1,11 +1,17 @@
 """Base Unit of Work pattern implementation."""
 
+from __future__ import annotations
+
 from abc import ABC, abstractmethod
 from types import TracebackType
+from typing import TYPE_CHECKING
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from identity_plan_kit.shared.logging import get_logger
+
+if TYPE_CHECKING:
+    from identity_plan_kit.shared.registry import ExtensionConfig
 
 logger = get_logger(__name__)
 
@@ -63,12 +69,15 @@ class BaseUnitOfWork(AbstractUnitOfWork):
 
     When using external session mode, commit/rollback are NO-OPs since the
     external caller controls the transaction lifecycle.
+
+    Supports extension configuration for custom model/entity classes.
     """
 
     def __init__(
         self,
         session_factory: async_sessionmaker[AsyncSession],
         session: AsyncSession | None = None,
+        extension_config: ExtensionConfig | None = None,
     ) -> None:
         """
         Initialize Unit of Work.
@@ -78,10 +87,13 @@ class BaseUnitOfWork(AbstractUnitOfWork):
             session: Optional external session for transaction participation.
                 If provided, UoW will use this session instead of creating a new one.
                 The external caller is responsible for commit/rollback/close.
+            extension_config: Optional extension configuration for custom model/entity classes.
+                If not provided, uses default classes from the library.
         """
         self._session_factory = session_factory
         self._session: AsyncSession | None = session
         self._owns_session = session is None  # True if we created the session
+        self._extension_config = extension_config
 
     @property
     def session(self) -> AsyncSession:
@@ -89,6 +101,29 @@ class BaseUnitOfWork(AbstractUnitOfWork):
         if self._session is None:
             raise RuntimeError("UnitOfWork not started. Use 'async with' context.")
         return self._session
+
+    @property
+    def extension_config(self) -> ExtensionConfig | None:
+        """Get the extension configuration."""
+        return self._extension_config
+
+    def _get_model_registry(self):
+        """Get the model registry from extension config or create default."""
+        if self._extension_config:
+            return self._extension_config.models
+        # Import here to avoid circular imports
+        from identity_plan_kit.shared.registry import ModelRegistry
+
+        return ModelRegistry()
+
+    def _get_entity_registry(self):
+        """Get the entity registry from extension config or create default."""
+        if self._extension_config:
+            return self._extension_config.entities
+        # Import here to avoid circular imports
+        from identity_plan_kit.shared.registry import EntityRegistry
+
+        return EntityRegistry()
 
     async def __aenter__(self) -> "BaseUnitOfWork":
         """Start a new session/transaction or use external session."""
@@ -138,5 +173,6 @@ class BaseUnitOfWork(AbstractUnitOfWork):
         Initialize repositories with the current session.
 
         Override in subclasses to set up domain-specific repositories.
+        Uses extension config registries if available to support custom models/entities.
         """
         pass

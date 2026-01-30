@@ -297,7 +297,9 @@ class DatabaseManager:
             try:
                 yield session
                 await session.commit()
-            except Exception:
+            except BaseException:
+                # Use BaseException to catch all exceptions including KeyboardInterrupt
+                # and ensure proper rollback of database transactions
                 await session.rollback()
                 raise
 

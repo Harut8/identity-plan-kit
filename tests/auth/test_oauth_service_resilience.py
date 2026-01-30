@@ -223,9 +223,11 @@ class TestAuthenticate:
         mock_user_info = GoogleUserInfo(
             id="google-user-id",
             email="test@example.com",
-            name="Test User",
-            picture=None,
             email_verified=True,
+            name="Test User",
+            given_name="Test",
+            family_name="User",
+            picture=None,
         )
 
         with patch.object(

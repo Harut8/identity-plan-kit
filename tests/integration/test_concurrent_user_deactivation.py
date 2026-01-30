@@ -57,6 +57,7 @@ async def create_test_user_with_token(
     user = UserModel(
         email=f"deactivation_test_{suffix}@example.com",
         role_id=role.id,
+        display_name=f"Deactivation Test {suffix}",
         is_active=True,
         is_verified=True,
     )
@@ -318,6 +319,7 @@ class TestConcurrentUserDeactivation:
                 user = UserModel(
                     email=f"multi_token_{unique_id}@example.com",
                     role_id=role.id,
+                    display_name=f"Multi Token {unique_id}",
                     is_active=True,
                     is_verified=True,
                 )

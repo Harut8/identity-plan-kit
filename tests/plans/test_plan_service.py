@@ -18,7 +18,7 @@ import pytest
 
 from identity_plan_kit.auth.domain.entities import User
 from identity_plan_kit.config import IdentityPlanKitConfig
-from identity_plan_kit.plans.domain.entities import PeriodType, PlanLimit, UserPlan
+from identity_plan_kit.plans.domain.entities import PeriodType, Plan, PlanLimit, UserPlan
 from identity_plan_kit.plans.domain.exceptions import (
     FeatureNotAvailableError,
     PlanAuthorizationError,
@@ -86,14 +86,15 @@ class TestCheckFeatureAccess:
         mock_config: IdentityPlanKitConfig,
         mock_user: User,
         mock_user_plan: UserPlan,
-        mock_plan_limit: PlanLimit,
+        mock_plan: Plan,
     ):
         """Returns True when feature is available in plan."""
         mock_uow = AsyncMock()
         mock_uow.__aenter__ = AsyncMock(return_value=mock_uow)
         mock_uow.__aexit__ = AsyncMock(return_value=None)
-        mock_uow.plans.get_user_active_plan = AsyncMock(return_value=mock_user_plan)
-        mock_uow.plans.get_plan_limit = AsyncMock(return_value=mock_plan_limit)
+        mock_uow.plans.get_user_active_plan_with_details = AsyncMock(
+            return_value=(mock_user_plan, mock_plan)
+        )
 
         mock_session_factory = MagicMock()
         service = PlanService(mock_config, mock_session_factory)
@@ -108,13 +109,23 @@ class TestCheckFeatureAccess:
         mock_config: IdentityPlanKitConfig,
         mock_user: User,
         mock_user_plan: UserPlan,
+        mock_plan: Plan,
     ):
         """Returns False when feature is not in plan."""
+        # Create a plan without the premium_feature
+        plan_without_feature = Plan(
+            id=mock_plan.id,
+            code=mock_plan.code,
+            name=mock_plan.name,
+            permissions=mock_plan.permissions,
+            limits={},  # No limits = no features
+        )
         mock_uow = AsyncMock()
         mock_uow.__aenter__ = AsyncMock(return_value=mock_uow)
         mock_uow.__aexit__ = AsyncMock(return_value=None)
-        mock_uow.plans.get_user_active_plan = AsyncMock(return_value=mock_user_plan)
-        mock_uow.plans.get_plan_limit = AsyncMock(return_value=None)
+        mock_uow.plans.get_user_active_plan_with_details = AsyncMock(
+            return_value=(mock_user_plan, plan_without_feature)
+        )
 
         mock_session_factory = MagicMock()
         service = PlanService(mock_config, mock_session_factory)
@@ -133,7 +144,7 @@ class TestCheckFeatureAccess:
         mock_uow = AsyncMock()
         mock_uow.__aenter__ = AsyncMock(return_value=mock_uow)
         mock_uow.__aexit__ = AsyncMock(return_value=None)
-        mock_uow.plans.get_user_active_plan = AsyncMock(return_value=None)
+        mock_uow.plans.get_user_active_plan_with_details = AsyncMock(return_value=None)
 
         mock_session_factory = MagicMock()
         service = PlanService(mock_config, mock_session_factory)
@@ -152,14 +163,15 @@ class TestCheckAndConsumeQuota:
         mock_config: IdentityPlanKitConfig,
         mock_user: User,
         mock_user_plan: UserPlan,
-        mock_plan_limit: PlanLimit,
+        mock_plan: Plan,
     ):
         """Successful consumption returns updated usage info."""
         mock_uow = AsyncMock()
         mock_uow.__aenter__ = AsyncMock(return_value=mock_uow)
         mock_uow.__aexit__ = AsyncMock(return_value=None)
-        mock_uow.plans.get_user_active_plan = AsyncMock(return_value=mock_user_plan)
-        mock_uow.plans.get_plan_limit = AsyncMock(return_value=mock_plan_limit)
+        mock_uow.plans.get_user_active_plan_with_details = AsyncMock(
+            return_value=(mock_user_plan, mock_plan)
+        )
         mock_uow.usage.atomic_check_and_consume = AsyncMock(return_value=50)  # New usage
 
         mock_session_factory = MagicMock()
@@ -181,14 +193,15 @@ class TestCheckAndConsumeQuota:
         mock_config: IdentityPlanKitConfig,
         mock_user: User,
         mock_user_plan: UserPlan,
-        mock_plan_limit: PlanLimit,
+        mock_plan: Plan,
     ):
         """QuotaExceededError raised when limit would be exceeded."""
         mock_uow = AsyncMock()
         mock_uow.__aenter__ = AsyncMock(return_value=mock_uow)
         mock_uow.__aexit__ = AsyncMock(return_value=None)
-        mock_uow.plans.get_user_active_plan = AsyncMock(return_value=mock_user_plan)
-        mock_uow.plans.get_plan_limit = AsyncMock(return_value=mock_plan_limit)
+        mock_uow.plans.get_user_active_plan_with_details = AsyncMock(
+            return_value=(mock_user_plan, mock_plan)
+        )
         mock_uow.usage.atomic_check_and_consume = AsyncMock(
             side_effect=QuotaExceededInRepoError(current_usage=99, limit=100, requested=2)
         )
@@ -214,11 +227,22 @@ class TestCheckAndConsumeQuota:
         mock_unlimited_plan_limit: PlanLimit,
     ):
         """Unlimited quota (-1) always allows consumption."""
+        # Create a plan with unlimited limit
+        unlimited_plan = Plan(
+            id=2,
+            code="unlimited",
+            name="Unlimited Plan",
+            permissions=set(),
+            limits={
+                "api_calls": mock_unlimited_plan_limit,
+            },
+        )
         mock_uow = AsyncMock()
         mock_uow.__aenter__ = AsyncMock(return_value=mock_uow)
         mock_uow.__aexit__ = AsyncMock(return_value=None)
-        mock_uow.plans.get_user_active_plan = AsyncMock(return_value=mock_user_plan)
-        mock_uow.plans.get_plan_limit = AsyncMock(return_value=mock_unlimited_plan_limit)
+        mock_uow.plans.get_user_active_plan_with_details = AsyncMock(
+            return_value=(mock_user_plan, unlimited_plan)
+        )
         mock_uow.usage.atomic_check_and_consume = AsyncMock(return_value=1000000)
 
         mock_session_factory = MagicMock()
@@ -237,12 +261,15 @@ class TestCheckAndConsumeQuota:
         mock_config: IdentityPlanKitConfig,
         mock_user: User,
         mock_expired_user_plan: UserPlan,
+        mock_plan: Plan,
     ):
         """Expired plan raises PlanExpiredError."""
         mock_uow = AsyncMock()
         mock_uow.__aenter__ = AsyncMock(return_value=mock_uow)
         mock_uow.__aexit__ = AsyncMock(return_value=None)
-        mock_uow.plans.get_user_active_plan = AsyncMock(return_value=mock_expired_user_plan)
+        mock_uow.plans.get_user_active_plan_with_details = AsyncMock(
+            return_value=(mock_expired_user_plan, mock_plan)
+        )
 
         mock_session_factory = MagicMock()
         service = PlanService(mock_config, mock_session_factory)
@@ -258,13 +285,23 @@ class TestCheckAndConsumeQuota:
         mock_config: IdentityPlanKitConfig,
         mock_user: User,
         mock_user_plan: UserPlan,
+        mock_plan: Plan,
     ):
         """Feature not in plan raises FeatureNotAvailableError."""
+        # Create a plan without the premium_exports feature
+        plan_without_feature = Plan(
+            id=mock_plan.id,
+            code=mock_plan.code,
+            name=mock_plan.name,
+            permissions=mock_plan.permissions,
+            limits=mock_plan.limits,  # Only has api_calls, not premium_exports
+        )
         mock_uow = AsyncMock()
         mock_uow.__aenter__ = AsyncMock(return_value=mock_uow)
         mock_uow.__aexit__ = AsyncMock(return_value=None)
-        mock_uow.plans.get_user_active_plan = AsyncMock(return_value=mock_user_plan)
-        mock_uow.plans.get_plan_limit = AsyncMock(return_value=None)
+        mock_uow.plans.get_user_active_plan_with_details = AsyncMock(
+            return_value=(mock_user_plan, plan_without_feature)
+        )
 
         mock_session_factory = MagicMock()
         service = PlanService(mock_config, mock_session_factory)
@@ -281,7 +318,7 @@ class TestCheckAndConsumeQuota:
         self,
         mock_config: IdentityPlanKitConfig,
         mock_user: User,
-        mock_plan_limit: PlanLimit,
+        mock_plan: Plan,
     ):
         """Custom limit overrides plan default limit."""
         # User plan with custom limit
@@ -298,8 +335,9 @@ class TestCheckAndConsumeQuota:
         mock_uow = AsyncMock()
         mock_uow.__aenter__ = AsyncMock(return_value=mock_uow)
         mock_uow.__aexit__ = AsyncMock(return_value=None)
-        mock_uow.plans.get_user_active_plan = AsyncMock(return_value=user_plan_with_custom)
-        mock_uow.plans.get_plan_limit = AsyncMock(return_value=mock_plan_limit)
+        mock_uow.plans.get_user_active_plan_with_details = AsyncMock(
+            return_value=(user_plan_with_custom, mock_plan)
+        )
         mock_uow.usage.atomic_check_and_consume = AsyncMock(return_value=200)
 
         mock_session_factory = MagicMock()
@@ -323,14 +361,16 @@ class TestQuotaAtomicity:
         mock_config: IdentityPlanKitConfig,
         mock_user: User,
         mock_user_plan: UserPlan,
+        mock_plan: Plan,
         mock_plan_limit: PlanLimit,
     ):
         """Atomic check receives correct parameters from service."""
         mock_uow = AsyncMock()
         mock_uow.__aenter__ = AsyncMock(return_value=mock_uow)
         mock_uow.__aexit__ = AsyncMock(return_value=None)
-        mock_uow.plans.get_user_active_plan = AsyncMock(return_value=mock_user_plan)
-        mock_uow.plans.get_plan_limit = AsyncMock(return_value=mock_plan_limit)
+        mock_uow.plans.get_user_active_plan_with_details = AsyncMock(
+            return_value=(mock_user_plan, mock_plan)
+        )
         mock_uow.usage.atomic_check_and_consume = AsyncMock(return_value=10)
 
         mock_session_factory = MagicMock()
@@ -353,7 +393,7 @@ class TestQuotaAtomicity:
         mock_config: IdentityPlanKitConfig,
         mock_user: User,
         mock_user_plan: UserPlan,
-        mock_plan_limit: PlanLimit,
+        mock_plan: Plan,
     ):
         """Verifies that the service uses atomic_check_and_consume for TOCTOU protection."""
         # This test verifies the service calls the atomic operation
@@ -362,8 +402,9 @@ class TestQuotaAtomicity:
         mock_uow = AsyncMock()
         mock_uow.__aenter__ = AsyncMock(return_value=mock_uow)
         mock_uow.__aexit__ = AsyncMock(return_value=None)
-        mock_uow.plans.get_user_active_plan = AsyncMock(return_value=mock_user_plan)
-        mock_uow.plans.get_plan_limit = AsyncMock(return_value=mock_plan_limit)
+        mock_uow.plans.get_user_active_plan_with_details = AsyncMock(
+            return_value=(mock_user_plan, mock_plan)
+        )
         mock_uow.usage.atomic_check_and_consume = AsyncMock(return_value=50)
 
         mock_session_factory = MagicMock()
@@ -388,14 +429,15 @@ class TestGetUsageInfo:
         mock_config: IdentityPlanKitConfig,
         mock_user: User,
         mock_user_plan: UserPlan,
-        mock_plan_limit: PlanLimit,
+        mock_plan: Plan,
     ):
         """Returns current usage info without consuming."""
         mock_uow = AsyncMock()
         mock_uow.__aenter__ = AsyncMock(return_value=mock_uow)
         mock_uow.__aexit__ = AsyncMock(return_value=None)
-        mock_uow.plans.get_user_active_plan = AsyncMock(return_value=mock_user_plan)
-        mock_uow.plans.get_plan_limit = AsyncMock(return_value=mock_plan_limit)
+        mock_uow.plans.get_user_active_plan_with_details = AsyncMock(
+            return_value=(mock_user_plan, mock_plan)
+        )
         mock_uow.usage.get_current_usage = AsyncMock(return_value=42)
 
         mock_session_factory = MagicMock()
@@ -417,11 +459,22 @@ class TestGetUsageInfo:
         mock_unlimited_plan_limit: PlanLimit,
     ):
         """Unlimited plan shows -1 for remaining."""
+        # Create a plan with unlimited limit
+        unlimited_plan = Plan(
+            id=2,
+            code="unlimited",
+            name="Unlimited Plan",
+            permissions=set(),
+            limits={
+                "api_calls": mock_unlimited_plan_limit,
+            },
+        )
         mock_uow = AsyncMock()
         mock_uow.__aenter__ = AsyncMock(return_value=mock_uow)
         mock_uow.__aexit__ = AsyncMock(return_value=None)
-        mock_uow.plans.get_user_active_plan = AsyncMock(return_value=mock_user_plan)
-        mock_uow.plans.get_plan_limit = AsyncMock(return_value=mock_unlimited_plan_limit)
+        mock_uow.plans.get_user_active_plan_with_details = AsyncMock(
+            return_value=(mock_user_plan, unlimited_plan)
+        )
         mock_uow.usage.get_current_usage = AsyncMock(return_value=999999)
 
         mock_session_factory = MagicMock()
@@ -442,7 +495,7 @@ class TestQuotaIdempotency:
         mock_config: IdentityPlanKitConfig,
         mock_user: User,
         mock_user_plan: UserPlan,
-        mock_plan_limit: PlanLimit,
+        mock_plan: Plan,
     ):
         """Same idempotency key returns cached result without consuming quota again."""
         # Setup state store manager
@@ -452,8 +505,9 @@ class TestQuotaIdempotency:
         mock_uow = AsyncMock()
         mock_uow.__aenter__ = AsyncMock(return_value=mock_uow)
         mock_uow.__aexit__ = AsyncMock(return_value=None)
-        mock_uow.plans.get_user_active_plan = AsyncMock(return_value=mock_user_plan)
-        mock_uow.plans.get_plan_limit = AsyncMock(return_value=mock_plan_limit)
+        mock_uow.plans.get_user_active_plan_with_details = AsyncMock(
+            return_value=(mock_user_plan, mock_plan)
+        )
         mock_uow.usage.atomic_check_and_consume = AsyncMock(return_value=50)
 
         mock_session_factory = MagicMock()
@@ -489,7 +543,7 @@ class TestQuotaIdempotency:
         mock_config: IdentityPlanKitConfig,
         mock_user: User,
         mock_user_plan: UserPlan,
-        mock_plan_limit: PlanLimit,
+        mock_plan: Plan,
     ):
         """Different idempotency keys result in separate quota consumption."""
         state_manager = StateStoreManager()
@@ -498,8 +552,9 @@ class TestQuotaIdempotency:
         mock_uow = AsyncMock()
         mock_uow.__aenter__ = AsyncMock(return_value=mock_uow)
         mock_uow.__aexit__ = AsyncMock(return_value=None)
-        mock_uow.plans.get_user_active_plan = AsyncMock(return_value=mock_user_plan)
-        mock_uow.plans.get_plan_limit = AsyncMock(return_value=mock_plan_limit)
+        mock_uow.plans.get_user_active_plan_with_details = AsyncMock(
+            return_value=(mock_user_plan, mock_plan)
+        )
         # Each call returns incrementing usage
         mock_uow.usage.atomic_check_and_consume = AsyncMock(side_effect=[50, 51])
 
@@ -534,7 +589,7 @@ class TestQuotaIdempotency:
         mock_config: IdentityPlanKitConfig,
         mock_user: User,
         mock_user_plan: UserPlan,
-        mock_plan_limit: PlanLimit,
+        mock_plan: Plan,
     ):
         """Without idempotency key, quota is consumed each time."""
         state_manager = StateStoreManager()
@@ -543,8 +598,9 @@ class TestQuotaIdempotency:
         mock_uow = AsyncMock()
         mock_uow.__aenter__ = AsyncMock(return_value=mock_uow)
         mock_uow.__aexit__ = AsyncMock(return_value=None)
-        mock_uow.plans.get_user_active_plan = AsyncMock(return_value=mock_user_plan)
-        mock_uow.plans.get_plan_limit = AsyncMock(return_value=mock_plan_limit)
+        mock_uow.plans.get_user_active_plan_with_details = AsyncMock(
+            return_value=(mock_user_plan, mock_plan)
+        )
         mock_uow.usage.atomic_check_and_consume = AsyncMock(side_effect=[50, 51, 52])
 
         mock_session_factory = MagicMock()
@@ -568,14 +624,15 @@ class TestQuotaIdempotency:
         mock_config: IdentityPlanKitConfig,
         mock_user: User,
         mock_user_plan: UserPlan,
-        mock_plan_limit: PlanLimit,
+        mock_plan: Plan,
     ):
         """Idempotency key is ignored when state store is not available."""
         mock_uow = AsyncMock()
         mock_uow.__aenter__ = AsyncMock(return_value=mock_uow)
         mock_uow.__aexit__ = AsyncMock(return_value=None)
-        mock_uow.plans.get_user_active_plan = AsyncMock(return_value=mock_user_plan)
-        mock_uow.plans.get_plan_limit = AsyncMock(return_value=mock_plan_limit)
+        mock_uow.plans.get_user_active_plan_with_details = AsyncMock(
+            return_value=(mock_user_plan, mock_plan)
+        )
         mock_uow.usage.atomic_check_and_consume = AsyncMock(side_effect=[50, 51])
 
         mock_session_factory = MagicMock()
@@ -603,7 +660,7 @@ class TestQuotaIdempotency:
         mock_config: IdentityPlanKitConfig,
         mock_user: User,
         mock_user_plan: UserPlan,
-        mock_plan_limit: PlanLimit,
+        mock_plan: Plan,
     ):
         """State store errors are logged but don't block quota consumption."""
         state_manager = StateStoreManager()
@@ -616,8 +673,9 @@ class TestQuotaIdempotency:
         mock_uow = AsyncMock()
         mock_uow.__aenter__ = AsyncMock(return_value=mock_uow)
         mock_uow.__aexit__ = AsyncMock(return_value=None)
-        mock_uow.plans.get_user_active_plan = AsyncMock(return_value=mock_user_plan)
-        mock_uow.plans.get_plan_limit = AsyncMock(return_value=mock_plan_limit)
+        mock_uow.plans.get_user_active_plan_with_details = AsyncMock(
+            return_value=(mock_user_plan, mock_plan)
+        )
         mock_uow.usage.atomic_check_and_consume = AsyncMock(return_value=50)
 
         mock_session_factory = MagicMock()
@@ -644,7 +702,7 @@ class TestQuotaIdempotency:
         self,
         mock_user: User,
         mock_user_plan: UserPlan,
-        mock_plan_limit: PlanLimit,
+        mock_plan: Plan,
     ):
         """Idempotency is disabled when quota_idempotency_ttl_seconds is 0."""
         # Config with TTL = 0
@@ -663,8 +721,9 @@ class TestQuotaIdempotency:
         mock_uow = AsyncMock()
         mock_uow.__aenter__ = AsyncMock(return_value=mock_uow)
         mock_uow.__aexit__ = AsyncMock(return_value=None)
-        mock_uow.plans.get_user_active_plan = AsyncMock(return_value=mock_user_plan)
-        mock_uow.plans.get_plan_limit = AsyncMock(return_value=mock_plan_limit)
+        mock_uow.plans.get_user_active_plan_with_details = AsyncMock(
+            return_value=(mock_user_plan, mock_plan)
+        )
         mock_uow.usage.atomic_check_and_consume = AsyncMock(side_effect=[50, 51])
 
         mock_session_factory = MagicMock()

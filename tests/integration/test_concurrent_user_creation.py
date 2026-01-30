@@ -390,6 +390,7 @@ class TestProviderLinkingRaceCondition:
                 user = UserModel(
                     email=f"link_test_{id(db_engine)}@example.com",
                     role_id=role_id,
+                    display_name=f"Link Test {id(db_engine)}",
                     is_verified=True,
                 )
                 setup_session.add(user)

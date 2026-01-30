@@ -52,6 +52,7 @@ async def create_test_data(session: AsyncSession) -> tuple[UUID, int, int, int]:
     user = UserModel(
         email=f"test_{unique_id}@example.com",
         role_id=role.id,
+        display_name=f"Test User {unique_id}",
         is_active=True,
         is_verified=True,
     )

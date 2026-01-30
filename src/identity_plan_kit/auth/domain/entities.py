@@ -16,6 +16,8 @@ class User:
         id: Unique user identifier (UUID7)
         email: User's email address
         role_id: Foreign key to the user's role (UUID)
+        display_name: User's display name (from OAuth or user-edited)
+        picture_url: Profile picture URL (from OAuth provider, nullable)
         is_active: Whether the user account is active
         is_verified: Whether the user's email is verified
         created_at: Account creation timestamp
@@ -28,6 +30,8 @@ class User:
     id: UUID
     email: str
     role_id: UUID
+    display_name: str
+    picture_url: str | None = None
     is_active: bool = True
     is_verified: bool = False
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))

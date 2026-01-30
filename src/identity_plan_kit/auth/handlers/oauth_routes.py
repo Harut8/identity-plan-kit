@@ -14,6 +14,7 @@ from identity_plan_kit.auth.domain.exceptions import (
     TokenInvalidError,
     UserInactiveError,
 )
+from identity_plan_kit.auth.dto.requests import UpdateProfileRequest
 from identity_plan_kit.auth.dto.responses import (
     AuthURLResponse,
     PlanInfoResponse,
@@ -135,7 +136,7 @@ def create_auth_router(config: IdentityPlanKitConfig) -> APIRouter:  # noqa: PLR
         stored_state = await state_store.get_and_delete(f"oauth_state:{state}")
         if stored_state is None:
             # SECURITY FIX: Add diagnostic info for multi-instance deployments
-            from identity_plan_kit.shared.state_store import get_state_store_manager  # noqa: PLC0415
+            from identity_plan_kit.shared.state_store import get_state_store_manager  # noqa: PLC0415, I001
 
             manager = get_state_store_manager()
             backend_type = manager.backend_type if manager.is_initialized else "unknown"
@@ -307,6 +308,8 @@ def create_auth_router(config: IdentityPlanKitConfig) -> APIRouter:  # noqa: PLR
             data=UserResponse(
                 id=user.id,
                 email=user.email,
+                display_name=user.display_name,
+                picture_url=user.picture_url,
                 role_code=user.role_code,
                 is_active=user.is_active,
                 is_verified=user.is_verified,
@@ -349,12 +352,63 @@ def create_auth_router(config: IdentityPlanKitConfig) -> APIRouter:  # noqa: PLR
             data=ProfileResponse(
                 id=user.id,
                 email=user.email,
+                display_name=user.display_name,
+                picture_url=user.picture_url,
                 role_code=user.role_code,
                 is_active=user.is_active,
                 is_verified=user.is_verified,
                 created_at=user.created_at,
                 user_permissions=sorted(user_permissions),
                 plan=plan_info,
+            )
+        )
+
+    @router.patch(
+        "/profile",
+        response_model=ResponseModel[UserResponse],
+        summary="Update user profile",
+        description="Update current user's display name and/or profile picture",
+    )
+    @rate_limiter.limit(config.rate_limit_profile)
+    async def update_profile(
+        request: Request,  # Required for rate limiter
+        user: CurrentUser,
+        body: UpdateProfileRequest,
+    ) -> ResponseModel[UserResponse]:
+        """Update user profile (display_name, picture_url)."""
+        # Check if at least one field is being updated
+        if body.display_name is None and body.picture_url is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="At least one field (display_name or picture_url) must be provided",
+            )
+
+        kit = request.app.state.identity_plan_kit
+        auth_service = kit.auth_service
+
+        # Handle picture_url: empty string means clear, None means don't update
+        # Use ellipsis (...) as sentinel to indicate "not provided"
+        picture_url_arg = ...  # type: ignore[assignment]
+        if body.picture_url is not None:
+            # Empty string means clear the picture
+            picture_url_arg = body.picture_url if body.picture_url else None
+
+        updated_user = await auth_service.update_profile(
+            user_id=user.id,
+            display_name=body.display_name,
+            picture_url=picture_url_arg,
+        )
+
+        return ResponseModel.ok(
+            data=UserResponse(
+                id=updated_user.id,
+                email=updated_user.email,
+                display_name=updated_user.display_name,
+                picture_url=updated_user.picture_url,
+                role_code=updated_user.role_code,
+                is_active=updated_user.is_active,
+                is_verified=updated_user.is_verified,
+                created_at=updated_user.created_at,
             )
         )
 

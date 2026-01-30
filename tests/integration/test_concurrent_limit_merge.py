@@ -55,6 +55,7 @@ async def create_test_infrastructure(
     user = UserModel(
         email=f"limit_test_{suffix}@example.com",
         role_id=role.id,
+        display_name=f"Limit Test {suffix}",
         is_active=True,
         is_verified=True,
     )

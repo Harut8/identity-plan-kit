@@ -361,6 +361,7 @@ class TestUserDeactivationEnforcement:
             id=mock_user.id,
             email=mock_user.email,
             role_id=mock_user.role_id,
+            display_name="Test User",
             is_active=False,  # Deactivated!
             is_verified=True,
         )
@@ -395,12 +396,15 @@ class TestUserDeactivationEnforcement:
         mock_google_user = MagicMock()
         mock_google_user.id = "google_123"
         mock_google_user.email = "deactivated@example.com"
+        mock_google_user.name = "Deactivated User"
+        mock_google_user.picture = None
         mock_google_user.email_verified = True
 
         inactive_user = User(
             id=UUID("12345678-1234-1234-1234-123456789099"),
             email="deactivated@example.com",
             role_id=2,
+            display_name="Deactivated User",
             is_active=False,  # Deactivated!
             is_verified=True,
         )
@@ -502,6 +506,7 @@ class TestTokenTheftDetection:
             id=mock_user.id,
             email=mock_user.email,
             role_id=mock_user.role_id,
+            display_name="Test User",
             is_active=True,
             is_verified=True,
         )

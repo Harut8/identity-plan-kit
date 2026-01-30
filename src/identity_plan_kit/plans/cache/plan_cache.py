@@ -6,9 +6,20 @@ import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from enum import Enum
 from uuid import UUID
 
 from identity_plan_kit.plans.domain.entities import Plan, PlanLimit, PeriodType
+from identity_plan_kit.shared.constants import (
+    DEFAULT_CACHE_TTL_SECONDS,
+    REDIS_CIRCUIT_FAILURE_THRESHOLD,
+    REDIS_CIRCUIT_HALF_OPEN_MAX_CALLS,
+    REDIS_CIRCUIT_RECOVERY_TIMEOUT,
+    REDIS_RETRY_ATTEMPTS,
+    REDIS_RETRY_BASE_DELAY,
+    REDIS_SOCKET_CONNECT_TIMEOUT,
+    REDIS_SOCKET_TIMEOUT,
+)
 from identity_plan_kit.shared.logging import get_logger
 
 logger = get_logger(__name__)
@@ -25,6 +36,14 @@ except ImportError:
 
 # Keys for Redis
 ALL_PLANS_KEY = "_all_plans"
+
+
+class CacheCircuitState(Enum):
+    """Circuit breaker states for cache."""
+
+    CLOSED = "closed"
+    OPEN = "open"
+    HALF_OPEN = "half_open"
 
 
 def _plan_to_dict(plan: Plan) -> dict:
@@ -166,7 +185,7 @@ class InMemoryPlanCache(AbstractPlanCache):
         In-memory cache invalidation only affects the local instance.
     """
 
-    def __init__(self, ttl_seconds: int = 300) -> None:
+    def __init__(self, ttl_seconds: int = DEFAULT_CACHE_TTL_SECONDS) -> None:
         """
         Initialize plan cache.
 
@@ -337,14 +356,26 @@ class RedisPlanCache(AbstractPlanCache):
     Use this when running multiple application instances behind a load balancer.
     Ensures cache invalidation propagates to all instances.
 
+    Features:
+    - Circuit breaker: Fails fast when Redis is unavailable
+    - Retry with exponential backoff: Handles transient failures
+    - Configurable timeouts: Prevents hanging connections
+
     Requires: pip install redis
     """
+
+    # Circuit breaker configuration (from constants)
+    CIRCUIT_FAILURE_THRESHOLD = REDIS_CIRCUIT_FAILURE_THRESHOLD
+    CIRCUIT_RECOVERY_TIMEOUT = REDIS_CIRCUIT_RECOVERY_TIMEOUT
+    CIRCUIT_HALF_OPEN_MAX_CALLS = REDIS_CIRCUIT_HALF_OPEN_MAX_CALLS
 
     def __init__(
         self,
         redis_url: str = "redis://localhost:6379/0",
-        ttl_seconds: int = 300,
+        ttl_seconds: int = DEFAULT_CACHE_TTL_SECONDS,
         key_prefix: str = "ipk:plan:",
+        socket_timeout: float = REDIS_SOCKET_TIMEOUT,
+        socket_connect_timeout: float = REDIS_SOCKET_CONNECT_TIMEOUT,
     ) -> None:
         """
         Initialize Redis plan cache.
@@ -353,6 +384,8 @@ class RedisPlanCache(AbstractPlanCache):
             redis_url: Redis connection URL
             ttl_seconds: Cache TTL in seconds (0 to disable)
             key_prefix: Prefix for cache keys
+            socket_timeout: Timeout for socket operations (default: 5s)
+            socket_connect_timeout: Timeout for connection (default: 5s)
         """
         if not REDIS_AVAILABLE:
             raise ImportError(
@@ -362,23 +395,118 @@ class RedisPlanCache(AbstractPlanCache):
         self._redis_url = redis_url
         self._ttl_seconds = ttl_seconds
         self._key_prefix = key_prefix
+        self._socket_timeout = socket_timeout
+        self._socket_connect_timeout = socket_connect_timeout
         self._enabled = ttl_seconds > 0
         self._client: redis.Redis[bytes] | None = None
+
+        # Circuit breaker state
+        self._circuit_state = CacheCircuitState.CLOSED
+        self._circuit_failures = 0
+        self._circuit_successes = 0
+        self._circuit_opened_at: datetime | None = None
+        self._circuit_half_open_calls = 0
+        self._circuit_lock = asyncio.Lock()
 
     def _make_key(self, plan_code: str) -> str:
         """Create cache key for plan."""
         return f"{self._key_prefix}{plan_code}"
+
+    async def _check_circuit(self) -> bool:
+        """Check if circuit allows request."""
+        async with self._circuit_lock:
+            if self._circuit_state == CacheCircuitState.CLOSED:
+                return True
+
+            if self._circuit_state == CacheCircuitState.OPEN:
+                if self._circuit_opened_at is not None:
+                    elapsed = (datetime.now(UTC) - self._circuit_opened_at).total_seconds()
+                    if elapsed >= self.CIRCUIT_RECOVERY_TIMEOUT:
+                        self._circuit_state = CacheCircuitState.HALF_OPEN
+                        self._circuit_half_open_calls = 0
+                        self._circuit_successes = 0
+                        logger.info("plan_cache_circuit_half_open")
+                        return True
+                return False
+
+            if self._circuit_state == CacheCircuitState.HALF_OPEN:
+                if self._circuit_half_open_calls < self.CIRCUIT_HALF_OPEN_MAX_CALLS:
+                    self._circuit_half_open_calls += 1
+                    return True
+                return False
+
+            return False
+
+    async def _record_success(self) -> None:
+        """Record successful operation."""
+        async with self._circuit_lock:
+            self._circuit_successes += 1
+            if self._circuit_state == CacheCircuitState.HALF_OPEN:
+                if self._circuit_successes >= 2:
+                    self._circuit_state = CacheCircuitState.CLOSED
+                    self._circuit_failures = 0
+                    logger.info("plan_cache_circuit_closed")
+
+    async def _record_failure(self) -> None:
+        """Record failed operation."""
+        async with self._circuit_lock:
+            self._circuit_failures += 1
+            if self._circuit_state == CacheCircuitState.CLOSED:
+                if self._circuit_failures >= self.CIRCUIT_FAILURE_THRESHOLD:
+                    self._circuit_state = CacheCircuitState.OPEN
+                    self._circuit_opened_at = datetime.now(UTC)
+                    logger.warning("plan_cache_circuit_open", failures=self._circuit_failures)
+            elif self._circuit_state == CacheCircuitState.HALF_OPEN:
+                self._circuit_state = CacheCircuitState.OPEN
+                self._circuit_opened_at = datetime.now(UTC)
+                logger.warning("plan_cache_circuit_reopened")
+
+    async def _execute_with_retry(
+        self,
+        operation: str,
+        func: callable,
+        *args: object,
+        **kwargs: object,
+    ) -> object:
+        """Execute Redis operation with retry and circuit breaker."""
+        if not await self._check_circuit():
+            logger.debug("plan_cache_circuit_rejected", operation=operation)
+            return None
+
+        last_error: Exception | None = None
+        for attempt in range(REDIS_RETRY_ATTEMPTS):
+            try:
+                result = await func(*args, **kwargs)
+                await self._record_success()
+                return result
+            except (redis.ConnectionError, redis.TimeoutError, OSError) as e:
+                last_error = e
+                await self._record_failure()
+                if attempt < REDIS_RETRY_ATTEMPTS - 1:
+                    delay = REDIS_RETRY_BASE_DELAY * (2**attempt)
+                    logger.warning(
+                        "plan_cache_retry",
+                        operation=operation,
+                        attempt=attempt + 1,
+                        delay=delay,
+                    )
+                    await asyncio.sleep(delay)
+
+        logger.warning("plan_cache_operation_failed", operation=operation, error=str(last_error))
+        return None
 
     async def connect(
         self,
         max_retries: int = 3,
         base_delay: float = 0.5,
     ) -> None:
-        """Connect to Redis with exponential backoff retry."""
+        """Connect to Redis with exponential backoff retry and timeouts."""
         self._client = redis.from_url(
             self._redis_url,
             encoding="utf-8",
             decode_responses=False,
+            socket_timeout=self._socket_timeout,
+            socket_connect_timeout=self._socket_connect_timeout,
         )
 
         last_error: Exception | None = None
@@ -390,7 +518,7 @@ class RedisPlanCache(AbstractPlanCache):
                     url=self._redis_url.split("@")[-1],
                 )
                 return
-            except Exception as e:
+            except (redis.ConnectionError, redis.TimeoutError, OSError) as e:
                 last_error = e
                 if attempt < max_retries - 1:
                     delay = base_delay * (2**attempt)
@@ -416,12 +544,12 @@ class RedisPlanCache(AbstractPlanCache):
             self._client = None
 
     async def get(self, plan_code: str) -> Plan | None:
-        """Get cached plan by code."""
+        """Get cached plan by code with retry and circuit breaker."""
         if not self._enabled or not self._client:
             return None
 
         key = self._make_key(plan_code)
-        value = await self._client.get(key)
+        value = await self._execute_with_retry("get", self._client.get, key)
         if value is None:
             return None
 
@@ -443,7 +571,7 @@ class RedisPlanCache(AbstractPlanCache):
         plan: Plan,
         fetched_at: float | None = None,
     ) -> bool:
-        """Cache plan by code."""
+        """Cache plan by code with retry and circuit breaker."""
         if not self._enabled or not self._client:
             return False
 
@@ -458,16 +586,16 @@ class RedisPlanCache(AbstractPlanCache):
             )
             return False
 
-        await self._client.setex(key, self._ttl_seconds, value)
-        return True
+        result = await self._execute_with_retry("setex", self._client.setex, key, self._ttl_seconds, value)
+        return result is not None
 
     async def get_all(self) -> list[Plan] | None:
-        """Get cached list of all plans."""
+        """Get cached list of all plans with retry and circuit breaker."""
         if not self._enabled or not self._client:
             return None
 
         key = self._make_key(ALL_PLANS_KEY)
-        value = await self._client.get(key)
+        value = await self._execute_with_retry("get", self._client.get, key)
         if value is None:
             return None
 
@@ -481,7 +609,7 @@ class RedisPlanCache(AbstractPlanCache):
                 "all_plans_cache_json_decode_error",
                 error=str(e),
             )
-            await self._client.delete(key)
+            await self._execute_with_retry("delete", self._client.delete, key)
             return None
 
     async def set_all(
@@ -489,7 +617,7 @@ class RedisPlanCache(AbstractPlanCache):
         plans: list[Plan],
         fetched_at: float | None = None,
     ) -> bool:
-        """Cache the complete list of all plans."""
+        """Cache the complete list of all plans with retry and circuit breaker."""
         if not self._enabled or not self._client:
             return False
 
@@ -503,7 +631,9 @@ class RedisPlanCache(AbstractPlanCache):
             )
             return False
 
-        await self._client.setex(key, self._ttl_seconds, value)
+        result = await self._execute_with_retry("setex", self._client.setex, key, self._ttl_seconds, value)
+        if result is None:
+            return False
 
         # Also cache individual plans
         for plan in plans:
@@ -513,17 +643,17 @@ class RedisPlanCache(AbstractPlanCache):
         return True
 
     async def invalidate(self, plan_code: str) -> None:
-        """Invalidate cached plan by code."""
+        """Invalidate cached plan by code with retry."""
         if not self._client:
             return
 
         key = self._make_key(plan_code)
         all_key = self._make_key(ALL_PLANS_KEY)
-        await self._client.delete(key, all_key)
+        await self._execute_with_retry("delete", self._client.delete, key, all_key)
         logger.debug("plan_cache_invalidated", plan_code=plan_code)
 
     async def invalidate_all(self) -> None:
-        """Invalidate all cached plans."""
+        """Invalidate all cached plans with retry."""
         if not self._client:
             return
 
@@ -532,9 +662,14 @@ class RedisPlanCache(AbstractPlanCache):
         deleted = 0
 
         while True:
-            cursor, keys = await self._client.scan(cursor, match=pattern, count=100)
+            result = await self._execute_with_retry("scan", self._client.scan, cursor, match=pattern, count=100)
+            if result is None:
+                break
+            cursor, keys = result
             if keys:
-                deleted += await self._client.delete(*keys)
+                del_result = await self._execute_with_retry("delete", self._client.delete, *keys)
+                if del_result is not None:
+                    deleted += del_result
             if cursor == 0:
                 break
 
@@ -571,7 +706,7 @@ class PlanCache(AbstractPlanCache):
 
     def __init__(
         self,
-        ttl_seconds: int = 300,
+        ttl_seconds: int = DEFAULT_CACHE_TTL_SECONDS,
         redis_url: str | None = None,
         key_prefix: str = "ipk:plan:",
         require_redis: bool = False,

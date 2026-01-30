@@ -50,6 +50,14 @@ class UserResponse(BaseResponse):
         ...,
         description="User email address",
     )
+    display_name: str = Field(
+        ...,
+        description="User display name",
+    )
+    picture_url: str | None = Field(
+        default=None,
+        description="Profile picture URL",
+    )
     role_code: str | None = Field(
         default=None,
         description="User role code",
@@ -120,6 +128,14 @@ class ProfileResponse(BaseResponse):
     email: EmailStr = Field(
         ...,
         description="User email address",
+    )
+    display_name: str = Field(
+        ...,
+        description="User display name",
+    )
+    picture_url: str | None = Field(
+        default=None,
+        description="Profile picture URL",
     )
     role_code: str | None = Field(
         default=None,

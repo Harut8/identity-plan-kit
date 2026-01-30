@@ -1,5 +1,8 @@
 """User repository for data access."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Generic, TypeVar
 from uuid import UUID
 
 from sqlalchemy import select
@@ -13,21 +16,98 @@ from identity_plan_kit.auth.models.user_provider import UserProviderModel
 from identity_plan_kit.shared.audit import mask_email
 from identity_plan_kit.shared.logging import get_logger
 
+if TYPE_CHECKING:
+    from identity_plan_kit.shared.registry import ModelRegistry, EntityRegistry
+
 logger = get_logger(__name__)
 
+# Type variables for generic repository
+M = TypeVar("M", bound=UserModel)  # Model type
+E = TypeVar("E", bound=User)  # Entity type
 
-class UserRepository:
-    """Repository for user data access."""
 
-    def __init__(self, session: AsyncSession) -> None:
+class UserRepository(Generic[M, E]):
+    """
+    Repository for user data access.
+
+    Supports generic model and entity types for extensibility.
+    By default uses UserModel and User, but can be configured
+    to use extended versions.
+
+    Type Parameters:
+        M: The user model type (default: UserModel)
+        E: The user entity type (default: User)
+
+    Example with custom model:
+        repo = UserRepository(
+            session,
+            model_class=ExtendedUserModel,
+            entity_class=ExtendedUser,
+        )
+    """
+
+    # Default classes - can be overridden via constructor
+    _model_class: type[M] = UserModel  # type: ignore[assignment]
+    _entity_class: type[E] = User  # type: ignore[assignment]
+    _provider_model_class: type = UserProviderModel
+
+    def __init__(
+        self,
+        session: AsyncSession,
+        model_class: type[M] | None = None,
+        entity_class: type[E] | None = None,
+        provider_model_class: type | None = None,
+    ) -> None:
+        """
+        Initialize the user repository.
+
+        Args:
+            session: SQLAlchemy async session
+            model_class: Optional custom user model class
+            entity_class: Optional custom user entity class
+            provider_model_class: Optional custom provider model class
+        """
         self._session = session
+
+        # Use provided classes or fall back to defaults
+        if model_class is not None:
+            self._model_class = model_class
+        if entity_class is not None:
+            self._entity_class = entity_class
+        if provider_model_class is not None:
+            self._provider_model_class = provider_model_class
+
+    @classmethod
+    def from_registry(
+        cls,
+        session: AsyncSession,
+        models: ModelRegistry,
+        entities: EntityRegistry,
+    ) -> UserRepository:
+        """
+        Create repository from registries.
+
+        Args:
+            session: SQLAlchemy async session
+            models: Model registry with model classes
+            entities: Entity registry with entity classes
+
+        Returns:
+            Configured UserRepository instance
+        """
+        return cls(
+            session=session,
+            model_class=models.get_user_model(),
+            entity_class=entities.get_user_entity(),
+            provider_model_class=models.get_user_provider_model(),
+        )
 
     async def get_by_id(
         self,
         user_id: UUID,
         for_update: bool = False,
         include_role: bool = True,
-    ) -> User | None:
+    ) -> E | None:
         """
         Get user by ID.
 
@@ -41,10 +121,10 @@ class UserRepository:
         Returns:
             User entity or None if not found
         """
-        stmt = select(UserModel).where(UserModel.id == user_id)
+        stmt = select(self._model_class).where(self._model_class.id == user_id)
 
         if include_role:
-            stmt = stmt.options(selectinload(UserModel.role))
+            stmt = stmt.options(selectinload(self._model_class.role))
 
         if for_update:
             stmt = stmt.with_for_update()
@@ -62,7 +142,7 @@ class UserRepository:
         email: str,
         for_update: bool = False,
         include_role: bool = True,
-    ) -> User | None:
+    ) -> E | None:
         """
         Get user by email address.
 
@@ -75,10 +155,10 @@ class UserRepository:
         Returns:
             User entity or None if not found
         """
-        stmt = select(UserModel).where(UserModel.email == email)
+        stmt = select(self._model_class).where(self._model_class.email == email)
 
         if include_role:
-            stmt = stmt.options(selectinload(UserModel.role))
+            stmt = stmt.options(selectinload(self._model_class.role))
 
         if for_update:
             stmt = stmt.with_for_update()
@@ -95,7 +175,7 @@ class UserRepository:
         self,
         provider_code: str,
         external_user_id: str,
-    ) -> User | None:
+    ) -> E | None:
         """
         Get user by OAuth provider.
 
@@ -107,12 +187,12 @@ class UserRepository:
             User entity or None if not found
         """
         stmt = (
-            select(UserModel)
-            .join(UserProviderModel)
-            .options(selectinload(UserModel.role))
+            select(self._model_class)
+            .join(self._provider_model_class)
+            .options(selectinload(self._model_class.role))
             .where(
-                UserProviderModel.code == provider_code,
-                UserProviderModel.external_user_id == external_user_id,
+                self._provider_model_class.code == provider_code,
+                self._provider_model_class.external_user_id == external_user_id,
             )
         )
         result = await self._session.execute(stmt)
@@ -127,23 +207,36 @@ class UserRepository:
         self,
         email: str,
         role_id: UUID,
+        display_name: str | None = None,
+        picture_url: str | None = None,
         is_verified: bool = False,
-    ) -> User:
+        **extra_fields,
+    ) -> E:
         """
         Create a new user.
 
         Args:
             email: User email
             role_id: Role UUID to assign
+            display_name: Display name (defaults to email prefix if not provided)
+            picture_url: Profile picture URL (optional)
             is_verified: Whether email is verified
+            **extra_fields: Additional fields for extended models
 
         Returns:
             Created user entity
         """
-        model = UserModel(
+        # Default display_name to email prefix if not provided
+        if display_name is None:
+            display_name = email.split("@")[0]
+
+        model = self._model_class(
             email=email,
             role_id=role_id,
+            display_name=display_name,
+            picture_url=picture_url,
             is_verified=is_verified,
+            **extra_fields,
         )
         self._session.add(model)
         await self._session.flush()
@@ -159,8 +252,11 @@ class UserRepository:
         role_id: UUID,
         provider_code: str,
         external_user_id: str,
+        display_name: str | None = None,
+        picture_url: str | None = None,
         is_verified: bool = True,
-    ) -> User:
+        **extra_fields,
+    ) -> E:
         """
         Create a new user with OAuth provider link.
 
@@ -171,7 +267,10 @@ class UserRepository:
             role_id: Role UUID to assign
             provider_code: OAuth provider code
             external_user_id: Provider's user ID
+            display_name: Display name (defaults to email prefix if not provided)
+            picture_url: Profile picture URL (optional)
             is_verified: Whether email is verified
+            **extra_fields: Additional fields for extended models
 
         Returns:
             Created user entity
@@ -179,17 +278,24 @@ class UserRepository:
         Raises:
             IntegrityError: If user with email already exists (race condition)
         """
+        # Default display_name to email prefix if not provided
+        if display_name is None:
+            display_name = email.split("@")[0]
+
         # Create user (IntegrityError raised if email already exists - race condition)
-        user_model = UserModel(
+        user_model = self._model_class(
             email=email,
             role_id=role_id,
+            display_name=display_name,
+            picture_url=picture_url,
             is_verified=is_verified,
+            **extra_fields,
         )
         self._session.add(user_model)
         await self._session.flush()
 
         # Create provider link
-        provider_model = UserProviderModel(
+        provider_model = self._provider_model_class(
             user_id=user_model.id,
             code=provider_code,
             external_user_id=external_user_id,
@@ -208,8 +314,11 @@ class UserRepository:
         role_id: UUID,
         provider_code: str,
         external_user_id: str,
+        display_name: str | None = None,
+        picture_url: str | None = None,
         is_verified: bool = True,
-    ) -> tuple[User, bool]:
+        **extra_fields,
+    ) -> tuple[E, bool]:
         """
         Get existing user or create new one with provider (race-condition safe).
 
@@ -221,7 +330,10 @@ class UserRepository:
             role_id: Role UUID for new users
             provider_code: OAuth provider code
             external_user_id: Provider's user ID
+            display_name: Display name for new users (defaults to email prefix)
+            picture_url: Profile picture URL for new users (optional)
             is_verified: Whether email is verified
+            **extra_fields: Additional fields for extended models
 
         Returns:
             Tuple of (user, created) where created is True if user was created
@@ -234,7 +346,7 @@ class UserRepository:
         # Try to get by email with lock
         user = await self.get_by_email(email, for_update=True)
         if user:
-            # User exists, link provider
+            # User exists, link provider (don't overwrite their profile data)
             await self.add_provider(user.id, provider_code, external_user_id)
             return user, False
 
@@ -248,7 +360,10 @@ class UserRepository:
                     role_id=role_id,
                     provider_code=provider_code,
                     external_user_id=external_user_id,
+                    display_name=display_name,
+                    picture_url=picture_url,
                     is_verified=is_verified,
+                    **extra_fields,
                 )
                 return user, True
         except IntegrityError as e:
@@ -294,7 +409,7 @@ class UserRepository:
             provider_code: OAuth provider code
             external_user_id: Provider's user ID
         """
-        provider_model = UserProviderModel(
+        provider_model = self._provider_model_class(
             user_id=user_id,
             code=provider_code,
             external_user_id=external_user_id,
@@ -302,7 +417,7 @@ class UserRepository:
         self._session.add(provider_model)
         await self._session.flush()
 
-    async def update(self, user: User) -> User:
+    async def update(self, user: E) -> E:
         """
         Update user data.
 
@@ -315,14 +430,19 @@ class UserRepository:
             Updated user entity
         """
         # P1 fix: Use SELECT FOR UPDATE to prevent lost updates
-        stmt = select(UserModel).where(UserModel.id == user.id).with_for_update()
+        stmt = select(self._model_class).where(self._model_class.id == user.id).with_for_update()
         result = await self._session.execute(stmt)
         model = result.scalar_one()
 
         model.email = user.email
         model.role_id = user.role_id
+        model.display_name = user.display_name
+        model.picture_url = user.picture_url
         model.is_active = user.is_active
         model.is_verified = user.is_verified
+
+        # Copy any extended fields from entity to model
+        self._copy_extended_fields(user, model)
 
         await self._session.flush()
         await self._session.refresh(model, ["role"])
@@ -351,10 +471,10 @@ class UserRepository:
         from sqlalchemy import update  # noqa: PLC0415
 
         stmt = (
-            update(UserModel)
+            update(self._model_class)
             .where(
-                UserModel.id == user_id,
-                UserModel.is_active == True,  # noqa: E712
+                self._model_class.id == user_id,
+                self._model_class.is_active == True,  # noqa: E712
             )
             .values(is_active=False)
         )
@@ -391,10 +511,10 @@ class UserRepository:
         from sqlalchemy import update  # noqa: PLC0415
 
         stmt = (
-            update(UserModel)
+            update(self._model_class)
             .where(
-                UserModel.id == user_id,
-                UserModel.is_active == False,  # noqa: E712
+                self._model_class.id == user_id,
+                self._model_class.is_active == False,  # noqa: E712
             )
             .values(is_active=True)
         )
@@ -411,6 +531,57 @@ class UserRepository:
             )
 
         return reactivated
+
+    async def update_profile(
+        self,
+        user_id: UUID,
+        display_name: str | None = None,
+        picture_url: str | None = ...,  # Use ... as sentinel to distinguish None from "not provided"
+        **extra_fields,
+    ) -> E | None:
+        """
+        Update user profile fields (display_name, picture_url).
+
+        Only updates fields that are explicitly provided.
+        Uses SELECT FOR UPDATE to prevent race conditions.
+
+        Args:
+            user_id: User UUID
+            display_name: New display name (if provided)
+            picture_url: New picture URL (if provided, use None to clear)
+            **extra_fields: Additional fields for extended models
+
+        Returns:
+            Updated user entity, or None if user not found
+        """
+        stmt = select(self._model_class).where(self._model_class.id == user_id).with_for_update()
+        result = await self._session.execute(stmt)
+        model = result.scalar_one_or_none()
+
+        if model is None:
+            return None
+
+        # Only update fields that were explicitly provided
+        if display_name is not None:
+            model.display_name = display_name
+
+        if picture_url is not ...:  # Explicitly provided (including None to clear)
+            model.picture_url = picture_url
+
+        # Update any extended fields
+        for field_name, value in extra_fields.items():
+            if hasattr(model, field_name):
+                setattr(model, field_name, value)
+
+        await self._session.flush()
+        await self._session.refresh(model, ["role"])
+
+        logger.info(
+            "user_profile_updated",
+            user_id=str(user_id),
+        )
+
+        return self._to_entity(model)
 
     async def set_password_hash(
         self,
@@ -436,7 +607,7 @@ class UserRepository:
             True if password was set, False if user not found
         """
         # Use SELECT FOR UPDATE to prevent race conditions
-        stmt = select(UserModel).where(UserModel.id == user_id).with_for_update()
+        stmt = select(self._model_class).where(self._model_class.id == user_id).with_for_update()
         result = await self._session.execute(stmt)
         model = result.scalar_one_or_none()
 
@@ -467,7 +638,7 @@ class UserRepository:
         Returns:
             True if password was cleared, False if user not found
         """
-        stmt = select(UserModel).where(UserModel.id == user_id).with_for_update()
+        stmt = select(self._model_class).where(self._model_class.id == user_id).with_for_update()
         result = await self._session.execute(stmt)
         model = result.scalar_one_or_none()
 
@@ -484,15 +655,98 @@ class UserRepository:
 
         return True
 
-    def _to_entity(self, model: UserModel) -> User:
-        """Convert ORM model to domain entity."""
-        return User(
-            id=model.id,
-            email=model.email,
-            role_id=model.role_id,
-            is_active=model.is_active,
-            is_verified=model.is_verified,
-            created_at=model.created_at,
-            updated_at=model.updated_at,
-            role_code=model.role.code if model.role else None,
-        )
+    def _to_entity(self, model: M) -> E:
+        """
+        Convert ORM model to domain entity.
+
+        Override in subclasses to handle extended fields.
+
+        Args:
+            model: The user model instance
+
+        Returns:
+            User entity instance
+        """
+        # Build base entity fields
+        entity_kwargs = {
+            "id": model.id,
+            "email": model.email,
+            "role_id": model.role_id,
+            "display_name": model.display_name,
+            "picture_url": model.picture_url,
+            "is_active": model.is_active,
+            "is_verified": model.is_verified,
+            "created_at": model.created_at,
+            "updated_at": model.updated_at,
+            "role_code": model.role.code if model.role else None,
+        }
+
+        # Add extended fields if entity supports them
+        self._add_extended_entity_fields(model, entity_kwargs)
+
+        return self._entity_class(**entity_kwargs)
+
+    def _add_extended_entity_fields(self, model: M, entity_kwargs: dict) -> None:
+        """
+        Add extended fields from model to entity kwargs.
+
+        This method checks for additional fields that exist on both the
+        model and entity classes beyond the base User fields.
+
+        Args:
+            model: The model instance
+            entity_kwargs: Dictionary to add fields to
+        """
+        import dataclasses
+
+        # Get base User field names
+        base_fields = {
+            "id", "email", "role_id", "display_name", "picture_url",
+            "is_active", "is_verified", "created_at", "updated_at",
+            "role_code", "permissions",
+        }
+
+        # Check if entity is a dataclass
+        if not dataclasses.is_dataclass(self._entity_class):
+            return
+
+        # Get entity's additional fields
+        entity_fields = {f.name for f in dataclasses.fields(self._entity_class)}
+        extended_fields = entity_fields - base_fields
+
+        # Copy matching extended fields from model
+        for field_name in extended_fields:
+            if hasattr(model, field_name):
+                entity_kwargs[field_name] = getattr(model, field_name)
+
+    def _copy_extended_fields(self, entity: E, model: M) -> None:
+        """
+        Copy extended fields from entity to model.
+
+        Used during update operations to preserve custom fields.
+
+        Args:
+            entity: The entity with potentially extended fields
+            model: The model to update
+        """
+        import dataclasses
+
+        # Get base User field names (already handled explicitly)
+        base_fields = {
+            "id", "email", "role_id", "display_name", "picture_url",
+            "is_active", "is_verified", "created_at", "updated_at",
+            "role_code", "permissions",
+        }
+
+        # Check if entity is a dataclass
+        if not dataclasses.is_dataclass(entity):
+            return
+
+        # Get entity's additional fields
+        entity_fields = {f.name for f in dataclasses.fields(entity)}
+        extended_fields = entity_fields - base_fields
+
+        # Copy matching extended fields to model
+        for field_name in extended_fields:
+            if hasattr(model, field_name) and hasattr(entity, field_name):
+                setattr(model, field_name, getattr(entity, field_name))
