@@ -308,6 +308,15 @@ class IdentityPlanKitConfig(BaseSettings):
         "(browser updates, extensions). Recommended for high-security environments.",
     )
 
+    # OAuth redirect URLs (for frontend redirect after authentication)
+    oauth_allowed_redirect_urls: list[str] = Field(
+        default_factory=list,
+        description="List of allowed redirect URL prefixes for OAuth flow. "
+        "After successful OAuth authentication, users can be redirected to URLs "
+        "starting with these prefixes. Example: ['https://myapp.com', 'https://staging.myapp.com']. "
+        "For security, exact prefix matching is used to prevent open redirect attacks.",
+    )
+
     # Usage tracking lifetime period boundaries
     lifetime_period_start_year: int = Field(
         default=2000,

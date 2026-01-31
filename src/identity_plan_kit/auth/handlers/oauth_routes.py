@@ -6,6 +6,7 @@ import secrets
 from typing import Annotated
 
 from fastapi import APIRouter, Cookie, HTTPException, Query, Request, Response, status
+from fastapi.responses import RedirectResponse
 
 from identity_plan_kit.auth.dependencies import CurrentUser
 from identity_plan_kit.auth.domain.exceptions import (
@@ -60,8 +61,24 @@ def create_auth_router(config: IdentityPlanKitConfig) -> APIRouter:  # noqa: PLR
         description="Get URL to redirect user for Google authentication",
     )
     @rate_limiter.limit(config.rate_limit_login)
-    async def google_login(request: Request) -> ResponseModel[AuthURLResponse]:
+    async def google_login(
+        request: Request,
+        redirect_url: Annotated[
+            str | None,
+            Query(description="URL to redirect to after successful authentication"),
+        ] = None,
+    ) -> ResponseModel[AuthURLResponse]:
         """Get Google OAuth authorization URL."""
+        # Validate redirect URL if provided (prevent open redirect)
+        validated_redirect_url = None
+        if redirect_url:
+            validated_redirect_url = _validate_redirect_url(redirect_url, config)
+            if validated_redirect_url is None:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Invalid redirect URL",
+                )
+
         kit = request.app.state.identity_plan_kit
         oauth = kit.auth_service.google_oauth
 
@@ -81,6 +98,7 @@ def create_auth_router(config: IdentityPlanKitConfig) -> APIRouter:  # noqa: PLR
                 "ip": get_client_ip(request, trust_proxy=config.trust_proxy_headers),
                 "ua_hash": user_agent_hash,
                 "nonce": nonce,
+                "redirect_url": validated_redirect_url,
             },
             ttl_seconds=config.oauth_state_ttl_seconds,
         )
@@ -102,7 +120,7 @@ def create_auth_router(config: IdentityPlanKitConfig) -> APIRouter:  # noqa: PLR
         code: Annotated[str, Query(description="Authorization code")],
         state: Annotated[str | None, Query(description="State parameter")] = None,
         error: Annotated[str | None, Query(description="Error code")] = None,
-    ) -> ResponseModel[TokenResponse]:
+    ) -> ResponseModel[TokenResponse] | RedirectResponse:
         """Handle Google OAuth callback."""
         if error:
             logger.warning("google_oauth_error", error=error)
@@ -193,6 +211,17 @@ def create_auth_router(config: IdentityPlanKitConfig) -> APIRouter:  # noqa: PLR
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="User account is inactive",
             ) from None
+
+        # Check if we need to redirect to frontend
+        redirect_url = stored_state.get("redirect_url")
+        if redirect_url:
+            # Create redirect response and set cookies on it
+            redirect_response = RedirectResponse(
+                url=redirect_url,
+                status_code=status.HTTP_302_FOUND,
+            )
+            _set_auth_cookies(redirect_response, access_token, refresh_token, config)
+            return redirect_response
 
         # Set tokens in cookies
         _set_auth_cookies(response, access_token, refresh_token, config)
@@ -413,6 +442,42 @@ def create_auth_router(config: IdentityPlanKitConfig) -> APIRouter:  # noqa: PLR
         )
 
     return router
+
+
+def _validate_redirect_url(
+    redirect_url: str,
+    config: IdentityPlanKitConfig,
+) -> str | None:
+    """
+    Validate redirect URL against allowed prefixes to prevent open redirect attacks.
+
+    Args:
+        redirect_url: The URL to validate
+        config: Configuration with allowed redirect URL prefixes
+
+    Returns:
+        The validated URL if allowed, None otherwise
+    """
+    if not config.oauth_allowed_redirect_urls:
+        # No allowed URLs configured - reject all redirects
+        logger.warning(
+            "oauth_redirect_url_rejected",
+            reason="no_allowed_urls_configured",
+            redirect_url=redirect_url[:100],  # Truncate for logging
+        )
+        return None
+
+    # Check if the redirect URL starts with any allowed prefix
+    for allowed_prefix in config.oauth_allowed_redirect_urls:
+        if redirect_url.startswith(allowed_prefix):
+            return redirect_url
+
+    logger.warning(
+        "oauth_redirect_url_rejected",
+        reason="not_in_allowed_list",
+        redirect_url=redirect_url[:100],
+    )
+    return None
 
 
 def _set_auth_cookies(
