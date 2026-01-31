@@ -60,7 +60,7 @@ def create_auth_router(config: IdentityPlanKitConfig) -> APIRouter:  # noqa: PLR
         summary="Get Google OAuth URL",
         description="Get URL to redirect user for Google authentication",
     )
-    @rate_limiter.limit(config.rate_limit_login)
+    @rate_limiter.limit(config.rate_limit_login, methods=["GET"])
     async def google_login(
         request: Request,
         redirect_url: Annotated[
