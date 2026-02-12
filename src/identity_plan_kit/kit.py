@@ -7,6 +7,7 @@ from importlib.metadata import PackageNotFoundError, version
 from fastapi import APIRouter, FastAPI
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from identity_plan_kit.auth.cache.auth_cache import AuthCache
 from identity_plan_kit.auth.handlers.oauth_routes import create_auth_router
 from identity_plan_kit.plans.handlers.plan_routes import create_plans_router
 from identity_plan_kit.auth.services.auth_service import AuthService
@@ -185,6 +186,7 @@ class IdentityPlanKit:
         self._db_manager: DatabaseManager | None = None if session_factory else DatabaseManager()
         self._session_factory: async_sessionmaker[AsyncSession] | None = session_factory
 
+        self._auth_cache: AuthCache | None = None
         self._auth_service: AuthService | None = None
         self._rbac_service: RBACService | None = None
         self._plan_service: PlanService | None = None
@@ -350,11 +352,26 @@ class IdentityPlanKit:
             trust_proxy=self._config.trust_proxy_headers,
         )
 
+        # Initialize auth cache (Redis if available, otherwise in-memory)
+        if self._config.auth_cache_ttl_seconds > 0:
+            self._auth_cache = AuthCache(
+                ttl_seconds=self._config.auth_cache_ttl_seconds,
+                redis_url=self._config.redis_url,
+                require_redis=self._config.require_redis or False,
+            )
+            await self._auth_cache.connect()
+            logger.info(
+                "auth_cache_initialized",
+                ttl_seconds=self._config.auth_cache_ttl_seconds,
+                backend="redis" if self._auth_cache.is_redis else "in_memory",
+            )
+
         # Initialize services with session factory and extension config
         extension_config = self._config.extension_config
         self._auth_service = AuthService(
             self._config,
             self._session_factory,
+            auth_cache=self._auth_cache,
             extension_config=extension_config,
         )
         self._rbac_service = RBACService(self._config, self._session_factory)
@@ -431,6 +448,9 @@ class IdentityPlanKit:
             )
 
         # Shutdown services
+        if self._auth_cache:
+            await self._auth_cache.disconnect()
+
         if self._rbac_service:
             await self._rbac_service.shutdown()
 

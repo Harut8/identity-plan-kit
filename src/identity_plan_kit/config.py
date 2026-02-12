@@ -254,6 +254,14 @@ class IdentityPlanKitConfig(BaseSettings):
         description="Plan cache TTL in seconds (0 to disable). "
         "Applies to both plan data and user plan assignments.",
     )
+    auth_cache_ttl_seconds: int = Field(
+        default=60,
+        ge=0,
+        le=3600,
+        description="Auth cache TTL in seconds (0 to disable). "
+        "Caches user+role data to eliminate 2 DB queries per authenticated request. "
+        "Uses Redis when redis_url is configured, otherwise in-memory.",
+    )
 
     # Redis (for distributed deployments)
     redis_url: str | None = Field(
