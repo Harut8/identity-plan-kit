@@ -518,7 +518,7 @@ class RedisUserPlanCache(AbstractUserPlanCache):
         key = self._make_key(user_id)
         try:
             value = json.dumps({
-                "user_plan": _userplan_to_dict(user_plan),
+                "user_plan": user_plan_to_dict(user_plan),
                 "plan": plan_to_dict(plan),
             })
         except (TypeError, ValueError) as e:
