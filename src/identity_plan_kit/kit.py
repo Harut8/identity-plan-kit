@@ -9,9 +9,9 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from identity_plan_kit.auth.cache.auth_cache import AuthCache
 from identity_plan_kit.auth.handlers.oauth_routes import create_auth_router
-from identity_plan_kit.plans.handlers.plan_routes import create_plans_router
 from identity_plan_kit.auth.services.auth_service import AuthService
 from identity_plan_kit.config import IdentityPlanKitConfig
+from identity_plan_kit.plans.handlers.plan_routes import create_plans_router
 from identity_plan_kit.plans.services.plan_service import (
     AuthorizationCallback,
     PlanService,
