@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import json
 import re
+import threading
 from abc import ABC, abstractmethod
 from datetime import UTC, datetime, timedelta
 from enum import Enum
@@ -692,6 +693,23 @@ class StateStoreManager:
         await self._store.start()
         return self._store
 
+    def _init_sync_in_memory(self) -> None:
+        """
+        Initialize in-memory store synchronously for backward compatibility.
+
+        This is used by the deprecated get_state_store() function when called
+        from async context without prior initialization. The store's start()
+        task is scheduled but not awaited.
+
+        INTERNAL USE ONLY - for backward compatibility layer.
+        """
+        if self._store is not None:
+            return  # Already initialized
+
+        self._store = InMemoryStateStore()
+        # Schedule cleanup task - store reference to prevent GC
+        self._startup_task = asyncio.create_task(self._store.start())
+
     async def close(self) -> None:
         """Stop the state store."""
         if self._store is not None:
@@ -753,8 +771,6 @@ class StateStoreManager:
 # The following maintains backward compatibility with existing code that uses
 # the global functions. New code should use StateStoreManager directly.
 
-import threading
-
 _default_manager: StateStoreManager | None = None
 _default_manager_lock = threading.Lock()
 
@@ -791,10 +807,8 @@ def get_state_store() -> StateStore:
         loop = asyncio.get_event_loop()
         if loop.is_running():
             # We're in an async context but can't await here
-            # Initialize synchronously with InMemoryStateStore
-            manager._store = InMemoryStateStore()
-            # Start the cleanup task - store reference to prevent GC
-            manager._startup_task = asyncio.create_task(manager._store.start())
+            # Use synchronous initialization method
+            manager._init_sync_in_memory()
         else:
             loop.run_until_complete(manager.init())
     return manager.store

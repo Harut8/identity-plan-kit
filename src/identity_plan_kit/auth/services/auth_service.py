@@ -8,6 +8,7 @@ from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from identity_plan_kit.auth.cache.auth_cache import AbstractAuthCache
 from identity_plan_kit.auth.domain.entities import User
 from identity_plan_kit.auth.domain.exceptions import (
     PasswordValidationError,
@@ -73,6 +74,7 @@ class AuthService:
         session_factory: async_sessionmaker[AsyncSession],
         lockout_config: LockoutConfig | None = None,
         extension_config: ExtensionConfig | None = None,
+        auth_cache: AbstractAuthCache | None = None,
     ) -> None:
         """
         Initialize AuthService.
@@ -82,6 +84,7 @@ class AuthService:
             session_factory: SQLAlchemy async session factory
             lockout_config: Optional lockout configuration for brute-force protection
             extension_config: Optional extension configuration for custom model/entity classes
+            auth_cache: Optional auth cache for reducing DB queries (user+role lookup)
         """
         self._config = config
         self._session_factory = session_factory
@@ -91,6 +94,7 @@ class AuthService:
         self._lockout_config = lockout_config or LockoutConfig()
         self._lockout_manager: LockoutManager | None = None
         self._extension_config = extension_config
+        self._auth_cache = auth_cache
 
     def _create_uow(
         self,
@@ -165,14 +169,33 @@ class AuthService:
         if not user_id:
             raise TokenInvalidError("Missing user ID in token")
 
+        user_uuid = UUID(user_id)
+
+        # Check auth cache first (if enabled)
+        if self._auth_cache and include_role:
+            cached_user = await self._auth_cache.get(user_uuid)
+            if cached_user:
+                # Verify user is still active (cache may be stale)
+                if not cached_user.is_active:
+                    raise UserInactiveError()
+                logger.debug("auth_cache_hit", user_id=user_id)
+                return cached_user
+
+        # Cache miss or cache disabled - fetch from DB
+        fetch_timestamp = self._auth_cache.get_fetch_timestamp() if self._auth_cache else None
+
         async with self._create_uow() as uow:
-            user = await uow.users.get_by_id(UUID(user_id), include_role=include_role)
+            user = await uow.users.get_by_id(user_uuid, include_role=include_role)
 
             if user is None:
                 raise UserNotFoundError()
 
             if not user.is_active:
                 raise UserInactiveError()
+
+            # Cache the user+role for future requests (if enabled and role included)
+            if self._auth_cache and include_role:
+                await self._auth_cache.set(user_uuid, user, fetched_at=fetch_timestamp)
 
             return user
 
@@ -485,6 +508,11 @@ class AuthService:
                         reason="Automatic deactivation due to refresh token reuse (potential theft)",
                     )
 
+                # Invalidate auth cache (user is now deactivated)
+                if self._auth_cache:
+                    await self._auth_cache.invalidate(stored_token.user_id)
+                    logger.debug("auth_cache_invalidated_on_deactivation", user_id=str(stored_token.user_id))
+
                 raise TokenInvalidError("Token has been revoked - account secured")
 
             # Get user with FOR UPDATE lock to prevent race condition
@@ -585,6 +613,11 @@ class AuthService:
                     await state_store.delete(idempotency_key)
 
             # UoW commits automatically on successful exit
+
+        # Invalidate auth cache (ensures revoked tokens don't use stale cached data)
+        if self._auth_cache:
+            await self._auth_cache.invalidate(user_id)
+            logger.debug("auth_cache_invalidated_on_logout", user_id=str(user_id))
 
         # Audit: Logout event
         audit_user_logout(
@@ -776,24 +809,20 @@ class AuthService:
             UserNotFoundError: If user does not exist
         """
         async with self._create_uow() as uow:
-            # Get the model directly to access password_hash
-            # (not exposed in domain entity for security)
-            from identity_plan_kit.auth.models.user import UserModel
-            from sqlalchemy import select
+            # Get password hash from repository (no layer violation)
+            password_hash = await uow.users.get_password_hash(user_id)
 
-            stmt = select(UserModel).where(UserModel.id == user_id)
-            result = await uow.session.execute(stmt)
-            model = result.scalar_one_or_none()
-
-            if model is None:
-                raise UserNotFoundError()
-
-            if not model.password_hash:
-                # User has no password (OAuth-only)
+            if password_hash is None:
+                # Either user not found OR user has no password (OAuth-only)
+                # Check if user exists to provide appropriate error
+                user = await uow.users.get_by_id(user_id)
+                if user is None:
+                    raise UserNotFoundError()
+                # User exists but has no password (OAuth-only)
                 return False
 
             # Verify using bcrypt (constant-time comparison)
-            return verify_password(password, model.password_hash)
+            return verify_password(password, password_hash)
 
     async def clear_user_password(
         self,
@@ -833,6 +862,9 @@ class AuthService:
 
         Current requirements:
         - Minimum 8 characters
+        - At least one uppercase letter
+        - At least one digit
+        - At least one special character
 
         Args:
             password: Plain text password to validate
@@ -840,7 +872,42 @@ class AuthService:
         Raises:
             PasswordValidationError: If password doesn't meet requirements
         """
+        import re
+
         if len(password) < self.MIN_PASSWORD_LENGTH:
             raise PasswordValidationError(
                 f"Password must be at least {self.MIN_PASSWORD_LENGTH} characters"
             )
+
+        if not re.search(r"[A-Z]", password):
+            raise PasswordValidationError(
+                "Password must contain at least one uppercase letter"
+            )
+
+        if not re.search(r"\d", password):
+            raise PasswordValidationError(
+                "Password must contain at least one digit"
+            )
+
+        if not re.search(r"[!@#$%^&*(),.?\":{}|<>_\-+=\[\]\\\/;'`~]", password):
+            raise PasswordValidationError(
+                "Password must contain at least one special character"
+            )
+
+    # =========================================================================
+    # CACHE MANAGEMENT
+    # =========================================================================
+
+    async def invalidate_auth_cache(self, user_id: UUID) -> None:
+        """
+        Invalidate auth cache for a user.
+
+        Call this method after operations that change user data that affects
+        authentication (e.g., role changes, user deactivation, permission updates).
+
+        Args:
+            user_id: User UUID to invalidate from cache
+        """
+        if self._auth_cache:
+            await self._auth_cache.invalidate(user_id)
+            logger.debug("auth_cache_invalidated_by_consumer", user_id=str(user_id))

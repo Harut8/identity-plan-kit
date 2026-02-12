@@ -155,12 +155,6 @@ class MetricsManager:
         )
 
         # Database metrics
-        self.db_connections_active = Gauge(
-            "ipk_db_connections_active",
-            "Number of active database connections",
-            registry=self._registry,
-        )
-
         self.db_query_duration_seconds = Histogram(
             "ipk_db_query_duration_seconds",
             "Database query duration in seconds",
@@ -286,11 +280,6 @@ class MetricsManager:
         """Record a circuit breaker failure."""
         if self._enabled:
             self.circuit_breaker_failures_total.labels(name=name).inc()
-
-    def set_db_connections(self, count: int) -> None:
-        """Set the number of active database connections."""
-        if self._enabled:
-            self.db_connections_active.set(count)
 
     def record_quota_check(self, feature: str, result: str) -> None:
         """Record a quota check (allowed/exceeded)."""

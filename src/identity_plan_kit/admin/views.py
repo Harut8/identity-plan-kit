@@ -10,16 +10,10 @@ Provides pre-configured admin views for all models:
 from __future__ import annotations
 
 import os
-import re
-import warnings
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from sqladmin import Admin, ModelView
-
-from identity_plan_kit.shared.logging import get_logger
-
-logger = get_logger(__name__)
 from sqlalchemy.exc import IntegrityError
 from starlette.requests import Request
 from wtforms import validators
@@ -36,11 +30,13 @@ from identity_plan_kit.plans.models.user_plan import UserPlanModel
 from identity_plan_kit.rbac.models.permission import PermissionModel
 from identity_plan_kit.rbac.models.role import RoleModel
 from identity_plan_kit.rbac.models.role_permission import RolePermissionModel
+from identity_plan_kit.shared.logging import get_logger
+
+logger = get_logger(__name__)
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
     from sqlalchemy.ext.asyncio import AsyncEngine
-    from wtforms import Form
 
 
 # =============================================================================
@@ -57,53 +53,36 @@ def _parse_integrity_error(exc: IntegrityError) -> str:
     - UNIQUE constraint violations
     - FOREIGN KEY violations
     - CHECK constraint violations
+
+    Note: Messages are intentionally generic to avoid exposing database schema details.
     """
     error_msg = str(exc.orig) if exc.orig else str(exc)
 
     # NOT NULL violation
     if "NotNullViolationError" in error_msg or "null value in column" in error_msg:
-        match = re.search(r'column "(\w+)"', error_msg)
-        column = match.group(1) if match else "unknown field"
-        return f"The field '{column}' is required and cannot be empty."
+        return "A required field is missing. Please ensure all required fields are filled."
 
     # UNIQUE constraint violation
     if "UniqueViolationError" in error_msg or "duplicate key" in error_msg:
-        match = re.search(r'constraint "(\w+)"', error_msg)
-        constraint = match.group(1) if match else None
-        if constraint:
-            # Try to extract meaningful field names from constraint name
-            if "uq_" in constraint:
-                fields = constraint.replace("uq_", "").replace("_", ", ")
-                return f"A record with this combination of ({fields}) already exists."
-            elif "email" in constraint.lower():
-                return "This email address is already in use."
-            elif "code" in constraint.lower():
-                return "This code is already in use."
+        # Check for common patterns to provide slightly more specific messages
+        if "email" in error_msg.lower():
+            return "This email address is already in use."
+        if "code" in error_msg.lower():
+            return "This code is already in use."
         return "A record with these values already exists. Please use unique values."
 
     # FOREIGN KEY violation
     if "ForeignKeyViolationError" in error_msg or "foreign key constraint" in error_msg:
         if "is still referenced" in error_msg:
-            match = re.search(r'table "(\w+)"', error_msg)
-            table = match.group(1) if match else "other records"
-            return f"Cannot delete: this record is still referenced by {table}."
-        match = re.search(r'table "(\w+)"', error_msg)
-        table = match.group(1) if match else "unknown table"
-        return f"Invalid reference: the selected {table.rstrip('s')} does not exist."
+            return "Cannot delete: this record is still referenced by other records."
+        return "Invalid reference: the selected related record does not exist."
 
     # CHECK constraint violation
     if "CheckViolationError" in error_msg or "check constraint" in error_msg:
-        match = re.search(r'constraint "(\w+)"', error_msg)
-        constraint = match.group(1) if match else None
-        if constraint:
-            if "period" in constraint:
-                return "Invalid period value. Must be 'daily', 'monthly', or 'lifetime'."
-            if "type" in constraint:
-                return "Invalid type value. Must be 'role' or 'plan'."
         return "Invalid value: does not meet validation requirements."
 
-    # Generic fallback
-    return f"Database constraint violation: {error_msg[:200]}"
+    # Generic fallback - no specific error details exposed
+    return "A database constraint was violated. Please check your input and try again."
 
 
 class AdminValidationError(Exception):
@@ -158,12 +137,12 @@ class BaseAdminView(ModelView):
                 admin_role=request.session.get("admin_role"),
             )
             return result
-        # If no auth backend, allow all (backwards compatibility)
+        # SECURITY: Deny by default when no auth backend is configured
         logger.warning(
             "_is_superadmin_no_auth_backend",
-            message="No auth backend found, allowing access (backwards compatibility)",
+            message="No auth backend found, denying access for security",
         )
-        return True
+        return False
 
     def is_accessible(self, request: Request) -> bool:
         """
@@ -938,7 +917,7 @@ def setup_admin(
         # Without authentication (development only):
         admin = setup_admin(app, kit.db_manager.engine)
     """
-    # SECURITY: Warn if no authentication backend is provided
+    # SECURITY: Require authentication backend in production
     if authentication_backend is None:
         environment = os.getenv("IPK_ENVIRONMENT", "production")
         warning_msg = (
@@ -948,21 +927,19 @@ def setup_admin(
         )
         if environment == "production":
             logger.critical(
-                "admin_no_authentication",
-                message=warning_msg,
+                "admin_no_authentication_production",
+                message="Refusing to start admin panel without authentication in production",
                 base_url=base_url,
             )
-            warnings.warn(
-                f"SECURITY WARNING: {warning_msg}",
-                UserWarning,
-                stacklevel=2,
+            raise ValueError(
+                f"SECURITY ERROR: {warning_msg} "
+                "Set IPK_ENVIRONMENT=development to bypass this check (not recommended)."
             )
-        else:
-            logger.warning(
-                "admin_no_authentication",
-                message=warning_msg,
-                base_url=base_url,
-            )
+        logger.warning(
+            "admin_no_authentication",
+            message=warning_msg,
+            base_url=base_url,
+        )
 
     # Store auth backend in app state for permission checking in views
     # Note: We'll also store it on the Admin's internal Starlette app after creation
@@ -1000,8 +977,8 @@ def setup_admin(
         """Check if current user is superadmin (for use in templates)."""
         if authentication_backend and hasattr(authentication_backend, "is_superadmin"):
             return authentication_backend.is_superadmin(request)
-        # If no auth backend, allow all (backwards compatibility)
-        return True
+        # SECURITY: Deny by default when no auth backend is configured
+        return False
 
     admin.templates.env.globals["is_superadmin_user"] = is_superadmin_user
 

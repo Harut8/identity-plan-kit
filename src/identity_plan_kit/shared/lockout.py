@@ -268,11 +268,13 @@ class LockoutManager:
         unlock_at = datetime.now(UTC) + timedelta(minutes=self._config.lockout_duration_minutes)
 
         lockout_key = self._make_lockout_key(identifier)
+        # Hash IP address for PII compliance
+        trigger_ip_hash = hashlib.sha256(ip_address.encode()).hexdigest() if ip_address else None
         lockout_data = {
             "unlock_at": unlock_at.isoformat(),
             "locked_at": datetime.now(UTC).isoformat(),
             "attempts": attempts,
-            "trigger_ip": ip_address,
+            "trigger_ip_hash": trigger_ip_hash,
         }
 
         # Store lockout with TTL

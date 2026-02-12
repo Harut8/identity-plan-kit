@@ -381,9 +381,10 @@ class TestEdgeCases:
         )
         assert result is False
 
-    async def test_cleanup_does_not_affect_invalidation_timestamps(self) -> None:
+    async def test_cleanup_removes_old_invalidation_timestamps(self) -> None:
         """
-        Cleanup of expired entries should not reset invalidation timestamps.
+        Cleanup of expired entries should also remove old invalidation timestamps.
+        This prevents memory leaks from unbounded _invalidated_at dict growth (C3 fix).
         """
         cache = PlanCache(ttl_seconds=1)  # Short TTL
 
@@ -392,14 +393,21 @@ class TestEdgeCases:
         old_ts = cache.get_fetch_timestamp()
         await cache.invalidate("premium")
 
-        # Wait for entries to expire
+        # Verify invalidation timestamp exists
+        assert "premium" in cache._backend._invalidated_at
+
+        # Wait for entries to expire (longer than TTL)
         await asyncio.sleep(1.1)
 
         # Cleanup expired
         await cache.cleanup_expired()
 
-        # Stale write should STILL be rejected
+        # Old invalidation timestamp should be removed (memory leak prevention)
+        assert "premium" not in cache._backend._invalidated_at
+
+        # Stale write is now ACCEPTED because invalidation timestamp was cleaned up
+        # This is correct behavior - we don't keep invalidation timestamps forever
         result = await cache.set(
             "premium", create_test_plan("premium"), fetched_at=old_ts
         )
-        assert result is False
+        assert result is True

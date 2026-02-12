@@ -1,7 +1,6 @@
 __pycache__/
 *.py[cod]
 *$py.class
-.claude
 .mypy_cache
 .idea
 .ruff_cache

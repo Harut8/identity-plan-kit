@@ -1,5 +1,6 @@
 """Plan service for subscription and usage management."""
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from datetime import date
 from typing import Any
@@ -7,6 +8,7 @@ from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from identity_plan_kit.auth.domain.exceptions import UserNotFoundError
 from identity_plan_kit.config import IdentityPlanKitConfig
 from identity_plan_kit.plans.cache.plan_cache import PlanCache
 from identity_plan_kit.plans.cache.user_plan_cache import UserPlanCache
@@ -14,6 +16,7 @@ from identity_plan_kit.plans.domain.entities import Feature, Plan, UserPlan
 from identity_plan_kit.plans.domain.exceptions import (
     FeatureNotAvailableError,
     FeatureNotFoundError,
+    ForeignKeyViolationError,
     InvalidCustomLimitsError,
     InvalidPlanDatesError,
     PlanAuthorizationError,
@@ -109,6 +112,9 @@ class PlanService:
         )
         self._state_store_manager = state_store_manager
         self._authorization_callback = authorization_callback
+        # Cache stampede protection: per-key locks
+        self._fetch_locks: dict[str, asyncio.Lock] = {}
+        self._fetch_locks_lock = asyncio.Lock()
 
     async def startup(self) -> None:
         """
@@ -228,24 +234,37 @@ class PlanService:
         if cached is not None:
             return cached
 
-        # Get fetch timestamp BEFORE DB query for stale write prevention
-        fetch_ts = self._plan_cache.get_fetch_timestamp()
+        # Cache stampede protection: per-key locking with double-check
+        # Get or create lock for this plan_code
+        async with self._fetch_locks_lock:
+            if plan_code not in self._fetch_locks:
+                self._fetch_locks[plan_code] = asyncio.Lock()
+            lock = self._fetch_locks[plan_code]
 
-        async with self._create_uow() as uow:
-            plan = await uow.plans.get_plan_by_code(plan_code)
+        async with lock:
+            # Double-check cache (another request might have populated it)
+            cached = await self._plan_cache.get(plan_code)
+            if cached is not None:
+                return cached
 
-            if plan is None:
-                raise PlanNotFoundError(plan_code)
+            # Get fetch timestamp BEFORE DB query for stale write prevention
+            fetch_ts = self._plan_cache.get_fetch_timestamp()
 
-            # Cache result with fetch timestamp to prevent stale writes
-            await self._plan_cache.set(plan_code, plan, fetched_at=fetch_ts)
+            async with self._create_uow() as uow:
+                plan = await uow.plans.get_plan_by_code(plan_code)
 
-            logger.debug(
-                "plan_loaded",
-                plan_code=plan_code,
-            )
+                if plan is None:
+                    raise PlanNotFoundError(plan_code)
 
-            return plan
+                # Cache result with fetch timestamp to prevent stale writes
+                await self._plan_cache.set(plan_code, plan, fetched_at=fetch_ts)
+
+                logger.debug(
+                    "plan_loaded",
+                    plan_code=plan_code,
+                )
+
+                return plan
 
     async def check_feature_access(
         self,
@@ -574,7 +593,9 @@ class PlanService:
                 limit.period,
             )
 
-            effective_limit = user_plan.get_custom_limit(feature_code) or limit.limit
+            # Use explicit None check to handle custom_limit=0 correctly
+            custom_limit = user_plan.get_custom_limit(feature_code)
+            effective_limit = custom_limit if custom_limit is not None else limit.limit
 
             remaining = -1 if effective_limit == -1 else effective_limit - current_usage
 
@@ -753,13 +774,25 @@ class PlanService:
                     )
 
             # Create new plan assignment
-            user_plan = await uow.plans.create_user_plan(
-                user_id=user_id,
-                plan_id=plan.id,
-                started_at=started_at,
-                ends_at=ends_at,
-                custom_limits=custom_limits,
-            )
+            # Repository raises ForeignKeyViolationError for FK violations
+            # Service layer translates to appropriate business exceptions
+            try:
+                user_plan = await uow.plans.create_user_plan(
+                    user_id=user_id,
+                    plan_id=plan.id,
+                    started_at=started_at,
+                    ends_at=ends_at,
+                    custom_limits=custom_limits,
+                )
+            except ForeignKeyViolationError as e:
+                # Translate technical exception to business exception
+                if e.constraint_name == "user_id":
+                    raise UserNotFoundError(user_id=str(user_id)) from e
+                elif e.constraint_name == "plan_id":
+                    raise PlanNotFoundError(plan_code=plan_code) from e
+                else:
+                    # Unexpected FK constraint - re-raise as-is
+                    raise
 
             # Invalidate user plan cache
             await self._user_plan_cache.invalidate(user_id)

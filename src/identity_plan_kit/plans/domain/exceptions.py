@@ -9,6 +9,20 @@ from identity_plan_kit.shared.exceptions import (
 )
 
 
+class ForeignKeyViolationError(Exception):
+    """
+    Technical exception for foreign key constraint violations in repository layer.
+
+    This should be caught by the service layer and translated to appropriate
+    business exceptions (UserNotFoundError, PlanNotFoundError, etc.).
+    """
+
+    def __init__(self, constraint_name: str, error_message: str) -> None:
+        self.constraint_name = constraint_name
+        self.error_message = error_message
+        super().__init__(f"Foreign key violation on {constraint_name}: {error_message}")
+
+
 class PlanError(AuthorizationError):
     """Base exception for plan errors."""
 
@@ -182,16 +196,6 @@ class PlanAssignmentError(PlanError):
         )
 
 
-class UserNotFoundError(NotFoundError):
-    """User not found (foreign key constraint violation)."""
-
-    code = "USER_NOT_FOUND"
-    message = "User not found"
-
-    def __init__(self, user_id: str | None = None) -> None:
-        self.user_id = user_id
-        msg = f"User not found: {user_id}" if user_id else "User not found"
-        super().__init__(message=msg, details={"user_id": user_id} if user_id else None)
 
 
 class PlanAuthorizationError(AuthorizationError):

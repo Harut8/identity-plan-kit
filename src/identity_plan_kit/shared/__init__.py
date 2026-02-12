@@ -19,7 +19,6 @@ from identity_plan_kit.shared.cleanup_scheduler import (
 from identity_plan_kit.shared.database import (
     Base,
     DatabaseManager,
-    with_db_retry,
 )
 from identity_plan_kit.shared.exceptions import (
     AuthenticationError,
@@ -153,7 +152,6 @@ __all__ = [
     "uuid7",
     "uuid7_str",
     "verify_token_hash",
-    "with_db_retry",
     # Note: register_exception_handlers not exported here to avoid circular import
     # Import it directly: from identity_plan_kit.shared.exception_handlers import register_exception_handlers
 ]

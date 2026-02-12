@@ -352,6 +352,44 @@ class TestCheckAndConsumeQuota:
         assert result.limit == 500
         assert result.remaining == 300  # 500 - 200
 
+    async def test_custom_limit_zero_disables_feature(
+        self,
+        mock_config: IdentityPlanKitConfig,
+        mock_user: User,
+        mock_plan: Plan,
+    ):
+        """Custom limit of 0 should disable feature, not fall back to plan default."""
+        # User plan with custom limit of 0 (feature disabled)
+        user_plan_with_zero_limit = UserPlan(
+            id=1,
+            user_id=mock_user.id,
+            plan_id=1,
+            plan_code="free",
+            started_at=date.today() - timedelta(days=10),
+            ends_at=date.today() + timedelta(days=20),
+            custom_limits={"api_calls": 0},  # Feature disabled with limit=0
+        )
+
+        mock_uow = AsyncMock()
+        mock_uow.__aenter__ = AsyncMock(return_value=mock_uow)
+        mock_uow.__aexit__ = AsyncMock(return_value=None)
+        mock_uow.plans.get_user_active_plan_with_details = AsyncMock(
+            return_value=(user_plan_with_zero_limit, mock_plan)
+        )
+        # No usage yet (0 used)
+        mock_uow.usage.get_current_usage = AsyncMock(return_value=0)
+
+        mock_session_factory = MagicMock()
+        service = PlanService(mock_config, mock_session_factory)
+
+        with patch.object(service, "_create_uow", return_value=mock_uow):
+            usage_info = await service.get_usage_info(mock_user.id, "api_calls")
+
+        # Should use custom limit of 0, NOT fall back to plan default of 100
+        assert usage_info.limit == 0, "Custom limit 0 should be respected, not treated as falsy"
+        assert usage_info.remaining == 0  # 0 - 0 = 0 (feature disabled)
+        assert usage_info.used == 0
+
 
 class TestQuotaAtomicity:
     """Test suite for atomic quota operations - validates TOCTOU fix."""

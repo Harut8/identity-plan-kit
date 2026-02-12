@@ -329,10 +329,11 @@ class IdentityPlanKitConfig(BaseSettings):
 
     # Graceful shutdown
     shutdown_grace_period_seconds: float = Field(
-        default=5.0,
+        default=30.0,
         ge=0.0,
         le=60.0,
-        description="Grace period in seconds to allow in-flight requests to complete during shutdown",
+        description="Grace period in seconds to allow in-flight requests to complete during shutdown. "
+        "Should be >= database_statement_timeout to prevent killing in-flight queries.",
     )
 
     # Token refresh idempotency

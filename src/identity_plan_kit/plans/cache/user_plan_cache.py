@@ -2,16 +2,44 @@
 
 import asyncio
 import json
+import random
 import time
 from abc import ABC, abstractmethod
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta, date
+from datetime import UTC, datetime, date, timedelta
+from enum import Enum
+from typing import Any
 from uuid import UUID
 
+from identity_plan_kit.plans.cache.exceptions import RedisRequiredError
+from identity_plan_kit.plans.cache.serializers import (
+    dict_to_plan,
+    dict_to_user_plan,
+    plan_to_dict,
+    user_plan_to_dict,
+)
 from identity_plan_kit.plans.domain.entities import Plan, PlanLimit, PeriodType, UserPlan
+from identity_plan_kit.shared.constants import (
+    REDIS_CIRCUIT_FAILURE_THRESHOLD,
+    REDIS_CIRCUIT_HALF_OPEN_MAX_CALLS,
+    REDIS_CIRCUIT_RECOVERY_TIMEOUT,
+    REDIS_RETRY_ATTEMPTS,
+    REDIS_RETRY_BASE_DELAY,
+    REDIS_SOCKET_CONNECT_TIMEOUT,
+    REDIS_SOCKET_TIMEOUT,
+)
 from identity_plan_kit.shared.logging import get_logger
 
 logger = get_logger(__name__)
+
+
+class CacheCircuitState(Enum):
+    """Circuit breaker states for cache."""
+
+    CLOSED = "closed"
+    OPEN = "open"
+    HALF_OPEN = "half_open"
 
 # Optional Redis support
 try:
@@ -21,74 +49,6 @@ try:
 except ImportError:
     redis = None  # type: ignore[assignment]
     REDIS_AVAILABLE = False
-
-
-def _plan_to_dict(plan: Plan) -> dict:
-    """Convert Plan entity to JSON-serializable dict."""
-    return {
-        "id": str(plan.id),
-        "code": plan.code,
-        "name": plan.name,
-        "permissions": list(plan.permissions),
-        "limits": {
-            code: {
-                "id": str(limit.id),
-                "plan_id": str(limit.plan_id),
-                "feature_id": str(limit.feature_id),
-                "feature_code": limit.feature_code,
-                "limit": limit.limit,
-                "period": limit.period.value if limit.period else None,
-            }
-            for code, limit in plan.limits.items()
-        },
-    }
-
-
-def _dict_to_plan(data: dict) -> Plan:
-    """Convert dict back to Plan entity."""
-    limits = {}
-    for code, limit_data in data.get("limits", {}).items():
-        limits[code] = PlanLimit(
-            id=UUID(limit_data["id"]),
-            plan_id=UUID(limit_data["plan_id"]),
-            feature_id=UUID(limit_data["feature_id"]),
-            feature_code=limit_data["feature_code"],
-            limit=limit_data["limit"],
-            period=PeriodType(limit_data["period"]) if limit_data["period"] else None,
-        )
-    return Plan(
-        id=UUID(data["id"]),
-        code=data["code"],
-        name=data["name"],
-        permissions=set(data.get("permissions", [])),
-        limits=limits,
-    )
-
-
-def _user_plan_to_dict(user_plan: UserPlan) -> dict:
-    """Convert UserPlan entity to JSON-serializable dict."""
-    return {
-        "id": str(user_plan.id),
-        "user_id": str(user_plan.user_id),
-        "plan_id": str(user_plan.plan_id),
-        "plan_code": user_plan.plan_code,
-        "started_at": user_plan.started_at.isoformat(),
-        "ends_at": user_plan.ends_at.isoformat(),
-        "custom_limits": user_plan.custom_limits,
-    }
-
-
-def _dict_to_user_plan(data: dict) -> UserPlan:
-    """Convert dict back to UserPlan entity."""
-    return UserPlan(
-        id=UUID(data["id"]),
-        user_id=UUID(data["user_id"]),
-        plan_id=UUID(data["plan_id"]),
-        plan_code=data["plan_code"],
-        started_at=date.fromisoformat(data["started_at"]),
-        ends_at=date.fromisoformat(data["ends_at"]),
-        custom_limits=data.get("custom_limits", {}),
-    )
 
 
 class AbstractUserPlanCache(ABC):
@@ -300,14 +260,26 @@ class RedisUserPlanCache(AbstractUserPlanCache):
     Use this when running multiple application instances behind a load balancer.
     Ensures cache invalidation propagates to all instances.
 
+    Features:
+    - Circuit breaker: Fails fast when Redis is unavailable
+    - Retry with exponential backoff: Handles transient failures
+    - Configurable timeouts: Prevents hanging connections
+
     Requires: pip install redis
     """
+
+    # Circuit breaker configuration (from constants)
+    CIRCUIT_FAILURE_THRESHOLD = REDIS_CIRCUIT_FAILURE_THRESHOLD
+    CIRCUIT_RECOVERY_TIMEOUT = REDIS_CIRCUIT_RECOVERY_TIMEOUT
+    CIRCUIT_HALF_OPEN_MAX_CALLS = REDIS_CIRCUIT_HALF_OPEN_MAX_CALLS
 
     def __init__(
         self,
         redis_url: str = "redis://localhost:6379/0",
         ttl_seconds: int = 300,
         key_prefix: str = "ipk:user_plan:",
+        socket_timeout: float = REDIS_SOCKET_TIMEOUT,
+        socket_connect_timeout: float = REDIS_SOCKET_CONNECT_TIMEOUT,
     ) -> None:
         """
         Initialize Redis user plan cache.
@@ -316,6 +288,8 @@ class RedisUserPlanCache(AbstractUserPlanCache):
             redis_url: Redis connection URL
             ttl_seconds: Cache TTL in seconds (0 to disable)
             key_prefix: Prefix for cache keys
+            socket_timeout: Timeout for socket operations (default: 5s)
+            socket_connect_timeout: Timeout for connection (default: 5s)
         """
         if not REDIS_AVAILABLE:
             raise ImportError(
@@ -325,12 +299,135 @@ class RedisUserPlanCache(AbstractUserPlanCache):
         self._redis_url = redis_url
         self._ttl_seconds = ttl_seconds
         self._key_prefix = key_prefix
+        self._socket_timeout = socket_timeout
+        self._socket_connect_timeout = socket_connect_timeout
         self._enabled = ttl_seconds > 0
         self._client: redis.Redis[bytes] | None = None
+
+        # Circuit breaker state
+        self._circuit_state = CacheCircuitState.CLOSED
+        self._circuit_failures = 0
+        self._circuit_successes = 0
+        self._circuit_opened_at: datetime | None = None
+        self._circuit_half_open_calls = 0
+        self._circuit_lock = asyncio.Lock()
 
     def _make_key(self, user_id: UUID) -> str:
         """Create cache key for user."""
         return f"{self._key_prefix}{user_id}"
+
+    async def _check_circuit(self) -> bool:
+        """Check if circuit allows request."""
+        async with self._circuit_lock:
+            if self._circuit_state == CacheCircuitState.CLOSED:
+                return True
+
+            if self._circuit_state == CacheCircuitState.OPEN:
+                if self._circuit_opened_at is not None:
+                    elapsed = (datetime.now(UTC) - self._circuit_opened_at).total_seconds()
+                    if elapsed >= self.CIRCUIT_RECOVERY_TIMEOUT:
+                        self._circuit_state = CacheCircuitState.HALF_OPEN
+                        self._circuit_half_open_calls = 0
+                        self._circuit_successes = 0
+                        logger.info("user_plan_cache_circuit_half_open")
+                        return True
+                return False
+
+            if self._circuit_state == CacheCircuitState.HALF_OPEN:
+                if self._circuit_half_open_calls < self.CIRCUIT_HALF_OPEN_MAX_CALLS:
+                    self._circuit_half_open_calls += 1
+                    return True
+                return False
+
+            return False
+
+    async def _record_success(self) -> None:
+        """Record successful operation."""
+        async with self._circuit_lock:
+            self._circuit_successes += 1
+            if self._circuit_state == CacheCircuitState.HALF_OPEN:
+                if self._circuit_successes >= 2:
+                    self._circuit_state = CacheCircuitState.CLOSED
+                    self._circuit_failures = 0
+                    logger.info("user_plan_cache_circuit_closed")
+
+    async def _record_failure(self) -> None:
+        """Record failed operation."""
+        async with self._circuit_lock:
+            self._circuit_failures += 1
+            if self._circuit_state == CacheCircuitState.CLOSED:
+                if self._circuit_failures >= self.CIRCUIT_FAILURE_THRESHOLD:
+                    self._circuit_state = CacheCircuitState.OPEN
+                    self._circuit_opened_at = datetime.now(UTC)
+                    logger.warning("user_plan_cache_circuit_open", failures=self._circuit_failures)
+            elif self._circuit_state == CacheCircuitState.HALF_OPEN:
+                self._circuit_state = CacheCircuitState.OPEN
+                self._circuit_opened_at = datetime.now(UTC)
+                logger.warning("user_plan_cache_circuit_reopened")
+
+    async def _execute_with_retry(
+        self,
+        operation: str,
+        func: Callable[..., Awaitable[Any]],
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        """
+        Execute Redis operation with circuit breaker and retry logic.
+
+        Args:
+            operation: Operation name for logging
+            func: Async function to execute
+            *args: Positional arguments for func
+            **kwargs: Keyword arguments for func
+
+        Returns:
+            Result from func, or None on failure
+
+        Raises:
+            Exception: Re-raises non-retryable exceptions
+        """
+        # Check circuit breaker
+        if not await self._check_circuit():
+            logger.warning(f"user_plan_cache_{operation}_circuit_open")
+            return None
+
+        last_error: Exception | None = None
+
+        for attempt in range(REDIS_RETRY_ATTEMPTS):
+            try:
+                result = await func(*args, **kwargs)
+                await self._record_success()
+                return result
+            except (
+                redis.ConnectionError,
+                redis.TimeoutError,
+                redis.ResponseError,
+                asyncio.TimeoutError,
+            ) as e:
+                last_error = e
+                await self._record_failure()
+
+                if attempt < REDIS_RETRY_ATTEMPTS - 1:
+                    delay = REDIS_RETRY_BASE_DELAY * (2**attempt)
+                    jitter = random.uniform(0, 0.1 * delay)
+                    await asyncio.sleep(delay + jitter)
+                    logger.warning(
+                        f"user_plan_cache_{operation}_retry",
+                        attempt=attempt + 1,
+                        error=str(e),
+                    )
+            except Exception as e:
+                await self._record_failure()
+                logger.error(f"user_plan_cache_{operation}_error", error=str(e))
+                raise
+
+        logger.error(
+            f"user_plan_cache_{operation}_failed",
+            attempts=REDIS_RETRY_ATTEMPTS,
+            error=str(last_error),
+        )
+        return None
 
     async def connect(
         self,
@@ -342,6 +439,8 @@ class RedisUserPlanCache(AbstractUserPlanCache):
             self._redis_url,
             encoding="utf-8",
             decode_responses=False,
+            socket_timeout=self._socket_timeout,
+            socket_connect_timeout=self._socket_connect_timeout,
         )
 
         last_error: Exception | None = None
@@ -383,15 +482,18 @@ class RedisUserPlanCache(AbstractUserPlanCache):
         if not self._enabled or not self._client:
             return None
 
-        key = self._make_key(user_id)
-        value = await self._client.get(key)
+        async def _get_from_redis() -> bytes | None:
+            key = self._make_key(user_id)
+            return await self._client.get(key)  # type: ignore[union-attr]
+
+        value = await self._execute_with_retry("get", _get_from_redis)
         if value is None:
             return None
 
         try:
             data = json.loads(value)
-            user_plan = _dict_to_user_plan(data["user_plan"])
-            plan = _dict_to_plan(data["plan"])
+            user_plan = dict_to_user_plan(data["user_plan"])
+            plan = dict_to_plan(data["plan"])
             return user_plan, plan
         except (json.JSONDecodeError, TypeError, KeyError) as e:
             logger.warning(
@@ -416,8 +518,8 @@ class RedisUserPlanCache(AbstractUserPlanCache):
         key = self._make_key(user_id)
         try:
             value = json.dumps({
-                "user_plan": _user_plan_to_dict(user_plan),
-                "plan": _plan_to_dict(plan),
+                "user_plan": _userplan_to_dict(user_plan),
+                "plan": plan_to_dict(plan),
             })
         except (TypeError, ValueError) as e:
             logger.warning(
@@ -427,16 +529,22 @@ class RedisUserPlanCache(AbstractUserPlanCache):
             )
             return False
 
-        await self._client.setex(key, self._ttl_seconds, value)
-        return True
+        async def _set_in_redis() -> None:
+            await self._client.setex(key, self._ttl_seconds, value)  # type: ignore[union-attr]
+
+        result = await self._execute_with_retry("set", _set_in_redis)
+        return result is not None
 
     async def invalidate(self, user_id: UUID) -> None:
         """Invalidate cached user plan by user ID."""
         if not self._client:
             return
 
-        key = self._make_key(user_id)
-        await self._client.delete(key)
+        async def _invalidate_in_redis() -> None:
+            key = self._make_key(user_id)
+            await self._client.delete(key)  # type: ignore[union-attr]
+
+        await self._execute_with_retry("invalidate", _invalidate_in_redis)
         logger.debug("user_plan_cache_invalidated", user_id=str(user_id))
 
     async def invalidate_all(self) -> None:
@@ -444,24 +552,22 @@ class RedisUserPlanCache(AbstractUserPlanCache):
         if not self._client:
             return
 
-        pattern = f"{self._key_prefix}*"
-        cursor = 0
-        deleted = 0
+        async def _invalidate_all_in_redis() -> int:
+            pattern = f"{self._key_prefix}*"
+            cursor = 0
+            deleted = 0
 
-        while True:
-            cursor, keys = await self._client.scan(cursor, match=pattern, count=100)
-            if keys:
-                deleted += await self._client.delete(*keys)
-            if cursor == 0:
-                break
+            while True:
+                cursor, keys = await self._client.scan(cursor, match=pattern, count=100)  # type: ignore[union-attr]
+                if keys:
+                    deleted += await self._client.delete(*keys)  # type: ignore[union-attr]
+                if cursor == 0:
+                    break
+            return deleted
 
-        logger.info("user_plan_cache_cleared", deleted=deleted)
-
-
-class RedisRequiredError(Exception):
-    """Raised when Redis is required but not available for user plan cache."""
-
-    pass
+        deleted = await self._execute_with_retry("invalidate_all", _invalidate_all_in_redis)
+        if deleted is not None:
+            logger.info("user_plan_cache_cleared", deleted=deleted)
 
 
 class UserPlanCache(AbstractUserPlanCache):

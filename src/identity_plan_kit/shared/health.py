@@ -1,5 +1,6 @@
 """Health check endpoints and status monitoring."""
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -14,6 +15,9 @@ logger = get_logger(__name__)
 
 # Type alias for health check functions
 HealthCheckFn = Callable[[], Awaitable["ComponentHealth"]]
+
+# Timeout for individual component health checks (5 seconds)
+COMPONENT_HEALTH_CHECK_TIMEOUT = 5.0
 
 
 class HealthStatus(str, Enum):
@@ -141,7 +145,11 @@ class HealthChecker:
         for name, config in self._checks.items():
             try:
                 start = datetime.now(UTC)
-                component = await config["fn"]()
+                # Add timeout to prevent slow components from blocking health check
+                component = await asyncio.wait_for(
+                    config["fn"](),
+                    timeout=COMPONENT_HEALTH_CHECK_TIMEOUT,
+                )
                 component.latency_ms = (datetime.now(UTC) - start).total_seconds() * 1000
 
                 if component.status != HealthStatus.HEALTHY:
@@ -150,6 +158,23 @@ class HealthChecker:
                         has_critical_failure = True
 
                 components.append(component)
+
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "health_check_timeout",
+                    component=name,
+                    timeout=COMPONENT_HEALTH_CHECK_TIMEOUT,
+                )
+                components.append(
+                    ComponentHealth(
+                        name=name,
+                        status=HealthStatus.UNHEALTHY,
+                        error=f"Health check timed out after {COMPONENT_HEALTH_CHECK_TIMEOUT}s",
+                    )
+                )
+                has_any_failure = True
+                if config["critical"]:
+                    has_critical_failure = True
 
             except Exception as e:
                 logger.exception(

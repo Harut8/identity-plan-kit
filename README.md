@@ -61,6 +61,11 @@ Modern FastAPI library for authentication, RBAC, subscription plans, and usage t
 
 > **Redis is REQUIRED for multi-instance deployments**
 
+**Installation with Redis support:**
+```bash
+pip install identity-plan-kit[redis]
+```
+
 Without Redis, each instance has its own:
 - OAuth state storage (login fails if callback hits different instance)
 - Rate limit counters (users bypass limits via different instances)
@@ -192,6 +197,8 @@ result = await kit.plan_service.check_and_consume_quota(
 
 ## Installation
 
+### Development Install
+
 ```bash
 pip install identity-plan-kit
 ```
@@ -201,6 +208,34 @@ Or with uv:
 ```bash
 uv pip install identity-plan-kit
 ```
+
+### Production Install (Recommended)
+
+For production deployments, use source-built `psycopg2` instead of `psycopg2-binary` to avoid potential segfault issues:
+
+**First, install PostgreSQL development libraries:**
+
+**Ubuntu/Debian:**
+```bash
+sudo apt-get install libpq-dev python3-dev
+```
+
+**RHEL/CentOS/Fedora:**
+```bash
+sudo yum install postgresql-devel python3-devel
+```
+
+**macOS:**
+```bash
+brew install postgresql
+```
+
+**Then install with production extras:**
+```bash
+pip install identity-plan-kit[production]
+```
+
+This will install `psycopg2` (source) instead of `psycopg2-binary`.
 
 ## Quick Start
 

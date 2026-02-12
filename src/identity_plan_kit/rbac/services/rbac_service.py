@@ -1,5 +1,6 @@
 """RBAC service for permission management."""
 
+import asyncio
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -30,6 +31,9 @@ class RBACService:
             redis_url=config.redis_url,
             require_redis=config.require_redis,
         )
+        # Cache stampede protection: per-key locks
+        self._fetch_locks: dict[UUID, asyncio.Lock] = {}
+        self._fetch_locks_lock = asyncio.Lock()
 
     def _create_uow(
         self,
@@ -113,20 +117,34 @@ class RBACService:
         if cached is not None:
             return cached
 
-        async with self._create_uow() as uow:
-            # Get role permissions
-            permissions = await uow.rbac.get_role_permissions(role_id)
+        # Cache stampede protection: per-key locking with double-check
+        # Get or create lock for this user_id
+        async with self._fetch_locks_lock:
+            if user_id not in self._fetch_locks:
+                self._fetch_locks[user_id] = asyncio.Lock()
+            lock = self._fetch_locks[user_id]
 
-            # Cache result
-            await self._cache.set(user_id, permissions)
+        async with lock:
+            # Double-check cache (another request might have populated it)
+            cached = await self._cache.get(user_id)
+            if cached is not None:
+                return cached
 
-            logger.debug(
-                "permissions_loaded",
-                user_id=str(user_id),
-                count=len(permissions),
-            )
+            # Fetch from database
+            async with self._create_uow() as uow:
+                # Get role permissions
+                permissions = await uow.rbac.get_role_permissions(role_id)
 
-            return permissions
+                # Cache result
+                await self._cache.set(user_id, permissions)
+
+                logger.debug(
+                    "permissions_loaded",
+                    user_id=str(user_id),
+                    count=len(permissions),
+                )
+
+                return permissions
 
     async def check_permission(
         self,

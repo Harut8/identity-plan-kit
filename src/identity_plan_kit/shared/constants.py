@@ -11,6 +11,10 @@ to improve maintainability and make the codebase more configurable.
 # Default cache TTL in seconds (5 minutes)
 DEFAULT_CACHE_TTL_SECONDS = 300
 
+# Auth cache TTL in seconds (60 seconds for security + performance balance)
+# Short enough for token revocation, long enough to reduce DB load
+AUTH_CACHE_TTL_SECONDS = 60
+
 # Maximum entries in in-memory caches before cleanup
 DEFAULT_MAX_CACHE_ENTRIES = 10000
 

@@ -1,10 +1,9 @@
 """Database configuration and session management with production-ready features."""
 
 import asyncio
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
-from functools import wraps
 from typing import TYPE_CHECKING, ParamSpec, TypeVar
 
 from sqlalchemy import MetaData, text
@@ -29,6 +28,11 @@ from tenacity import (
 )
 
 from identity_plan_kit.config import IdentityPlanKitConfig
+from identity_plan_kit.shared.constants import (
+    DEFAULT_CONNECTION_RETRY_ATTEMPTS,
+    DEFAULT_CONNECTION_RETRY_MAX_WAIT,
+    DEFAULT_STARTUP_TIMEOUT,
+)
 from identity_plan_kit.shared.logging import get_logger
 
 logger = get_logger(__name__)
@@ -39,11 +43,6 @@ T = TypeVar("T")
 
 # Retry configuration for transient database errors
 RETRYABLE_EXCEPTIONS = (OperationalError, DBAPIError, OSError, ConnectionRefusedError)
-
-# Startup defaults
-DEFAULT_STARTUP_TIMEOUT = 30.0
-DEFAULT_CONNECTION_RETRY_ATTEMPTS = 5
-DEFAULT_CONNECTION_RETRY_MAX_WAIT = 10.0
 
 
 class DatabaseConnectionError(Exception):
@@ -56,44 +55,6 @@ class DatabaseStartupTimeoutError(Exception):
     """Raised when database startup exceeds timeout."""
 
     pass
-
-
-def with_db_retry(
-    max_attempts: int = 3,
-    min_wait: float = 0.1,
-    max_wait: float = 2.0,
-) -> Callable[[Callable[P, T]], Callable[P, T]]:
-    """
-    Decorator for retrying database operations on transient failures.
-
-    Retries on OperationalError and DBAPIError (connection issues,
-    pool exhaustion, network glitches).
-
-    Args:
-        max_attempts: Maximum retry attempts (default: 3)
-        min_wait: Minimum wait between retries in seconds (default: 0.1)
-        max_wait: Maximum wait between retries in seconds (default: 2.0)
-
-    Example:
-        @with_db_retry()
-        async def get_user(self, user_id: UUID) -> User | None:
-            ...
-    """
-
-    def decorator(func: Callable[P, T]) -> Callable[P, T]:
-        @wraps(func)
-        @retry(
-            retry=retry_if_exception_type(RETRYABLE_EXCEPTIONS),
-            stop=stop_after_attempt(max_attempts),
-            wait=wait_exponential(multiplier=min_wait, max=max_wait),
-            reraise=True,
-        )
-        async def wrapper(*args: P.args, **kwargs: P.kwargs) -> T:
-            return await func(*args, **kwargs)  # type: ignore[misc]
-
-        return wrapper  # type: ignore[return-value]
-
-    return decorator
 
 
 # Naming convention for constraints (helps with migrations)

@@ -34,6 +34,7 @@ from sqladmin.authentication import AuthenticationBackend
 from starlette.requests import Request
 from starlette.responses import RedirectResponse
 
+from identity_plan_kit.shared.audit import mask_email
 from identity_plan_kit.shared.logging import get_logger
 
 if TYPE_CHECKING:
@@ -115,7 +116,7 @@ class AdminAuthBackend(AuthenticationBackend):
             request.session["admin_role"] = AdminRole.SUPERADMIN.value
             logger.info(
                 "admin_login_success",
-                email=email,
+                email=mask_email(str(email)),
                 role=AdminRole.SUPERADMIN.value,
             )
             return True
@@ -127,14 +128,14 @@ class AdminAuthBackend(AuthenticationBackend):
             request.session["admin_role"] = AdminRole.ADMIN.value
             logger.info(
                 "admin_login_success",
-                email=email,
+                email=mask_email(str(email)),
                 role=AdminRole.ADMIN.value,
             )
             return True
 
         logger.warning(
             "admin_login_failed",
-            email=email,
+            email=mask_email(str(email)),
         )
         return False
 
@@ -142,7 +143,7 @@ class AdminAuthBackend(AuthenticationBackend):
         """Handle logout - clear session data."""
         email = request.session.get("admin_email", "unknown")
         request.session.clear()
-        logger.info("admin_logout", email=email)
+        logger.info("admin_logout", email=mask_email(email))
         return True
 
     async def authenticate(self, request: Request) -> RedirectResponse | bool:

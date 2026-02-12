@@ -499,6 +499,8 @@ def _set_auth_cookies(
     )
 
     # Refresh token cookie (longer lived)
+    # Include api_prefix in path so browser sends cookie to correct endpoint
+    refresh_path = f"{config.api_prefix}{config.auth_prefix}/refresh"
     response.set_cookie(
         key="refresh_token",
         value=refresh_token,
@@ -507,7 +509,7 @@ def _set_auth_cookies(
         secure=config.cookie_secure,
         samesite=config.cookie_samesite,
         domain=config.cookie_domain,
-        path=f"{config.auth_prefix}/refresh",  # Only sent to refresh endpoint
+        path=refresh_path,  # Only sent to refresh endpoint
     )
 
 
@@ -520,8 +522,10 @@ def _clear_auth_cookies(
         key="access_token",
         domain=config.cookie_domain,
     )
+    # Include api_prefix in path to match cookie path set during login
+    refresh_path = f"{config.api_prefix}{config.auth_prefix}/refresh"
     response.delete_cookie(
         key="refresh_token",
         domain=config.cookie_domain,
-        path=f"{config.auth_prefix}/refresh",
+        path=refresh_path,
     )

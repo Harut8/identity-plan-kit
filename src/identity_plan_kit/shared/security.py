@@ -6,8 +6,8 @@ import secrets
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import jwt
 from cryptography.fernet import Fernet, InvalidToken
-from jose import JWTError, jwt
 from passlib.context import CryptContext
 
 from identity_plan_kit.shared.logging import get_logger
@@ -181,6 +181,7 @@ def decode_token(
     """
     _validate_secret_key(secret_key)
     try:
+        # PyJWT requires options to be passed with 'verify_' prefix
         options = {"verify_exp": verify_exp}
         return jwt.decode(
             token,
@@ -192,7 +193,7 @@ def decode_token(
         # SECURITY FIX: Don't log any part of the token content
         logger.debug("token_expired")
         raise TokenExpiredError("Token has expired") from e
-    except JWTError as e:
+    except (jwt.DecodeError, jwt.InvalidTokenError) as e:
         logger.warning("token_invalid", error=str(e))
         raise TokenInvalidError("Token is invalid") from e
 

@@ -292,7 +292,7 @@ class GoogleOAuthService:
                             error=str(e),
                         )
                         raise OAuthError(
-                            message=f"Failed to exchange code: {e}",
+                            message="Failed to exchange authorization code",
                             provider="google",
                         ) from e
             finally:
@@ -390,7 +390,7 @@ class GoogleOAuthService:
                                 status=e.response.status_code,
                             )
                             raise OAuthError(
-                                message=f"Failed to get user info: {e}",
+                                message="Failed to retrieve user information",
                                 provider="google",
                             ) from e
                         # 5xx errors are transient, will be retried
@@ -407,7 +407,7 @@ class GoogleOAuthService:
                             error=str(e),
                         )
                         raise OAuthError(
-                            message=f"Failed to get user info: {e}",
+                            message="Failed to retrieve user information",
                             provider="google",
                         ) from e
             finally:

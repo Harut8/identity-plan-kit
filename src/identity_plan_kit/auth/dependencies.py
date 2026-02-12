@@ -22,6 +22,27 @@ logger = get_logger(__name__)
 bearer_scheme = HTTPBearer(auto_error=False)
 
 
+def _extract_token(
+    credentials: HTTPAuthorizationCredentials | None,
+    cookie_token: str | None,
+) -> str | None:
+    """
+    Extract JWT token from either Authorization header or cookie.
+
+    Args:
+        credentials: Bearer token from Authorization header
+        cookie_token: Token from cookie
+
+    Returns:
+        Token string or None if not found
+    """
+    if credentials:
+        return credentials.credentials
+    if cookie_token:
+        return cookie_token
+    return None
+
+
 def current_user(
     include_role: bool = True,
 ) -> Callable[..., Coroutine[Any, Any, User]]:
@@ -55,11 +76,7 @@ def current_user(
         ] = None,
         access_token: Annotated[str | None, Cookie(alias="access_token")] = None,
     ) -> User:
-        token: str | None = None
-        if credentials:
-            token = credentials.credentials
-        elif access_token:
-            token = access_token
+        token = _extract_token(credentials, access_token)
 
         if not token:
             raise HTTPException(
@@ -127,11 +144,7 @@ async def get_current_user(
         HTTPException: If not authenticated or token invalid
     """
     # Get token from header or cookie
-    token: str | None = None
-    if credentials:
-        token = credentials.credentials
-    elif access_token:
-        token = access_token
+    token = _extract_token(credentials, access_token)
 
     if not token:
         raise HTTPException(
@@ -187,11 +200,7 @@ async def get_optional_user(
     Returns:
         User entity or None
     """
-    token: str | None = None
-    if credentials:
-        token = credentials.credentials
-    elif access_token:
-        token = access_token
+    token = _extract_token(credentials, access_token)
 
     if not token:
         return None

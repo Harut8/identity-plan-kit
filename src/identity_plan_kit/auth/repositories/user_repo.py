@@ -25,6 +25,9 @@ logger = get_logger(__name__)
 M = TypeVar("M", bound=UserModel)  # Model type
 E = TypeVar("E", bound=User)  # Entity type
 
+# Sentinel value for distinguishing "not provided" from None
+_UNSET = object()
+
 
 class UserRepository(Generic[M, E]):
     """
@@ -536,7 +539,7 @@ class UserRepository(Generic[M, E]):
         self,
         user_id: UUID,
         display_name: str | None = None,
-        picture_url: str | None = ...,  # Use ... as sentinel to distinguish None from "not provided"
+        picture_url: str | None | object = _UNSET,  # Use _UNSET sentinel to distinguish None from "not provided"
         **extra_fields,
     ) -> E | None:
         """
@@ -565,7 +568,7 @@ class UserRepository(Generic[M, E]):
         if display_name is not None:
             model.display_name = display_name
 
-        if picture_url is not ...:  # Explicitly provided (including None to clear)
+        if picture_url is not _UNSET:  # Explicitly provided (including None to clear)
             model.picture_url = picture_url
 
         # Update any extended fields
@@ -624,6 +627,31 @@ class UserRepository(Generic[M, E]):
         )
 
         return True
+
+    async def get_password_hash(
+        self,
+        user_id: UUID,
+    ) -> str | None:
+        """
+        Get password hash for a user (for password verification).
+
+        SECURITY NOTES:
+        - Returns None if user not found OR user has no password (OAuth-only users)
+        - Never expose password hash in logs or responses
+        - Only used internally for password verification
+
+        Args:
+            user_id: User UUID
+
+        Returns:
+            Password hash if user exists and has a password, None otherwise
+        """
+        # Select only the password_hash column for efficiency
+        stmt = select(self._model_class.password_hash).where(self._model_class.id == user_id)
+        result = await self._session.execute(stmt)
+        password_hash = result.scalar_one_or_none()
+
+        return password_hash
 
     async def clear_password_hash(
         self,

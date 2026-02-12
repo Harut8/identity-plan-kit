@@ -513,7 +513,10 @@ async def generic_exception_handler(request: Request, exc: Exception) -> JSONRes
 
     # In development, include more details
     # In production, keep it generic for security
-    environment = os.getenv("IPK_ENVIRONMENT", "production")
+    # Get environment from config if available, default to production
+    environment = "production"
+    if hasattr(request.app.state, "identity_plan_kit"):
+        environment = request.app.state.identity_plan_kit._config.environment
 
     if environment == "development":
         # SECURITY FIX: Sanitize exception message to avoid leaking sensitive data

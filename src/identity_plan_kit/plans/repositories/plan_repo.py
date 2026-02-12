@@ -17,9 +17,8 @@ from identity_plan_kit.plans.domain.entities import (
     UserPlan,
 )
 from identity_plan_kit.plans.domain.exceptions import (
+    ForeignKeyViolationError,
     PlanAssignmentError,
-    PlanNotFoundError,
-    UserNotFoundError,
 )
 from identity_plan_kit.plans.models.feature import FeatureModel
 from identity_plan_kit.plans.models.plan import PlanModel
@@ -398,32 +397,37 @@ class PlanRepository:
             ends_at=ends_at or default_ends_at,
             custom_limits=custom_limits or {},
         )
-        self._session.add(model)
 
+        # Use nested transaction (savepoint) to avoid corrupting outer UoW transaction
+        # If flush fails, savepoint auto-rolls back without affecting parent transaction
         try:
-            await self._session.flush()
+            async with self._session.begin_nested():
+                self._session.add(model)
+                await self._session.flush()
         except IntegrityError as e:
-            await self._session.rollback()
+            # Savepoint already rolled back automatically - no manual rollback needed
             error_msg = str(e.orig) if e.orig else str(e)
 
-            # Check for specific foreign key violations
+            # Check for specific foreign key violations - raise technical exception
+            # Service layer will translate to appropriate business exception
             if "user_plans_user_id_fkey" in error_msg or "users" in error_msg.lower():
                 logger.warning(
-                    "user_plan_creation_failed_user_not_found",
+                    "user_plan_creation_fk_violation_user",
                     user_id=str(user_id),
                     plan_id=str(plan_id),
                 )
-                raise UserNotFoundError(user_id=str(user_id)) from e
+                raise ForeignKeyViolationError("user_id", error_msg) from e
 
             if "user_plans_plan_id_fkey" in error_msg or "plans" in error_msg.lower():
                 logger.warning(
-                    "user_plan_creation_failed_plan_not_found",
+                    "user_plan_creation_fk_violation_plan",
                     user_id=str(user_id),
                     plan_id=str(plan_id),
                 )
-                raise PlanNotFoundError(plan_code=str(plan_id)) from e
+                raise ForeignKeyViolationError("plan_id", error_msg) from e
 
-            # Generic constraint violation
+            # Generic constraint violation - still raise as business exception
+            # (non-FK constraints are business rule violations)
             logger.error(
                 "user_plan_creation_failed",
                 user_id=str(user_id),
@@ -537,7 +541,8 @@ class PlanRepository:
         Returns:
             True if a plan was cancelled, False if no active plan found
         """
-        user_plan = await self.get_user_active_plan(user_id)
+        # Use FOR UPDATE lock to prevent TOCTOU race condition in concurrent cancellations
+        user_plan = await self.get_user_active_plan(user_id, for_update=True)
         if user_plan is None:
             return False
 

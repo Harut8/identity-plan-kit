@@ -45,7 +45,7 @@ def requires_permission(permission_code: str) -> Callable[..., Any]:
         except PermissionDeniedError:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail=f"Permission denied: {permission_code}",
+                detail="You do not have permission to access this resource",
             ) from None
 
     return Depends(dependency)
@@ -83,7 +83,7 @@ def requires_role(role_code: str) -> Callable[..., Any]:
         except PermissionDeniedError:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail=f"Required role: {role_code}",
+                detail="You do not have permission to access this resource",
             ) from None
 
     return Depends(dependency)
@@ -123,7 +123,7 @@ def requires_any_permission(*permission_codes: str) -> Callable[..., Any]:
 
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"Required one of: {', '.join(permission_codes)}",
+            detail="You do not have permission to access this resource",
         )
 
     return Depends(dependency)
