@@ -82,7 +82,7 @@ class UserModel(BaseModel):
     )
     role: Mapped[RoleModel] = relationship(
         "RoleModel",
-        lazy="selectin",
+        lazy="noload",
     )
 
     def __repr__(self) -> str:

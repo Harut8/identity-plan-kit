@@ -171,8 +171,10 @@ class AuthService:
 
         user_uuid = UUID(user_id)
 
-        # Check auth cache first (if enabled)
-        if self._auth_cache and include_role:
+        # Check auth cache first (if enabled).
+        # Cache stores user+role data, which is a superset of what
+        # include_role=False needs, so serve from cache regardless.
+        if self._auth_cache:
             cached_user = await self._auth_cache.get(user_uuid)
             if cached_user:
                 # Verify user is still active (cache may be stale)
