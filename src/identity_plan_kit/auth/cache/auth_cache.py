@@ -54,6 +54,7 @@ def _user_to_dict(user: User) -> dict:
         "role_id": str(user.role_id),
         "display_name": user.display_name,
         "picture_url": user.picture_url,
+        "metadata": user.metadata,
         "is_active": user.is_active,
         "is_verified": user.is_verified,
         "created_at": user.created_at.isoformat(),
@@ -71,6 +72,7 @@ def _dict_to_user(data: dict) -> User:
         role_id=UUID(data["role_id"]),
         display_name=data["display_name"],
         picture_url=data.get("picture_url"),
+        metadata=data.get("metadata", {}),
         is_active=data["is_active"],
         is_verified=data["is_verified"],
         created_at=datetime.fromisoformat(data["created_at"]),
@@ -203,37 +205,41 @@ class InMemoryAuthCache(AbstractAuthCache):
         if not self._enabled:
             return False
 
-        if fetched_at is not None:
-            if fetched_at < self._global_invalidated_at:
-                logger.debug(
-                    "auth_cache_stale_write_rejected",
-                    user_id=str(user_id),
-                    reason="global_invalidation",
-                )
-                return False
+        # Acquire lock to prevent TOCTOU race with invalidate()/invalidate_all()
+        # The stale-write check and cache write must be atomic
+        async with self._write_lock:
+            if fetched_at is not None:
+                if fetched_at < self._global_invalidated_at:
+                    logger.debug(
+                        "auth_cache_stale_write_rejected",
+                        user_id=str(user_id),
+                        reason="global_invalidation",
+                    )
+                    return False
 
-            key_invalidated_at = self._invalidated_at.get(user_id, 0.0)
-            if fetched_at < key_invalidated_at:
-                logger.debug(
-                    "auth_cache_stale_write_rejected",
-                    user_id=str(user_id),
-                    reason="key_invalidation",
-                )
-                return False
+                key_invalidated_at = self._invalidated_at.get(user_id, 0.0)
+                if fetched_at < key_invalidated_at:
+                    logger.debug(
+                        "auth_cache_stale_write_rejected",
+                        user_id=str(user_id),
+                        reason="key_invalidation",
+                    )
+                    return False
 
-        entry = AuthCacheEntry(
-            user=user,
-            expires_at=datetime.now(UTC) + self._ttl,
-            fetched_at=fetched_at or time.monotonic(),
-        )
-        self._cache[user_id] = entry
-        return True
+            entry = AuthCacheEntry(
+                user=user,
+                expires_at=datetime.now(UTC) + self._ttl,
+                fetched_at=fetched_at or time.monotonic(),
+            )
+            self._cache[user_id] = entry
+            return True
 
     async def invalidate(self, user_id: UUID) -> None:
         """Invalidate cached user by ID."""
-        self._invalidated_at[user_id] = time.monotonic()
-        self._cache.pop(user_id, None)
-        logger.debug("auth_cache_invalidated", user_id=str(user_id))
+        async with self._write_lock:
+            self._invalidated_at[user_id] = time.monotonic()
+            self._cache.pop(user_id, None)
+            logger.debug("auth_cache_invalidated", user_id=str(user_id))
 
     async def invalidate_all(self) -> None:
         """Invalidate all cached users."""
@@ -283,6 +289,27 @@ class RedisAuthCache(AbstractAuthCache):
     CIRCUIT_RECOVERY_TIMEOUT = REDIS_CIRCUIT_RECOVERY_TIMEOUT
     CIRCUIT_HALF_OPEN_MAX_CALLS = REDIS_CIRCUIT_HALF_OPEN_MAX_CALLS
 
+    # Lua script for atomic set with stale write prevention
+    # Checks invalidation timestamps before writing to prevent stale data
+    LUA_SET_WITH_TIMESTAMP_CHECK = """
+        local fetched_at = ARGV[3]
+        if fetched_at == "nil" then
+            redis.call("SETEX", KEYS[1], tonumber(ARGV[2]), ARGV[1])
+            return 1
+        end
+        fetched_at = tonumber(fetched_at)
+        local global_inv = redis.call("GET", KEYS[2])
+        if global_inv and tonumber(global_inv) > fetched_at then
+            return 0
+        end
+        local key_inv = redis.call("GET", KEYS[3])
+        if key_inv and tonumber(key_inv) > fetched_at then
+            return 0
+        end
+        redis.call("SETEX", KEYS[1], tonumber(ARGV[2]), ARGV[1])
+        return 1
+    """
+
     def __init__(
         self,
         redis_url: str = "redis://localhost:6379/0",
@@ -325,6 +352,14 @@ class RedisAuthCache(AbstractAuthCache):
     def _make_key(self, user_id: UUID) -> str:
         """Create cache key for user."""
         return f"{self._key_prefix}{user_id}"
+
+    def _make_invalidation_key(self, user_id: UUID) -> str:
+        """Create invalidation timestamp key for user."""
+        return f"{self._key_prefix}_invalidated:{user_id}"
+
+    def _make_global_invalidation_key(self) -> str:
+        """Create global invalidation timestamp key."""
+        return f"{self._key_prefix}_global_invalidated"
 
     async def _check_circuit(self) -> bool:
         """Check if circuit allows request."""
@@ -494,19 +529,21 @@ class RedisAuthCache(AbstractAuthCache):
         self,
         user_id: UUID,
         user: User,
-        fetched_at: float | None = None,  # noqa: ARG002
+        fetched_at: float | None = None,
     ) -> bool:
         """
-        Cache user by ID with retry and circuit breaker.
+        Cache user by ID with retry, circuit breaker, and stale write prevention.
 
-        Note: fetched_at parameter is not used in Redis implementation because
-        Redis handles TTL expiration automatically. It's included for interface
-        compatibility with InMemoryAuthCache.
+        Uses a Lua script to atomically check invalidation timestamps before writing,
+        preventing stale data from being cached after invalidation.
         """
         if not self._enabled or not self._client:
             return False
 
         key = self._make_key(user_id)
+        global_inv_key = self._make_global_invalidation_key()
+        inv_key = self._make_invalidation_key(user_id)
+
         try:
             value = json.dumps(_user_to_dict(user))
         except (TypeError, ValueError) as e:
@@ -517,23 +554,63 @@ class RedisAuthCache(AbstractAuthCache):
             )
             return False
 
-        result = await self._execute_with_retry("setex", self._client.setex, key, self._ttl_seconds, value)
-        return result is not None
+        # Execute Lua script atomically checking timestamps
+        result = await self._execute_with_retry(
+            "eval",
+            self._client.eval,
+            self.LUA_SET_WITH_TIMESTAMP_CHECK,
+            3,  # number of keys
+            key,
+            global_inv_key,
+            inv_key,
+            value,
+            str(self._ttl_seconds),
+            str(fetched_at) if fetched_at is not None else "nil",
+        )
+
+        if result == 0:
+            logger.debug("auth_cache_stale_write_rejected", user_id=str(user_id))
+            return False
+
+        return result == 1
 
     async def invalidate(self, user_id: UUID) -> None:
-        """Invalidate cached user by ID with retry."""
+        """Invalidate cached user by ID with retry and timestamp storage."""
         if not self._client:
             return
+
+        # Store invalidation timestamp (2x TTL to outlive in-flight writes)
+        timestamp = time.monotonic()
+        inv_key = self._make_invalidation_key(user_id)
+        await self._execute_with_retry(
+            "setex",
+            self._client.setex,
+            inv_key,
+            self._ttl_seconds * 2,
+            str(timestamp),
+        )
 
         key = self._make_key(user_id)
         await self._execute_with_retry("delete", self._client.delete, key)
         logger.debug("auth_cache_invalidated", user_id=str(user_id))
 
     async def invalidate_all(self) -> None:
-        """Invalidate all cached users with retry."""
+        """Invalidate all cached users with retry and global timestamp."""
         if not self._client:
             return
 
+        # Store global invalidation timestamp FIRST
+        timestamp = time.monotonic()
+        global_inv_key = self._make_global_invalidation_key()
+        await self._execute_with_retry(
+            "setex",
+            self._client.setex,
+            global_inv_key,
+            self._ttl_seconds * 2,
+            str(timestamp),
+        )
+
+        # Then delete all user keys (excluding invalidation timestamps)
         pattern = f"{self._key_prefix}*"
         cursor = 0
         deleted = 0
@@ -544,9 +621,16 @@ class RedisAuthCache(AbstractAuthCache):
                 break
             cursor, keys = result
             if keys:
-                del_result = await self._execute_with_retry("delete", self._client.delete, *keys)
-                if del_result is not None:
-                    deleted += del_result
+                # Filter out invalidation timestamp keys
+                user_keys = [
+                    k for k in keys
+                    if not k.decode('utf-8').endswith('_global_invalidated')
+                    and b'_invalidated:' not in k
+                ]
+                if user_keys:
+                    del_result = await self._execute_with_retry("delete", self._client.delete, *user_keys)
+                    if del_result is not None:
+                        deleted += del_result
             if cursor == 0:
                 break
 

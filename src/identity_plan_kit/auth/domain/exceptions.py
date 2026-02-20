@@ -106,3 +106,13 @@ class PasswordValidationError(AuthError):
 
     def __init__(self, message: str | None = None) -> None:
         super().__init__(message=message)
+
+
+class MetadataValidationError(AuthError):
+    """Metadata does not meet validation requirements."""
+
+    code = "METADATA_VALIDATION_FAILED"
+    message = "Invalid metadata"
+
+    def __init__(self, message: str | None = None) -> None:
+        super().__init__(message=message)

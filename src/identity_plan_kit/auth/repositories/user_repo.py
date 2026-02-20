@@ -441,6 +441,7 @@ class UserRepository(Generic[M, E]):
         model.role_id = user.role_id
         model.display_name = user.display_name
         model.picture_url = user.picture_url
+        model.user_metadata = user.metadata
         model.is_active = user.is_active
         model.is_verified = user.is_verified
 
@@ -540,18 +541,24 @@ class UserRepository(Generic[M, E]):
         user_id: UUID,
         display_name: str | None = None,
         picture_url: str | None | object = _UNSET,  # Use _UNSET sentinel to distinguish None from "not provided"
+        metadata: dict | None | object = _UNSET,  # _UNSET = not provided, None = clear, dict = merge
         **extra_fields,
     ) -> E | None:
         """
-        Update user profile fields (display_name, picture_url).
+        Update user profile fields (display_name, picture_url, metadata).
 
         Only updates fields that are explicitly provided.
         Uses SELECT FOR UPDATE to prevent race conditions.
+
+        Metadata uses partial merge semantics:
+        - dict: merge keys into existing metadata
+        - None: clear all metadata to {}
 
         Args:
             user_id: User UUID
             display_name: New display name (if provided)
             picture_url: New picture URL (if provided, use None to clear)
+            metadata: Metadata to merge (dict), or None to clear
             **extra_fields: Additional fields for extended models
 
         Returns:
@@ -570,6 +577,15 @@ class UserRepository(Generic[M, E]):
 
         if picture_url is not _UNSET:  # Explicitly provided (including None to clear)
             model.picture_url = picture_url
+
+        if metadata is not _UNSET:  # Explicitly provided
+            if metadata is None:
+                # Clear all metadata
+                model.user_metadata = {}
+            else:
+                # Partial merge: merge new keys into existing metadata
+                existing = model.user_metadata or {}
+                model.user_metadata = {**existing, **metadata}
 
         # Update any extended fields
         for field_name, value in extra_fields.items():
@@ -702,6 +718,7 @@ class UserRepository(Generic[M, E]):
             "role_id": model.role_id,
             "display_name": model.display_name,
             "picture_url": model.picture_url,
+            "metadata": model.user_metadata or {},
             "is_active": model.is_active,
             "is_verified": model.is_verified,
             "created_at": model.created_at,
@@ -730,7 +747,7 @@ class UserRepository(Generic[M, E]):
         # Get base User field names
         base_fields = {
             "id", "email", "role_id", "display_name", "picture_url",
-            "is_active", "is_verified", "created_at", "updated_at",
+            "metadata", "is_active", "is_verified", "created_at", "updated_at",
             "role_code", "permissions",
         }
 
@@ -762,7 +779,7 @@ class UserRepository(Generic[M, E]):
         # Get base User field names (already handled explicitly)
         base_fields = {
             "id", "email", "role_id", "display_name", "picture_url",
-            "is_active", "is_verified", "created_at", "updated_at",
+            "metadata", "is_active", "is_verified", "created_at", "updated_at",
             "role_code", "permissions",
         }
 

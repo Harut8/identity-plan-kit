@@ -112,9 +112,12 @@ class PlanService:
         )
         self._state_store_manager = state_store_manager
         self._authorization_callback = authorization_callback
-        # Cache stampede protection: per-key locks
+        # Cache stampede protection: per-key locks for plan lookups
         self._fetch_locks: dict[str, asyncio.Lock] = {}
         self._fetch_locks_lock = asyncio.Lock()
+        # Cache stampede protection: per-key locks for user plan lookups
+        self._user_plan_fetch_locks: dict[UUID, asyncio.Lock] = {}
+        self._user_plan_fetch_locks_lock = asyncio.Lock()
 
     async def startup(self) -> None:
         """
@@ -763,8 +766,9 @@ class PlanService:
                 raise PlanNotFoundError(plan_code)
 
             # Optionally expire current plan
+            # Use FOR UPDATE to prevent concurrent assignments creating duplicates
             if expire_current:
-                current_plan = await uow.plans.get_user_active_plan(user_id)
+                current_plan = await uow.plans.get_user_active_plan(user_id, for_update=True)
                 if current_plan is not None:
                     await uow.plans.expire_user_plan(current_plan.id)
                     logger.info(
@@ -794,17 +798,18 @@ class PlanService:
                     # Unexpected FK constraint - re-raise as-is
                     raise
 
-            # Invalidate user plan cache
-            await self._user_plan_cache.invalidate(user_id)
+        # Invalidate user plan cache AFTER transaction commit
+        # to prevent concurrent requests from re-caching pre-commit data
+        await self._user_plan_cache.invalidate(user_id)
 
-            logger.info(
-                "plan_assigned",
-                user_id=str(user_id),
-                plan_code=plan_code,
-                ends_at=str(ends_at) if ends_at else "lifetime",
-            )
+        logger.info(
+            "plan_assigned",
+            user_id=str(user_id),
+            plan_code=plan_code,
+            ends_at=str(ends_at) if ends_at else "lifetime",
+        )
 
-            return user_plan
+        return user_plan
 
     async def cancel_plan(
         self,
@@ -856,17 +861,17 @@ class PlanService:
         async with self._create_uow(session=session) as uow:
             result = await uow.plans.cancel_user_plan(user_id, immediate=immediate)
 
-            if result:
-                # Invalidate user plan cache
-                await self._user_plan_cache.invalidate(user_id)
+        # Invalidate user plan cache AFTER transaction commit
+        if result:
+            await self._user_plan_cache.invalidate(user_id)
 
-                logger.info(
-                    "plan_cancelled",
-                    user_id=str(user_id),
-                    immediate=immediate,
-                )
+            logger.info(
+                "plan_cancelled",
+                user_id=str(user_id),
+                immediate=immediate,
+            )
 
-            return result
+        return result
 
     async def extend_plan(
         self,
@@ -917,7 +922,8 @@ class PlanService:
         # Check authorization if callback is configured
         await self._check_authorization("extend_plan", user_id, auth_context)
         async with self._create_uow(session=session) as uow:
-            user_plan = await uow.plans.get_user_active_plan(user_id)
+            # Use FOR UPDATE to prevent concurrent modifications
+            user_plan = await uow.plans.get_user_active_plan(user_id, for_update=True)
             if user_plan is None:
                 raise UserPlanNotFoundError()
 
@@ -929,17 +935,17 @@ class PlanService:
             if updated_plan is None:
                 raise UserPlanNotFoundError()
 
-            # Invalidate user plan cache
-            await self._user_plan_cache.invalidate(user_id)
+        # Invalidate user plan cache AFTER transaction commit
+        await self._user_plan_cache.invalidate(user_id)
 
-            logger.info(
-                "plan_extended",
-                user_id=str(user_id),
-                user_plan_id=str(user_plan.id),
-                new_ends_at=str(new_ends_at),
-            )
+        logger.info(
+            "plan_extended",
+            user_id=str(user_id),
+            user_plan_id=str(user_plan.id),
+            new_ends_at=str(new_ends_at),
+        )
 
-            return updated_plan
+        return updated_plan
 
     async def update_plan_limits(
         self,
@@ -1014,17 +1020,17 @@ class PlanService:
             if updated_plan is None:
                 raise UserPlanNotFoundError()
 
-            # Invalidate user plan cache
-            await self._user_plan_cache.invalidate(user_id)
+        # Invalidate user plan cache AFTER transaction commit
+        await self._user_plan_cache.invalidate(user_id)
 
-            logger.info(
-                "plan_limits_updated",
-                user_id=str(user_id),
-                user_plan_id=str(user_plan.id),
-                custom_limits=custom_limits,
-            )
+        logger.info(
+            "plan_limits_updated",
+            user_id=str(user_id),
+            user_plan_id=str(user_plan.id),
+            custom_limits=custom_limits,
+        )
 
-            return updated_plan
+        return updated_plan
 
     async def reset_usage(
         self,
@@ -1165,21 +1171,37 @@ class PlanService:
             logger.debug("user_plan_cache_hit", user_id=str(user_id))
             return cached
 
-        # Cache miss - fetch from DB
-        fetch_ts = self._user_plan_cache.get_fetch_timestamp()
+        # Cache stampede protection: per-key locking with double-check
+        async with self._user_plan_fetch_locks_lock:
+            if user_id not in self._user_plan_fetch_locks:
+                self._user_plan_fetch_locks[user_id] = asyncio.Lock()
+            lock = self._user_plan_fetch_locks[user_id]
 
-        async with self._create_uow(session=session) as uow:
-            result = await uow.plans.get_user_active_plan_with_details(user_id)
+        async with lock:
+            # Double-check cache (another request might have populated it)
+            cached = await self._user_plan_cache.get(user_id)
+            if cached is not None:
+                user_plan, plan = cached
+                if user_plan.is_expired:
+                    await self._user_plan_cache.invalidate(user_id)
+                    return None
+                return cached
 
-            if result is not None:
-                user_plan, plan = result
-                # Cache the result
-                await self._user_plan_cache.set(
-                    user_id, user_plan, plan, fetched_at=fetch_ts
-                )
-                logger.debug("user_plan_cached", user_id=str(user_id))
+            # Cache miss - fetch from DB
+            fetch_ts = self._user_plan_cache.get_fetch_timestamp()
 
-            return result
+            async with self._create_uow(session=session) as uow:
+                result = await uow.plans.get_user_active_plan_with_details(user_id)
+
+                if result is not None:
+                    user_plan, plan = result
+                    # Cache the result
+                    await self._user_plan_cache.set(
+                        user_id, user_plan, plan, fetched_at=fetch_ts
+                    )
+                    logger.debug("user_plan_cached", user_id=str(user_id))
+
+                return result
 
     # =========================================================================
     # Cache Management

@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from identity_plan_kit.auth.cache.auth_cache import AbstractAuthCache
 from identity_plan_kit.auth.domain.entities import User
 from identity_plan_kit.auth.domain.exceptions import (
+    MetadataValidationError,
     PasswordValidationError,
     TokenExpiredError,
     TokenInvalidError,
@@ -31,6 +32,8 @@ from identity_plan_kit.shared.audit import (
 )
 from identity_plan_kit.shared.constants import (
     USER_DISPLAY_NAME_MAX_LENGTH,
+    USER_METADATA_MAX_KEYS,
+    USER_METADATA_MAX_SIZE_BYTES,
     USER_PICTURE_URL_MAX_LENGTH,
 )
 from identity_plan_kit.shared.lockout import AccountLockedError, LockoutConfig, LockoutManager
@@ -685,32 +688,79 @@ class AuthService:
         user_id: UUID,
         display_name: str | None = None,
         picture_url: str | None = ...,  # Use ... as sentinel
+        metadata: dict | None = ...,  # Use ... as sentinel
     ) -> User:
         """
-        Update user profile (display_name, picture_url).
+        Update user profile (display_name, picture_url, metadata).
+
+        Metadata uses partial merge semantics: new keys are merged into
+        existing metadata. Pass None to clear all metadata.
 
         Args:
             user_id: User UUID
             display_name: New display name (1-100 chars)
             picture_url: New picture URL (max 500 chars, or None to clear)
+            metadata: Metadata dict to merge, or None to clear
 
         Returns:
             Updated user entity
 
         Raises:
             UserNotFoundError: If user doesn't exist
+            MetadataValidationError: If metadata fails validation
         """
+        # Validate metadata if provided (not sentinel and not None/clear)
+        if metadata is not ... and metadata is not None:
+            self._validate_metadata(metadata)
+
         async with self._create_uow() as uow:
             user = await uow.users.update_profile(
                 user_id=user_id,
                 display_name=display_name,
                 picture_url=picture_url,
+                metadata=metadata,
             )
 
             if user is None:
                 raise UserNotFoundError()
 
-            return user
+        # Invalidate auth cache after commit (user data changed)
+        if self._auth_cache:
+            await self._auth_cache.invalidate(user_id)
+
+        return user
+
+    def _validate_metadata(self, metadata: dict) -> None:
+        """
+        Validate metadata meets constraints.
+
+        Args:
+            metadata: Metadata dict to validate
+
+        Raises:
+            MetadataValidationError: If validation fails
+        """
+        import json
+
+        if not isinstance(metadata, dict):
+            raise MetadataValidationError("Metadata must be a JSON object")
+
+        if len(metadata) > USER_METADATA_MAX_KEYS:
+            raise MetadataValidationError(
+                f"Metadata exceeds maximum of {USER_METADATA_MAX_KEYS} keys"
+            )
+
+        try:
+            serialized = json.dumps(metadata)
+        except (TypeError, ValueError) as e:
+            raise MetadataValidationError(
+                "Metadata contains non-serializable values"
+            ) from e
+
+        if len(serialized.encode()) > USER_METADATA_MAX_SIZE_BYTES:
+            raise MetadataValidationError(
+                f"Metadata exceeds maximum size of {USER_METADATA_MAX_SIZE_BYTES} bytes"
+            )
 
     # =========================================================================
     # PASSWORD MANAGEMENT

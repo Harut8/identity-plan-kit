@@ -1,5 +1,7 @@
 """Auth request DTOs."""
 
+from typing import Any
+
 from pydantic import Field
 
 from identity_plan_kit.shared.schemas import BaseRequest
@@ -57,4 +59,8 @@ class UpdateProfileRequest(BaseRequest):
         default=None,
         max_length=500,
         description="Profile picture URL (max 500 characters, or empty string to clear)",
+    )
+    metadata: dict[str, Any] | None = Field(
+        default=None,
+        description="Metadata to merge into existing metadata, or null to clear all metadata",
     )

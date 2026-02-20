@@ -56,6 +56,10 @@ USER_DISPLAY_NAME_MIN_LENGTH = 1
 # Picture URL constraints
 USER_PICTURE_URL_MAX_LENGTH = 500
 
+# Metadata constraints
+USER_METADATA_MAX_SIZE_BYTES = 16384  # 16KB
+USER_METADATA_MAX_KEYS = 50
+
 # =============================================================================
 # OAUTH CONFIGURATION
 # =============================================================================

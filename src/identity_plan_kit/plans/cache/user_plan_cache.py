@@ -184,32 +184,35 @@ class InMemoryUserPlanCache(AbstractUserPlanCache):
         if not self._enabled:
             return False
 
-        if fetched_at is not None:
-            if fetched_at < self._global_invalidated_at:
-                logger.debug(
-                    "user_plan_cache_stale_write_rejected",
-                    user_id=str(user_id),
-                    reason="global_invalidation",
-                )
-                return False
+        # Acquire lock to prevent TOCTOU race with invalidate()/invalidate_all()
+        # The stale-write check and cache write must be atomic
+        async with self._write_lock:
+            if fetched_at is not None:
+                if fetched_at < self._global_invalidated_at:
+                    logger.debug(
+                        "user_plan_cache_stale_write_rejected",
+                        user_id=str(user_id),
+                        reason="global_invalidation",
+                    )
+                    return False
 
-            key_invalidated_at = self._invalidated_at.get(user_id, 0.0)
-            if fetched_at < key_invalidated_at:
-                logger.debug(
-                    "user_plan_cache_stale_write_rejected",
-                    user_id=str(user_id),
-                    reason="key_invalidation",
-                )
-                return False
+                key_invalidated_at = self._invalidated_at.get(user_id, 0.0)
+                if fetched_at < key_invalidated_at:
+                    logger.debug(
+                        "user_plan_cache_stale_write_rejected",
+                        user_id=str(user_id),
+                        reason="key_invalidation",
+                    )
+                    return False
 
-        entry = UserPlanCacheEntry(
-            user_plan=user_plan,
-            plan=plan,
-            expires_at=datetime.now(UTC) + self._ttl,
-            fetched_at=fetched_at or time.monotonic(),
-        )
-        self._cache[user_id] = entry
-        return True
+            entry = UserPlanCacheEntry(
+                user_plan=user_plan,
+                plan=plan,
+                expires_at=datetime.now(UTC) + self._ttl,
+                fetched_at=fetched_at or time.monotonic(),
+            )
+            self._cache[user_id] = entry
+            return True
 
     async def invalidate(self, user_id: UUID) -> None:
         """
@@ -218,9 +221,10 @@ class InMemoryUserPlanCache(AbstractUserPlanCache):
         Args:
             user_id: User UUID to invalidate
         """
-        self._invalidated_at[user_id] = time.monotonic()
-        self._cache.pop(user_id, None)
-        logger.debug("user_plan_cache_invalidated", user_id=str(user_id))
+        async with self._write_lock:
+            self._invalidated_at[user_id] = time.monotonic()
+            self._cache.pop(user_id, None)
+            logger.debug("user_plan_cache_invalidated", user_id=str(user_id))
 
     async def invalidate_all(self) -> None:
         """Invalidate all cached user plans."""

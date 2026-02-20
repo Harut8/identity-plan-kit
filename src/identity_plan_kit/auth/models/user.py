@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from sqlalchemy import Boolean, ForeignKey, String
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from identity_plan_kit.shared.models import BaseModel
@@ -55,6 +56,15 @@ class UserModel(BaseModel):
         String(500),
         nullable=True,
         default=None,
+    )
+    # Flexible JSONB metadata for integrator-specific data (country, preferences, etc.)
+    # Named 'user_metadata' in Python because 'metadata' is reserved by SQLAlchemy Declarative.
+    # Maps to 'metadata' column in the database.
+    user_metadata: Mapped[dict[str, Any] | None] = mapped_column(
+        "metadata",
+        JSONB,
+        nullable=True,
+        default=dict,
     )
     is_active: Mapped[bool] = mapped_column(
         Boolean,

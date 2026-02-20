@@ -1,6 +1,7 @@
 """RBAC service for permission management."""
 
 import asyncio
+from collections import OrderedDict
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -13,6 +14,9 @@ from identity_plan_kit.rbac.uow import RBACUnitOfWork
 from identity_plan_kit.shared.logging import get_logger
 
 logger = get_logger(__name__)
+
+# Maximum number of per-key fetch locks to keep in memory
+MAX_FETCH_LOCKS = 10000
 
 
 class RBACService:
@@ -31,8 +35,8 @@ class RBACService:
             redis_url=config.redis_url,
             require_redis=config.require_redis,
         )
-        # Cache stampede protection: per-key locks
-        self._fetch_locks: dict[UUID, asyncio.Lock] = {}
+        # Cache stampede protection: per-key locks with LRU eviction
+        self._fetch_locks: OrderedDict[UUID, asyncio.Lock] = OrderedDict()
         self._fetch_locks_lock = asyncio.Lock()
 
     def _create_uow(
@@ -118,9 +122,17 @@ class RBACService:
             return cached
 
         # Cache stampede protection: per-key locking with double-check
-        # Get or create lock for this user_id
+        # Get or create lock for this user_id (with LRU eviction)
         async with self._fetch_locks_lock:
-            if user_id not in self._fetch_locks:
+            if user_id in self._fetch_locks:
+                self._fetch_locks.move_to_end(user_id)
+            else:
+                # Evict oldest lock if at capacity (only if not currently held)
+                if len(self._fetch_locks) >= MAX_FETCH_LOCKS:
+                    oldest_key = next(iter(self._fetch_locks))
+                    oldest_lock = self._fetch_locks[oldest_key]
+                    if not oldest_lock.locked():
+                        del self._fetch_locks[oldest_key]
                 self._fetch_locks[user_id] = asyncio.Lock()
             lock = self._fetch_locks[user_id]
 

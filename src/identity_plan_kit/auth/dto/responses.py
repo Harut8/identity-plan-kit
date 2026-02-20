@@ -1,6 +1,7 @@
 """Auth response DTOs."""
 
 from datetime import date, datetime
+from typing import Any
 from uuid import UUID
 
 from pydantic import EmailStr, Field
@@ -57,6 +58,10 @@ class UserResponse(BaseResponse):
     picture_url: str | None = Field(
         default=None,
         description="Profile picture URL",
+    )
+    metadata: dict[str, Any] = Field(
+        default_factory=dict,
+        description="User metadata",
     )
     role_code: str | None = Field(
         default=None,
@@ -136,6 +141,10 @@ class ProfileResponse(BaseResponse):
     picture_url: str | None = Field(
         default=None,
         description="Profile picture URL",
+    )
+    metadata: dict[str, Any] = Field(
+        default_factory=dict,
+        description="User metadata",
     )
     role_code: str | None = Field(
         default=None,

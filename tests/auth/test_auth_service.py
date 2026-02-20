@@ -15,6 +15,7 @@ import pytest
 
 from identity_plan_kit.auth.domain.entities import RefreshToken, User
 from identity_plan_kit.auth.domain.exceptions import (
+    MetadataValidationError,
     TokenExpiredError,
     TokenInvalidError,
     UserInactiveError,
@@ -644,3 +645,179 @@ class TestAuthenticateGoogle:
         ):
             with pytest.raises(UserInactiveError):
                 await service.authenticate_google(code="auth_code_123")
+
+
+class TestUpdateProfileMetadata:
+    """Test suite for metadata update via update_profile."""
+
+    async def test_metadata_partial_merge(
+        self,
+        mock_config: IdentityPlanKitConfig,
+        mock_user: User,
+    ):
+        """Metadata update merges new keys into existing metadata."""
+        updated_user = User(
+            id=mock_user.id,
+            email=mock_user.email,
+            role_id=mock_user.role_id,
+            display_name=mock_user.display_name,
+            metadata={"country": "US", "lang": "en"},
+            is_active=True,
+            is_verified=True,
+            role_code="user",
+        )
+
+        mock_uow = AsyncMock()
+        mock_uow.__aenter__ = AsyncMock(return_value=mock_uow)
+        mock_uow.__aexit__ = AsyncMock(return_value=None)
+        mock_uow.users.update_profile = AsyncMock(return_value=updated_user)
+
+        mock_session_factory = MagicMock()
+        service = AuthService(mock_config, mock_session_factory)
+
+        with patch.object(service, "_create_uow", return_value=mock_uow):
+            result = await service.update_profile(
+                user_id=mock_user.id,
+                metadata={"country": "US", "lang": "en"},
+            )
+
+        assert result.metadata == {"country": "US", "lang": "en"}
+        mock_uow.users.update_profile.assert_called_once()
+
+    async def test_metadata_clear_with_none(
+        self,
+        mock_config: IdentityPlanKitConfig,
+        mock_user: User,
+    ):
+        """Passing metadata=None clears all metadata."""
+        updated_user = User(
+            id=mock_user.id,
+            email=mock_user.email,
+            role_id=mock_user.role_id,
+            display_name=mock_user.display_name,
+            metadata={},
+            is_active=True,
+            is_verified=True,
+            role_code="user",
+        )
+
+        mock_uow = AsyncMock()
+        mock_uow.__aenter__ = AsyncMock(return_value=mock_uow)
+        mock_uow.__aexit__ = AsyncMock(return_value=None)
+        mock_uow.users.update_profile = AsyncMock(return_value=updated_user)
+
+        mock_session_factory = MagicMock()
+        service = AuthService(mock_config, mock_session_factory)
+
+        with patch.object(service, "_create_uow", return_value=mock_uow):
+            result = await service.update_profile(
+                user_id=mock_user.id,
+                metadata=None,
+            )
+
+        assert result.metadata == {}
+
+    async def test_metadata_validation_too_many_keys(
+        self,
+        mock_config: IdentityPlanKitConfig,
+        mock_user: User,
+    ):
+        """Metadata with too many keys raises MetadataValidationError."""
+        mock_session_factory = MagicMock()
+        service = AuthService(mock_config, mock_session_factory)
+
+        big_metadata = {f"key_{i}": "value" for i in range(51)}
+
+        with pytest.raises(MetadataValidationError, match="maximum of 50 keys"):
+            await service.update_profile(
+                user_id=mock_user.id,
+                metadata=big_metadata,
+            )
+
+    async def test_metadata_validation_too_large(
+        self,
+        mock_config: IdentityPlanKitConfig,
+        mock_user: User,
+    ):
+        """Metadata exceeding size limit raises MetadataValidationError."""
+        mock_session_factory = MagicMock()
+        service = AuthService(mock_config, mock_session_factory)
+
+        # Create metadata that exceeds 16KB
+        large_metadata = {"data": "x" * 20000}
+
+        with pytest.raises(MetadataValidationError, match="maximum size"):
+            await service.update_profile(
+                user_id=mock_user.id,
+                metadata=large_metadata,
+            )
+
+    async def test_metadata_validation_non_serializable(
+        self,
+        mock_config: IdentityPlanKitConfig,
+        mock_user: User,
+    ):
+        """Metadata with non-serializable values raises MetadataValidationError."""
+        mock_session_factory = MagicMock()
+        service = AuthService(mock_config, mock_session_factory)
+
+        with pytest.raises(MetadataValidationError, match="non-serializable"):
+            await service.update_profile(
+                user_id=mock_user.id,
+                metadata={"bad": object()},
+            )
+
+    async def test_metadata_validation_not_dict(
+        self,
+        mock_config: IdentityPlanKitConfig,
+        mock_user: User,
+    ):
+        """Non-dict metadata raises MetadataValidationError."""
+        mock_session_factory = MagicMock()
+        service = AuthService(mock_config, mock_session_factory)
+
+        with pytest.raises(MetadataValidationError, match="JSON object"):
+            await service.update_profile(
+                user_id=mock_user.id,
+                metadata="not a dict",  # type: ignore[arg-type]
+            )
+
+    async def test_metadata_invalidates_auth_cache(
+        self,
+        mock_config: IdentityPlanKitConfig,
+        mock_user: User,
+    ):
+        """Metadata update invalidates auth cache."""
+        from identity_plan_kit.auth.cache.auth_cache import InMemoryAuthCache
+
+        cache = InMemoryAuthCache(ttl_seconds=60)
+        await cache.set(mock_user.id, mock_user)
+
+        updated_user = User(
+            id=mock_user.id,
+            email=mock_user.email,
+            role_id=mock_user.role_id,
+            display_name=mock_user.display_name,
+            metadata={"new": "data"},
+            is_active=True,
+            is_verified=True,
+            role_code="user",
+        )
+
+        mock_uow = AsyncMock()
+        mock_uow.__aenter__ = AsyncMock(return_value=mock_uow)
+        mock_uow.__aexit__ = AsyncMock(return_value=None)
+        mock_uow.users.update_profile = AsyncMock(return_value=updated_user)
+
+        mock_session_factory = MagicMock()
+        service = AuthService(mock_config, mock_session_factory, auth_cache=cache)
+
+        with patch.object(service, "_create_uow", return_value=mock_uow):
+            await service.update_profile(
+                user_id=mock_user.id,
+                metadata={"new": "data"},
+            )
+
+        # Cache should be invalidated after profile update
+        cached = await cache.get(mock_user.id)
+        assert cached is None

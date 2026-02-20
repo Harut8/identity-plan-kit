@@ -339,6 +339,7 @@ def create_auth_router(config: IdentityPlanKitConfig) -> APIRouter:  # noqa: PLR
                 email=user.email,
                 display_name=user.display_name,
                 picture_url=user.picture_url,
+                metadata=user.metadata,
                 role_code=user.role_code,
                 is_active=user.is_active,
                 is_verified=user.is_verified,
@@ -383,6 +384,7 @@ def create_auth_router(config: IdentityPlanKitConfig) -> APIRouter:  # noqa: PLR
                 email=user.email,
                 display_name=user.display_name,
                 picture_url=user.picture_url,
+                metadata=user.metadata,
                 role_code=user.role_code,
                 is_active=user.is_active,
                 is_verified=user.is_verified,
@@ -404,12 +406,13 @@ def create_auth_router(config: IdentityPlanKitConfig) -> APIRouter:  # noqa: PLR
         user: CurrentUser,
         body: UpdateProfileRequest,
     ) -> ResponseModel[UserResponse]:
-        """Update user profile (display_name, picture_url)."""
+        """Update user profile (display_name, picture_url, metadata)."""
         # Check if at least one field is being updated
-        if body.display_name is None and body.picture_url is None:
+        has_metadata = "metadata" in body.model_fields_set
+        if body.display_name is None and body.picture_url is None and not has_metadata:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="At least one field (display_name or picture_url) must be provided",
+                detail="At least one field (display_name, picture_url, or metadata) must be provided",
             )
 
         kit = request.app.state.identity_plan_kit
@@ -422,10 +425,16 @@ def create_auth_router(config: IdentityPlanKitConfig) -> APIRouter:  # noqa: PLR
             # Empty string means clear the picture
             picture_url_arg = body.picture_url if body.picture_url else None
 
+        # Handle metadata: use model_fields_set to distinguish "not provided" from explicit null
+        metadata_arg = ...  # type: ignore[assignment]
+        if has_metadata:
+            metadata_arg = body.metadata  # None means clear, dict means merge
+
         updated_user = await auth_service.update_profile(
             user_id=user.id,
             display_name=body.display_name,
             picture_url=picture_url_arg,
+            metadata=metadata_arg,
         )
 
         return ResponseModel.ok(
@@ -434,6 +443,7 @@ def create_auth_router(config: IdentityPlanKitConfig) -> APIRouter:  # noqa: PLR
                 email=updated_user.email,
                 display_name=updated_user.display_name,
                 picture_url=updated_user.picture_url,
+                metadata=updated_user.metadata,
                 role_code=updated_user.role_code,
                 is_active=updated_user.is_active,
                 is_verified=updated_user.is_verified,

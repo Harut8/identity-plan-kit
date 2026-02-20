@@ -37,6 +37,7 @@ def sample_user() -> User:
         role_id=uuid4(),
         display_name="Test User",
         picture_url="https://example.com/pic.jpg",
+        metadata={"country": "US", "notifications_enabled": True},
         is_active=True,
         is_verified=True,
         created_at=datetime.now(UTC),
@@ -358,6 +359,7 @@ class TestUserSerialization:
         assert data["email"] == sample_user.email
         assert data["role_code"] == sample_user.role_code
         assert set(data["permissions"]) == sample_user.permissions
+        assert data["metadata"] == {"country": "US", "notifications_enabled": True}
 
         # Deserialize
         restored = _dict_to_user(data)
@@ -368,6 +370,7 @@ class TestUserSerialization:
         assert restored.role_id == sample_user.role_id
         assert restored.display_name == sample_user.display_name
         assert restored.picture_url == sample_user.picture_url
+        assert restored.metadata == sample_user.metadata
         assert restored.is_active == sample_user.is_active
         assert restored.is_verified == sample_user.is_verified
         assert restored.role_code == sample_user.role_code
@@ -397,3 +400,27 @@ class TestUserSerialization:
         assert restored.picture_url is None
         assert restored.role_code is None
         assert restored.permissions == set()
+        assert restored.metadata == {}
+
+    async def test_user_serialization_backward_compat_missing_metadata(self):
+        """Deserialization handles missing metadata key (backward compatibility)."""
+        from identity_plan_kit.auth.cache.auth_cache import _dict_to_user
+
+        # Simulate a cached dict from before metadata was added
+        data = {
+            "id": str(uuid4()),
+            "email": "old@example.com",
+            "role_id": str(uuid4()),
+            "display_name": "Old User",
+            "picture_url": None,
+            "is_active": True,
+            "is_verified": True,
+            "created_at": datetime.now(UTC).isoformat(),
+            "updated_at": datetime.now(UTC).isoformat(),
+            "role_code": "user",
+            "permissions": [],
+        }
+
+        restored = _dict_to_user(data)
+
+        assert restored.metadata == {}

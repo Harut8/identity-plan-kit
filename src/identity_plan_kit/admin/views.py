@@ -250,6 +250,7 @@ class UserAdmin(BaseAdminView, model=UserModel):
         UserModel.role,
         UserModel.is_active,
         UserModel.is_verified,
+        UserModel.user_metadata,
         UserModel.created_at,
         UserModel.updated_at,
         UserModel.providers,
