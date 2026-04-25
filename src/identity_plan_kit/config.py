@@ -300,6 +300,18 @@ class IdentityPlanKitConfig(BaseSettings):
         description="Default plan code for new users (e.g., 'free', 'pro')",
     )
 
+    # Auto-seed required defaults on startup
+    seed_required_defaults: bool = Field(
+        default=True,
+        description=(
+            "If True, on startup ensure the minimum rows required for "
+            "registration to work exist: an 'admin' role, a role matching "
+            "default_role_code, and a plan matching default_plan_code. "
+            "Idempotent (uses ON CONFLICT DO NOTHING). Set False if you "
+            "manage seed data via your own migrations."
+        ),
+    )
+
     # OAuth state TTL
     oauth_state_ttl_seconds: int = Field(
         default=300,

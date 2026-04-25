@@ -390,6 +390,11 @@ class IdentityPlanKit:
         await self._rbac_service.startup()
         await self._plan_service.startup()
 
+        # Ensure the minimum rows required for registration exist. Idempotent
+        # via ON CONFLICT DO NOTHING — safe to run on every boot.
+        if self._config.seed_required_defaults:
+            await self._seed_required_defaults()
+
         # Initialize health checker with component checks
         self._health_checker = init_health_checker(version=__version__)
 
@@ -420,6 +425,59 @@ class IdentityPlanKit:
                 )
 
         logger.info("identity_plan_kit_started")
+
+    async def _seed_required_defaults(self) -> None:
+        """Insert the minimum role/plan rows required for registration.
+
+        Uses ``ON CONFLICT (code) DO NOTHING`` so it is safe to invoke on
+        every startup and against databases that already contain seed data
+        (whether from a prior boot, an Alembic migration, or manual setup).
+        """
+        from sqlalchemy import text  # noqa: PLC0415
+        from uuid_utils import uuid7  # noqa: PLC0415
+
+        if self._session_factory is None:
+            return
+
+        role_code = self._config.default_role_code
+        plan_code = self._config.default_plan_code
+
+        # Role names default to a title-cased version of the code; "admin" is
+        # always seeded so an administrator account can be promoted later.
+        roles_to_seed = {
+            "admin": "Administrator",
+            role_code: role_code.replace("_", " ").title(),
+        }
+        plans_to_seed = {
+            plan_code: f"{plan_code.replace('_', ' ').title()} Plan",
+        }
+
+        async with self._session_factory() as session:
+            for code, name in roles_to_seed.items():
+                await session.execute(
+                    text(
+                        "INSERT INTO roles (id, code, name) "
+                        "VALUES (:id, :code, :name) "
+                        "ON CONFLICT (code) DO NOTHING"
+                    ),
+                    {"id": str(uuid7()), "code": code, "name": name},
+                )
+            for code, name in plans_to_seed.items():
+                await session.execute(
+                    text(
+                        "INSERT INTO plans (id, code, name) "
+                        "VALUES (:id, :code, :name) "
+                        "ON CONFLICT (code) DO NOTHING"
+                    ),
+                    {"id": str(uuid7()), "code": code, "name": name},
+                )
+            await session.commit()
+
+        logger.info(
+            "seeded_required_defaults",
+            roles=list(roles_to_seed.keys()),
+            plans=list(plans_to_seed.keys()),
+        )
 
     async def shutdown(self) -> None:
         """
