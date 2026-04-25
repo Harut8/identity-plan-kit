@@ -66,11 +66,20 @@ def get_alembic_config() -> "Config":
     """Get Alembic config from installed package."""
     from alembic.config import Config  # noqa: PLC0415
 
-    # Find alembic.ini in the installed package
     import identity_plan_kit  # noqa: PLC0415
 
-    package_dir = Path(identity_plan_kit.__file__).parent.parent.parent
+    # Wheel install: alembic.ini and alembic/ are shipped inside the package
+    # (see [tool.hatch.build.targets.wheel.force-include] in pyproject.toml).
+    # Editable install: they live at the repo root, three levels up from
+    # __init__.py (identity_plan_kit/ -> src/ -> repo/).
+    package_dir = Path(identity_plan_kit.__file__).parent
     alembic_ini = package_dir / "alembic.ini"
+    alembic_dir = package_dir / "alembic"
+
+    if not alembic_ini.exists():
+        repo_root = package_dir.parent.parent
+        alembic_ini = repo_root / "alembic.ini"
+        alembic_dir = repo_root / "alembic"
 
     if not alembic_ini.exists():
         console.print(
@@ -81,9 +90,6 @@ def get_alembic_config() -> "Config":
         raise typer.Exit(1)
 
     config = Config(str(alembic_ini))
-
-    # Set script location to installed package
-    alembic_dir = package_dir / "alembic"
     config.set_main_option("script_location", str(alembic_dir))
 
     # Get database URL from environment or fail

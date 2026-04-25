@@ -87,6 +87,18 @@ def get_package_dir() -> Path:
     return Path(__file__).parent
 
 
+def _resolve_alembic_root() -> Path:
+    """Locate IPK's alembic root, handling both wheel and editable installs.
+
+    Wheel install: alembic ships inside the package.
+    Editable install: alembic lives at the repo root (three levels up).
+    """
+    package_dir = get_package_dir()
+    if (package_dir / "alembic.ini").exists():
+        return package_dir
+    return package_dir.parent.parent
+
+
 def get_alembic_migrations_dir() -> Path:
     """
     Get the path to IPK's Alembic migrations directory.
@@ -97,7 +109,7 @@ def get_alembic_migrations_dir() -> Path:
     Returns:
         Path to the alembic/versions directory
     """
-    return get_package_dir().parent.parent / "alembic" / "versions"
+    return _resolve_alembic_root() / "alembic" / "versions"
 
 
 def get_alembic_ini_path() -> Path:
@@ -107,7 +119,7 @@ def get_alembic_ini_path() -> Path:
     Returns:
         Path to alembic.ini
     """
-    return get_package_dir().parent.parent / "alembic.ini"
+    return _resolve_alembic_root() / "alembic.ini"
 
 
 def import_all_models() -> list[type]:
