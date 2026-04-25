@@ -60,7 +60,7 @@ Every feature must follow this distribution:
 def test_event_cannot_be_archived_twice():
     event = Event(name="Test")
     event.archive()
-    with pytest.raises(DomainError):
+    with pytest.raises(BaseError):
         event.archive()
 ```
 

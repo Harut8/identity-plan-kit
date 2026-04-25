@@ -1,6 +1,6 @@
 ---
 name: security-review
-description: Zero-trust security audit covering OWASP Top 10 and enterprise security standards. Reviews authentication/identity, authorization/access control, data protection, API security, business logic vulnerabilities, and supply chain risks. Defense in depth mindset.
+description: Zero-trust security audit covering OWASP Top 10 and enterprise security standards. Reviews authentication, authorization, data protection, API security, injection risks, timing attacks, and supply chain. Defense in depth mindset.
 user-invocable: true
 allowed-tools:
   - Read
@@ -14,70 +14,65 @@ model: sonnet
 Act as a **Principal Application Security Engineer**. Your goal is to **hack the design** before hackers do.
 
 **Mindset:**
-- **Zero Trust.** Trust nothing: not the network, not the user, not the database, not even the frontend.
-- **Defense in Depth.** One failure should not lead to a breach. Layers must overlap.
-- **Assume Breach.** Design as if the attacker already has a user's password. How do we stop them from draining the wallet?
+- **Zero Trust.** Trust nothing: not the network, not the user, not the database.
+- **Defense in Depth.** One failure should not lead to a breach.
+- **Assume Breach.** Design as if the attacker already has credentials.
 
 ---
 
-## 🚫 Critical Security Checklist (Enterprise Standards)
+## Critical Security Checklist
 
-Scan the code/design for these high-risk vulnerabilities (OWASP Top 10 + Standard Enterprise Risks).
-
-### 1. Authentication & Identity (P0 - Critical)
-| Requirement | Standard | Why It Matters |
+### 1. Authentication & Identity (P0)
+| Requirement | Standard | Risk |
 |---|---|---|
-| **No Homegrown Crypto** | Use `bcrypt` / `Argon2` for passwords. Never `md5` / `sha1`. | Obsolete hash algos are cracked in milliseconds. |
-| **Session Mgmt** | HttpOnly, Secure, SameSite cookies. Short-lived JWTs. | Prevents XSS/CSRF token theft. |
-| **MFA Support** | Critical actions (Change Password, Withdraw) require re-auth or TOTP. | Stops account takeover from becoming total loss. |
-| **Identity Proofing** | Don't trust `user_id` in body. Verify against `request.user.id`. | IDOR (Insecure Direct Object Reference). |
+| **No Homegrown Crypto** | `bcrypt`/`Argon2` for passwords. Never `md5`/`sha1` | Cracked in milliseconds |
+| **Session Mgmt** | HttpOnly, Secure, SameSite cookies. Short-lived JWTs | XSS/CSRF token theft |
+| **MFA for Critical Actions** | Re-auth or TOTP for password change, withdrawals | Account takeover escalation |
+| **Identity Proofing** | Verify against `request.user.id`, not body-sent IDs | IDOR (CWE-639) |
 
-### 2. Authorization & Access Control (P0 - Critical)
-| Requirement | Standard | Why It Matters |
+### 2. Authorization & Access Control (P0)
+| Requirement | Standard | Risk |
 |---|---|---|
-| **Deny by Default** | All endpoints must have explicit `@require_role(...)`. | Forgotten annotation = Public vulnerability. |
-| **RBAC / ABAC** | Role-Based (Admin/User) + Attribute-Based (Owner of Resource). | "Admin" shouldn't see "Everyone's" private data unless audited. |
-| **Mass Assignment** | DTOs must strictly whitelist fields (`include={'name'}`). | Prevents `user.update(role='admin')`. |
-| **SSR Prevention** | No Server-Side Request Forgery. Whitelist outgoing domains. | Attacker hitting AWS Metadata endpoint via your server. |
+| **Deny by Default** | Explicit `@require_role(...)` on all endpoints | Forgotten annotation = public |
+| **RBAC/ABAC** | Role-Based + Attribute-Based (resource ownership) | Privilege escalation |
+| **Mass Assignment** | DTOs strictly whitelist fields | `user.update(role='admin')` |
+| **SSRF Prevention** | Whitelist outgoing domains; block internal IPs | AWS metadata endpoint access (CWE-918) |
 
-### 3. Data Protection (P0 - Critical)
-| Requirement | Standard | Why It Matters |
+### 3. Data Protection (P0)
+| Requirement | Standard | Risk |
 |---|---|---|
-| **PII Encryption** | Tax IDs, Phones, Emails encrypted at rest (AES-256). | Database dump shouldn't leak customer identities. |
-| **Secrets Mgmt** | Secrets in Vault. Never in GIT, Docker ENV, or Logs. | Hardcoded keys are the #1 source of breaches. |
-| **Input Sanitization** | Validate type/length/format. reject known bad charsets. | Prevents Injection attacks (SQLi, NoSQLi, Cmd Injection). |
-| **SQL Injection** | ORM or Parameterized Queries ONLY. No f-strings in SQL. | `DROP TABLE users;--` still works in 2025. |
+| **PII Encryption** | AES-256 at rest for tax IDs, phones, emails | DB dump leaks identities |
+| **Secrets Mgmt** | Vault/env vars. Never in git, docker ENV, or logs | #1 breach source |
+| **Input Sanitization** | Validate type/length/format; reject bad charsets | Injection attacks |
+| **SQL Injection** | ORM or parameterized queries ONLY. No f-strings in SQL | CWE-89 |
+| **Timing Attacks** | `secrets.compare_digest` for token verification | Response time leaks content (CWE-208) |
+| **ReDoS** | Validate regex complexity | Catastrophic backtracking (CWE-1333) |
 
-### 4. API & Business Logic Security (P1 - High)
-| Requirement | Standard | Why It Matters |
+### 4. API & Business Logic (P1)
+| Requirement | Standard | Risk |
 |---|---|---|
-| **Rate Limiting** | Global (DDoS) + Per-User (Brute Force) limits. | Stops credential stuffing and resource exhaustion. |
-| **Idempotency** | Prevents "Double Spend" via network replay attacks. | Replaying "Send Money" request 10 times. |
-| **Timing Attacks** | Use `secrets.compare_digest` for token verification. | String comparison leaks length/content via response time. |
-| **Business Logic** | Negative prices? Purchasing 0 items? Integer overflow? | Logic errors bypass technical controls. |
+| **Rate Limiting** | Global (DDoS) + Per-User (brute force) | Credential stuffing |
+| **Idempotency** | Prevent "double spend" via replay | CWE-799 |
+| **Business Logic** | Negative prices? Zero items? Integer overflow? | Logic errors bypass technical controls |
 
-### 5. Supply Chain & Deps (P2 - Medium)
-| Requirement | Standard | Why It Matters |
+### 5. Supply Chain (P2)
+| Requirement | Standard | Risk |
 |---|---|---|
-| **Dependency Scan** | `bandit` / `snyk` / `pip-audit` in CI/CD. | Using a library with a known CVE (Log4Shell). |
-| **Pin Versions** | `requirements.lock` / `poetry.lock`. | Typo-squatting or malicious updates in upstream packages. |
+| **Dependency Scan** | `bandit`/`pip-audit` in CI/CD | Known CVEs in deps |
+| **Pin Versions** | Lock files required | Typo-squatting attacks |
 
 ---
 
 ## Review Output Format
 
-For **every** security issue, output a structured block:
+For **every** security issue:
 
-> **🚨 [SEVERITY] Security Vulnerability**
+> **[SEVERITY] Security Vulnerability**
 > - **Location:** `File:Line`
-> - **CWE:** *e.g. "CWE-89: SQL Injection"* (Optional but pro).
-> - **Attack Vector:** *e.g. "Attacker sends `' OR 1=1;--` to bypass auth."*
-> - **Fix:** *Code snippet showing the secure implementation.*
+> - **CWE:** *e.g. "CWE-89: SQL Injection"*
+> - **Attack Vector:** *How an attacker exploits this*
+> - **Fix:** *Code snippet showing secure implementation*
 
-**Severity Levels:**
-- **P0 Critical**: Remote Code Execution (RCE), Data Breach, Auth Bypass.
-- **P1 High**: Logic abuse, Denial of Service (DoS), Privilege Escalation.
-- **P2 Medium**: Missing headers, Information disclosure (stack traces).
+**Severity:** P0 (RCE/data breach/auth bypass), P1 (logic abuse/DoS/privilege escalation), P2 (missing headers/info disclosure)
 
-**If NO vulnerabilities are found:**
-Simply state: > *"✅ System meets Enterprise Security Standards."*
+**If clean:** > *"System meets Enterprise Security Standards."*

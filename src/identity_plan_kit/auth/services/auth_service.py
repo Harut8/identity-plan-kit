@@ -31,6 +31,7 @@ from identity_plan_kit.shared.audit import (
     audit_user_registered,
 )
 from identity_plan_kit.shared.constants import (
+    UNSET,
     USER_DISPLAY_NAME_MAX_LENGTH,
     USER_METADATA_MAX_KEYS,
     USER_METADATA_MAX_SIZE_BYTES,
@@ -687,8 +688,8 @@ class AuthService:
         self,
         user_id: UUID,
         display_name: str | None = None,
-        picture_url: str | None = ...,  # Use ... as sentinel
-        metadata: dict | None = ...,  # Use ... as sentinel
+        picture_url: str | None | object = UNSET,
+        metadata: dict | None | object = UNSET,
     ) -> User:
         """
         Update user profile (display_name, picture_url, metadata).
@@ -709,8 +710,7 @@ class AuthService:
             UserNotFoundError: If user doesn't exist
             MetadataValidationError: If metadata fails validation
         """
-        # Validate metadata if provided (not sentinel and not None/clear)
-        if metadata is not ... and metadata is not None:
+        if metadata is not UNSET and metadata is not None:
             self._validate_metadata(metadata)
 
         async with self._create_uow() as uow:

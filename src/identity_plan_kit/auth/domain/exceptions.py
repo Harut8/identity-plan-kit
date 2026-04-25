@@ -4,6 +4,7 @@ from identity_plan_kit.shared.exceptions import (
     AuthenticationError,
     AuthorizationError,
     NotFoundError,
+    ValidationError,
 )
 
 
@@ -98,7 +99,7 @@ class ProviderNotConfiguredError(OAuthError):
         )
 
 
-class PasswordValidationError(AuthError):
+class PasswordValidationError(ValidationError):
     """Password does not meet security requirements."""
 
     code = "PASSWORD_VALIDATION_FAILED"
@@ -108,7 +109,7 @@ class PasswordValidationError(AuthError):
         super().__init__(message=message)
 
 
-class MetadataValidationError(AuthError):
+class MetadataValidationError(ValidationError):
     """Metadata does not meet validation requirements."""
 
     code = "METADATA_VALIDATION_FAILED"

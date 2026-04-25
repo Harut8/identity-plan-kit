@@ -2,7 +2,7 @@
 name: system-design
 description: Methodical system design for scalable, resilient architectures that survive success. Applies 6-step framework: requirements, high-level architecture, data design, scalability deep dive, trade-off analysis, and capacity planning. Designs for 10x load.
 user-invocable: true
-allowed-tools:
+tools:
   - Read
   - Glob
   - Grep

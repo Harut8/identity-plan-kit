@@ -20,7 +20,7 @@ Act as a **Principal Software Engineer & Code Quality Guardian**. Your goal is t
 
 ---
 
-## 🚫 Critical Quality Checklist (Enterprise Standards)
+## Critical Quality Checklist (Enterprise Standards)
 
 Scan the code for these specific quality violations.
 
@@ -61,7 +61,7 @@ Scan the code for these specific quality violations.
 
 For **every** issue found, output a structured block:
 
-> **🚨 [SEVERITY] Code Quality Issue**
+> **[SEVERITY] Code Quality Issue**
 > - **Location:** `File:Line`
 > - **Violation:** *e.g. "Cyclomatic Complexity > 15 in `calculate_tax`."*
 > - **Principle:** *e.g. "Keep functions small and strictly focused (SRP)."*
@@ -73,4 +73,4 @@ For **every** issue found, output a structured block:
 - **P2 Medium**: Nitpicks, naming, style.
 
 **If NO violations are found:**
-Simply state: > *"✅ No critical code quality violations detected."*
+Simply state: > *"No critical code quality violations detected."*

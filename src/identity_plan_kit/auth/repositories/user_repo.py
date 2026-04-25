@@ -14,6 +14,7 @@ from identity_plan_kit.auth.domain.entities import User
 from identity_plan_kit.auth.models.user import UserModel
 from identity_plan_kit.auth.models.user_provider import UserProviderModel
 from identity_plan_kit.shared.audit import mask_email
+from identity_plan_kit.shared.constants import UNSET
 from identity_plan_kit.shared.logging import get_logger
 
 if TYPE_CHECKING:
@@ -25,8 +26,7 @@ logger = get_logger(__name__)
 M = TypeVar("M", bound=UserModel)  # Model type
 E = TypeVar("E", bound=User)  # Entity type
 
-# Sentinel value for distinguishing "not provided" from None
-_UNSET = object()
+_UNSET = UNSET
 
 
 class UserRepository(Generic[M, E]):

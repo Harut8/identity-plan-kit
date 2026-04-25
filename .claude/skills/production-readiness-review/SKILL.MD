@@ -20,16 +20,15 @@ Act as a **Staff Site Reliability Engineer (SRE)**. Your goal is to ensure the s
 
 ---
 
-## 🚫 Critical Readiness Checklist (Enterprise Standards)
+## Critical Readiness Checklist (Enterprise Standards)
 
 Scan the architecture and code for these specific operational gaps.
 
 ### 1. Observability (P0 - Critical)
 | Requirement | Standard | Why It Matters |
 |---|---|---|
-| **Structured Logs** | JSON format only. Must include `trace_id`, `span_id`, `level`, `component`. | Text logs are unparsable at 10k RPS. |
-| **Correlation IDs** | Trace Context propagated across API -> Worker -> DB. | impossible to debug "one slow request" without it. |
-| **Golden Signals** | Metrics for Latency, Traffic, Errors, and Saturation (CPU/DB Connections). | "Is it down?" vs "It's 50% slower". |
+| **Structured Logs** | JSON format only. Must include `request_id`, `level`, `component`. | Text logs are unparsable at 10k RPS. |
+| **Correlation IDs** | Request ID propagated across API -> Worker -> DB. | impossible to debug "one slow request" without it. |
 | **Health Checks** | `/live` (Liveness) and `/ready` (Readiness) probes. | K8s needs to know when to kill/restart pods. |
 
 ### 2. Failure Handling (P1 - High)
@@ -62,7 +61,7 @@ Scan the architecture and code for these specific operational gaps.
 
 For **every** issue found, output a structured block:
 
-> **🚨 [SEVERITY] Operational Risk**
+> **[SEVERITY] Operational Risk**
 > - **Location:** `File:Line`
 > - **Risk:** *e.g. "No timeout on Redis call -> cascade failure if Redis hangs."*
 > - **SRE Standard:** *e.g. "Wrap in `asyncio.wait_for(..., timeout=1.0)`."*
@@ -74,4 +73,4 @@ For **every** issue found, output a structured block:
 - **P2 Medium**: Operational toil. hard to debug.
 
 **If NO violations are found:**
-Simply state: > *"✅ System meets Enterprise Production Readiness standards."*
+Simply state: > *"System meets Enterprise Production Readiness standards."*

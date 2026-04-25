@@ -135,6 +135,14 @@ DEFAULT_TOKEN_REFRESH_IDEMPOTENCY_TTL_SECONDS = 10
 DEFAULT_QUOTA_IDEMPOTENCY_TTL_SECONDS = 60
 
 # =============================================================================
+# SENTINEL VALUES
+# =============================================================================
+
+# Sentinel for distinguishing "not provided" from None in partial updates.
+# Use this instead of Ellipsis (...) to avoid type confusion in SQL queries.
+UNSET = object()
+
+# =============================================================================
 # ERROR FORMATTING
 # =============================================================================
 

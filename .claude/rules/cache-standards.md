@@ -1,44 +1,38 @@
+---
+paths:
+  - "src/identity_plan_kit/**/*.py"
+---
+
 # Cache Standards
 
 ## Key Convention
-```
-{feature}:{entity}:{identifier}
-```
-Examples: `user:preferences:{user_id}`, `shared:movie:{token}`
 
-## Secure Keys
-Use `generate_secure_key()` for user-generated content to prevent enumeration:
+`{feature}:{entity}:{identifier}` (e.g., `auth:user:{user_id}`, `plans:user_plan:{user_id}`)
 
-```python
-# Simple key - UUIDs, known tokens
-key = f"user:profile:{user_id}"
+Use simple key formatting with UUIDs: `f"auth:user:{user_id}"`
 
-# Secure key - user input, search queries, share tokens
-key = cache.generate_secure_key("search", query)  # Hashed
-key = cache.generate_secure_key("shared", share_token)  # Hashed
-# Store cache keys under constants folder for each feature
-```
+## Architecture
 
-## TTL Settings
-All TTLs in `settings.py`, never hardcode:
+Each feature defines its own abstract cache with Redis and InMemory implementations:
+- `AbstractPermissionCache` / `InMemoryPermissionCache` / `RedisPermissionCache`
+- `AbstractPlanCache` / `InMemoryPlanCache` / `RedisPlanCache`
+- `AbstractAuthCache` / `InMemoryAuthCache` / `RedisAuthCache`
 
-```python
-ttl = SETTINGS.FEATURE.ENTITY_CACHE_TTL
-Use is_timestamp_stale() helper function
-```
+## TTLs
 
-## Feature Settings Standards
+All from `IdentityPlanKitConfig`, never hardcode.
 
-- Each feature has its own settings class: `FeatureSettings(CustomSettings)`
-- Field aliases: `{FEATURE}_{FIELD_NAME}` (e.g., `USER_RATE_LIMIT_READ`)
-- All cache TTLs in **seconds** (never minutes)
-- Never hardcode rate limits - use `SETTINGS.FEATURE.RATE_LIMIT_*`
-- Group settings by: rate limits, cache TTLs, limits/constraints
+## Invalidation Ordering (Two-Layer)
 
-| Feature | Settings Class |
-| ------- | -------------- |
-| User | `SETTINGS.USER` |
-| Movie | `SETTINGS.MOVIE` |
-| Config | `SETTINGS.CONFIG` |
-| System | `SETTINGS.SYSTEM` |
-| TagExtraction | `SETTINGS.TAG_EXTRACTION` |
+1. Mark DB staleness IN-TRANSACTION (inside `async with UoW`)
+2. Invalidate Redis/InMemory cache AFTER commit (outside `async with UoW`)
+3. Best-effort cache writes — wrap in try/except, log failures
+4. InMemory caches use LRU eviction with bounded max entries
+
+## In-Memory Cache Pattern
+
+Use `OrderedDict` with max size for LRU eviction. Protect writes with `asyncio.Lock` (`_write_lock`).
+
+## Redis Cache Pattern
+
+Redis caches include built-in circuit breaker logic (`CacheCircuitState`) to handle Redis failures gracefully — fall through to DB on circuit open.

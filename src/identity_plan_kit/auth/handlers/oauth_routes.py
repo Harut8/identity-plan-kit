@@ -24,6 +24,7 @@ from identity_plan_kit.auth.dto.responses import (
     UserResponse,
 )
 from identity_plan_kit.config import IdentityPlanKitConfig
+from identity_plan_kit.shared.constants import UNSET
 from identity_plan_kit.shared.http_utils import get_client_ip, get_user_agent
 from identity_plan_kit.shared.logging import get_logger
 from identity_plan_kit.shared.rate_limiter import get_rate_limiter
@@ -418,17 +419,13 @@ def create_auth_router(config: IdentityPlanKitConfig) -> APIRouter:  # noqa: PLR
         kit = request.app.state.identity_plan_kit
         auth_service = kit.auth_service
 
-        # Handle picture_url: empty string means clear, None means don't update
-        # Use ellipsis (...) as sentinel to indicate "not provided"
-        picture_url_arg = ...  # type: ignore[assignment]
+        picture_url_arg: str | None | object = UNSET
         if body.picture_url is not None:
-            # Empty string means clear the picture
             picture_url_arg = body.picture_url if body.picture_url else None
 
-        # Handle metadata: use model_fields_set to distinguish "not provided" from explicit null
-        metadata_arg = ...  # type: ignore[assignment]
+        metadata_arg: dict | None | object = UNSET
         if has_metadata:
-            metadata_arg = body.metadata  # None means clear, dict means merge
+            metadata_arg = body.metadata
 
         updated_user = await auth_service.update_profile(
             user_id=user.id,

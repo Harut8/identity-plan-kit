@@ -1,51 +1,46 @@
+---
+paths:
+  - "src/identity_plan_kit/**/*.py"
+---
+
 # Database Patterns
 
-## Avoiding N+1
+## Concurrency
 
-```python
-# BAD
-for user in users:
-    user.movies = await get_movies(user.id)  # N queries
+**Pessimistic Locking (Primary Strategy):**
+- `SELECT FOR UPDATE` for read-modify-write — acquires row-level lock until commit/rollback
+- Only in concrete repos where race conditions are real (e.g., `get_for_update()`)
 
-# GOOD - Eager loading
-stmt = select(UserModel).options(selectinload(UserModel.movies))
+**Atomic get_or_create:**
+- `INSERT ON CONFLICT DO NOTHING` then `SELECT FOR UPDATE` if conflict occurred
+- Prevents race conditions on insert
 
-# GOOD - Two-phase batch fetch (for search + eager load)
-# Phase 1: lightweight ID-only query
-ids = [await repo.search_id_by_title(t) for t in titles]
-# Phase 2: single batch fetch with eager loading
-entities = await repo.get_by_ids(ids)
-```
+**Count with Locking:**
+- `SELECT id FOR UPDATE` when enforcing limits (e.g., max preferences) — locks rows, minimizes data transfer
+
+## Resilience
+
+| Pattern | Where | How |
+|---------|-------|-----|
+| Rate Limiting | Handlers | slowapi `@limiter.limit()` with config-driven limits |
+| Circuit Breaker | Redis caches | `CircuitBreaker` class from `shared/circuit_breaker.py` |
+| Timeouts | DB statements | `database_statement_timeout_ms` in config (default 30s) |
+| Graceful Shutdown | App lifecycle | `shutdown_grace_period_seconds` in config |
+
+**Circuit Breaker:**
+- Single `CircuitBreaker` class with states: `CLOSED`, `OPEN`, `HALF_OPEN`
+- Built-in circuit breaker logic in cache implementations for Redis failure tolerance
+- On circuit open, cache misses fall through to DB (no errors surfaced)
+
+## N+1 Prevention
+
+- **Eager loading** via `selectinload` — preferred for one-to-many (avoids cartesian product)
+- **`lazy="noload"` on all relationships** — prevents accidental lazy loading; always use explicit `selectinload`
+- Define load options per query (full/summary/minimal)
 
 ## Model Conversion
 
-```python
-class EntityModel(DbBaseModel):
-    def to_domain(self) -> Entity:
-        return Entity(id=self.id, name=self.name, ...)
-
-    @classmethod
-    def from_domain(cls, entity: Entity) -> "EntityModel":
-        return cls(id=entity.id, name=entity.name, ...)
-```
-
-**Note:** `upsert_one_core()` expects `dict[str, Any]`, not ORM model instances. Convert via:
-```python
-{c.key: getattr(model, c.key) for c in model.__table__.columns}
-```
-
-## Concurrency Patterns
-
-### Pessimistic Locking (Primary Strategy)
-```python
-# update_from_domain() uses SELECT FOR UPDATE to prevent lost updates
-# Acquires row-level lock that blocks other transactions until commit/rollback
-stmt = select(Model).where(...).with_for_update()
-```
-
-### Atomic get_or_create
-```python
-# Prevents race conditions on insert
-INSERT ... ON CONFLICT DO NOTHING
-# Then SELECT FOR UPDATE if conflict occurred
-```
+Repositories use `BaseRepository[M, E]` generic with:
+- `_to_entity(model)` — convert ORM model to domain entity
+- `_create_model(**kwargs)` — create ORM model from kwargs
+- `_extract_model_fields(model)` — extract field dict from model

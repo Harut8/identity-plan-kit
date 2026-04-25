@@ -1,84 +1,43 @@
-# Error Handling Standards
+---
+paths:
+  - "src/identity_plan_kit/**/*.py"
+---
 
-## Layer Responsibilities
+# Error Handling
 
-| Layer | Returns None? | Raises NotFoundError? | Business Logic? |
-| ----- | ------------- | --------------------- | --------------- |
-| **Repository** | ✅ Yes | ❌ **NEVER** | ❌ No |
-| **Service** | ❌ No (raises instead) | ✅ **YES** | ✅ Yes |
-| **Handler** | ❌ No (lets service raise) | ❌ **NEVER** | ❌ No |
+## Error Chain
 
-## Repository
-
-**DO:**
-- Return `None` or empty results when data not found
-- Return `False` from delete/update when entity not found
-- Wrap `IntegrityError` as domain exceptions
-
-**DON'T:**
-- ❌ **NEVER raise `NotFoundError`** - this is business logic
-
-```python
-# ❌ WRONG
-async def update(self, entity: Entity) -> Entity:
-    result = await self.update_from_domain(entity)
-    if not result:
-        raise NotFoundError("Not found")  # ❌ WRONG
-    return result.to_domain()
-
-# ✅ CORRECT
-async def update(self, entity: Entity) -> Entity | None:
-    result = await self.update_from_domain(entity)
-    return result.to_domain() if result else None
+```
+Repository (returns None/False) -> Service (raises BaseError subclass) -> Handler (propagates) -> Global Error Handler (maps to HTTP)
 ```
 
-## Service
+- **Repository**: returns None or empty results when not found. Returns False from delete/update when entity missing. NEVER raises NotFoundError.
+- **Service**: checks repo results, raises NotFoundError with generic messages. Enforces business rules.
+- **Handler**: calls service, lets exceptions propagate. NEVER catches and re-raises.
+- **"Not found" is a business decision, not a data access concern.**
 
-**DO:**
-- Check repository results (None checks)
-- Raise `NotFoundError` for missing entities
-- Enforce business rules
+## Exception Hierarchy
 
-```python
-# ✅ CORRECT
-async def update_entity(self, entity_id: UUID) -> Entity:
-    async with EntityUnitOfWork(...) as uow:
-        entity = await uow.repo.get_by_id(entity_id)
-        if not entity:
-            raise NotFoundError(f"Entity {entity_id} not found")
+All exceptions inherit from `BaseError` (in `shared/exceptions.py`):
 
-        result = await uow.repo.update(entity)
-        if not result:
-            raise NotFoundError(f"Entity {entity_id} not found")
+| Exception | HTTP Status | Use When |
+|-----------|-------------|----------|
+| `NotFoundError` | 404 | Entity not found by ID |
+| `ValidationError` | 422 | Business rule violation |
+| `AuthenticationError` | 401 | Invalid credentials, expired token |
+| `AuthorizationError` | 403 | Insufficient permissions |
+| `ConflictError` | 409 | Duplicate, collision, constraint violation |
+| `RateLimitError` | 429 | Rate limit exceeded |
+| `BaseError` | 500 (fallback) | Unmatched error — treat as bug |
 
-        return result
-```
+Additional specialized exceptions:
+- `AccountLockedError` (in `shared/lockout.py`)
+- `CircuitBreakerError` (in `shared/circuit_breaker.py`)
 
-## Handler
+## Rules
 
-**DO:**
-- Call service methods
-- Let exceptions propagate
-
-**DON'T:**
-- ❌ **NEVER check for None and raise NotFoundError**
-
-```python
-# ❌ WRONG
-async def get_entity(entity_id: UUID):
-    entity = await service.get_entity(entity_id)
-    if not entity:  # ❌ WRONG
-        raise NotFoundError("Not found")
-    return ResponseModel.ok(data=entity_to_dto(entity))
-
-# ✅ CORRECT
-async def get_entity(entity_id: UUID):
-    entity = await service.get_entity(entity_id)  # Service raises if not found
-    return ResponseModel.ok(data=entity_to_dto(entity))
-```
-
-## Golden Rule
-
-**"Not found" is a business decision, not a data access concern.**
-
-Services decide what's an error. Repositories just report what exists.
+- Always inherit from `BaseError` or its subclasses — never bare `Exception`
+- Never inherit from HTTP exceptions — leaks HTTP into domain
+- Never include UUIDs in exception message strings — keep as attributes only
+- Never `str(exc)` to client — use generic messages, log details internally
+- Generic 500 messages — error handler must not leak internal details (CWE-209)
