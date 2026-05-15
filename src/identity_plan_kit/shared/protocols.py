@@ -13,7 +13,6 @@ from datetime import date, datetime
 from typing import Any, Protocol, runtime_checkable
 from uuid import UUID
 
-
 # =============================================================================
 # Model Protocols (SQLAlchemy models)
 # =============================================================================

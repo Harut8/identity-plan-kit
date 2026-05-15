@@ -34,6 +34,7 @@ REDIS_RETRY_BASE_DELAY = 0.5  # seconds
 REDIS_CIRCUIT_FAILURE_THRESHOLD = 5
 REDIS_CIRCUIT_RECOVERY_TIMEOUT = 30.0  # seconds
 REDIS_CIRCUIT_HALF_OPEN_MAX_CALLS = 2
+REDIS_CIRCUIT_SUCCESS_THRESHOLD = 2  # Successes in HALF_OPEN before closing
 
 # =============================================================================
 # STATE STORE CONFIGURATION
@@ -112,11 +113,11 @@ DEFAULT_CONNECTION_RETRY_MAX_WAIT = 10.0  # seconds
 # Default maximum failed attempts before lockout
 DEFAULT_LOCKOUT_MAX_ATTEMPTS = 5
 
-# Default lockout duration in minutes
-DEFAULT_LOCKOUT_DURATION_MINUTES = 15
+# Default lockout duration in seconds (15 minutes)
+DEFAULT_LOCKOUT_DURATION_SECONDS = 900
 
-# Default attempt tracking window in minutes
-DEFAULT_LOCKOUT_WINDOW_MINUTES = 15
+# Default attempt tracking window in seconds (15 minutes)
+DEFAULT_LOCKOUT_WINDOW_SECONDS = 900
 
 # =============================================================================
 # TOKEN CONFIGURATION

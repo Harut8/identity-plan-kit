@@ -13,7 +13,7 @@ from identity_plan_kit.rbac.repositories.rbac_repo import RBACRepository
 from identity_plan_kit.shared.uow import BaseUnitOfWork
 
 if TYPE_CHECKING:
-    from identity_plan_kit.shared.registry import ExtensionConfig
+    from identity_plan_kit.registry import ExtensionConfig
 
 
 class AuthUnitOfWork(BaseUnitOfWork):

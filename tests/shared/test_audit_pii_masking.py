@@ -96,15 +96,24 @@ class TestMaskEmailFunction:
             # First char of local part preserved
             assert result.startswith("u***@")
 
-    def test_masking_disabled_returns_original(self):
-        """With masking disabled, original email is returned."""
+    def test_masking_disabled_returns_hash(self):
+        """With masking disabled, return a stable hash rather than plaintext.
+
+        Plaintext audit emails would let unauthenticated attackers pump
+        attacker-supplied addresses into the audit log on every failed
+        login probe. The hash preserves correlation without leaking PII.
+        """
         with patch.dict(os.environ, {"IPK_MASK_PII_IN_AUDIT_LOGS": "false"}):
             import importlib
             from identity_plan_kit.shared import audit
             importlib.reload(audit)
 
             result = audit.mask_email("user@example.com")
-            assert result == "user@example.com"
+            assert result is not None
+            assert result.startswith("[hash:")
+            assert "user@example.com" not in result
+            # Same input yields same hash so audit correlation still works.
+            assert result == audit.mask_email("user@example.com")
 
     def test_invalid_email_returns_hash(self):
         """Invalid email format returns hash prefix."""
@@ -280,13 +289,13 @@ class TestAuditConvenienceFunctions:
                 email="locked@example.com",
                 ip_address="1.2.3.4",
                 failed_attempts=5,
-                lock_duration_minutes=15,
+                lock_duration_seconds=900,
             )
 
         assert len(logged_events) == 1
         event_dict = logged_events[0].to_dict()
         assert event_dict["details"]["failed_attempts"] == 5
-        assert event_dict["details"]["lock_duration_minutes"] == 15
+        assert event_dict["details"]["lock_duration_seconds"] == 900
 
 
 class TestAuditActions:

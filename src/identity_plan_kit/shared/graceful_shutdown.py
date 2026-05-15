@@ -77,6 +77,11 @@ class ShutdownState:
                 self.degradation_reason = None
                 logger.info("service_recovered")
 
+    async def set_mode(self, mode: ServiceMode) -> None:
+        """Atomically set the service mode under the state lock."""
+        async with self._lock:
+            self.mode = mode
+
     def get_status(self) -> dict[str, Any]:
         """Get current status for health checks."""
         return {
@@ -89,12 +94,18 @@ class ShutdownState:
         }
 
 
-# Global shutdown state
-_shutdown_state = ShutdownState()
+# Global shutdown state — lazily constructed so the asyncio.Lock inside is
+# created in a context that has a running event loop, avoiding the Python
+# 3.10+ DeprecationWarning that fires when asyncio.Lock() is instantiated
+# at module import time.
+_shutdown_state: ShutdownState | None = None
 
 
 def get_shutdown_state() -> ShutdownState:
     """Get the global shutdown state."""
+    global _shutdown_state  # noqa: PLW0603
+    if _shutdown_state is None:
+        _shutdown_state = ShutdownState()
     return _shutdown_state
 
 
@@ -237,8 +248,9 @@ async def graceful_shutdown_context(
                     error=str(e),
                 )
 
-        # Update state to shutdown
-        state.mode = ServiceMode.SHUTDOWN
+        # Update state to shutdown atomically under the state lock so the
+        # middleware never observes a torn read.
+        await state.set_mode(ServiceMode.SHUTDOWN)
         logger.info("graceful_shutdown_complete")
 
 
@@ -308,11 +320,14 @@ class DegradedModeManager:
     def should_skip_feature(self, feature: str) -> bool:
         """Check if a feature should be skipped due to degradation."""
         required_deps = self._feature_dependencies.get(feature, set())
-        return bool(required_deps & self._unhealthy_dependencies)
+        # Snapshot under no-op iteration to avoid "set changed size during
+        # iteration" races with concurrent mark_dependency_(un)healthy calls.
+        unhealthy_snapshot = frozenset(self._unhealthy_dependencies)
+        return bool(required_deps & unhealthy_snapshot)
 
     def get_unhealthy_dependencies(self) -> set[str]:
         """Get set of currently unhealthy dependencies."""
-        return self._unhealthy_dependencies.copy()
+        return set(self._unhealthy_dependencies)
 
 
 # Global degradation manager

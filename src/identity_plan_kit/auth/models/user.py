@@ -35,6 +35,7 @@ class UserModel(BaseModel):
     role_id: Mapped[UUID] = mapped_column(
         ForeignKey("roles.id"),
         nullable=False,
+        index=True,
     )
     # Password hash for optional password authentication (e.g., admin users).
     # Nullable because OAuth-only users don't have passwords.

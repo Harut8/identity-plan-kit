@@ -4,6 +4,7 @@ import hashlib
 import re
 import secrets
 from typing import Annotated
+from urllib.parse import urlparse
 
 from fastapi import APIRouter, Cookie, HTTPException, Query, Request, Response, status
 from fastapi.responses import RedirectResponse
@@ -33,9 +34,29 @@ from identity_plan_kit.shared.state_store import get_state_store
 
 logger = get_logger(__name__)
 
-# OAuth authorization code format validation
-# Codes are typically alphanumeric with some special characters, 20-200 chars
-OAUTH_CODE_PATTERN = re.compile(r"^[a-zA-Z0-9/_\-\.]{20,200}$")
+# OAuth authorization code format validation.
+# Real Google authorization codes are URL-safe base64 with padding and may contain
+# `=`, `+`, `/`, `_`, `-`. Length is not formally bounded by the spec; observed
+# values reach several hundred characters. We enforce a wide but bounded charset
+# and reject control characters / null bytes.
+OAUTH_CODE_PATTERN = re.compile(r"^[a-zA-Z0-9_\-./=+%]{10,512}$")
+
+# Standard OAuth 2.0 error codes (RFC 6749 §4.1.2.1) plus widely-used providers.
+# Anything outside this set is normalized to "unknown_error" before being shown.
+_KNOWN_OAUTH_ERRORS: frozenset[str] = frozenset(
+    {
+        "access_denied",
+        "invalid_request",
+        "invalid_scope",
+        "server_error",
+        "temporarily_unavailable",
+        "unauthorized_client",
+        "unsupported_response_type",
+        "interaction_required",
+        "login_required",
+        "consent_required",
+    }
+)
 
 
 def create_auth_router(config: IdentityPlanKitConfig) -> APIRouter:  # noqa: PLR0915
@@ -124,10 +145,12 @@ def create_auth_router(config: IdentityPlanKitConfig) -> APIRouter:  # noqa: PLR
     ) -> ResponseModel[TokenResponse] | RedirectResponse:
         """Handle Google OAuth callback."""
         if error:
+            # Log the raw provider value internally; never reflect it back to the
+            # client (XSS / phishing risk). The user-facing detail is generic.
             logger.warning("google_oauth_error", error=error)
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"OAuth error: {error}",
+                detail="Authentication was cancelled or failed. Please try again.",
             )
 
         # Validate authorization code format (defense in depth)
@@ -332,7 +355,7 @@ def create_auth_router(config: IdentityPlanKitConfig) -> APIRouter:  # noqa: PLR
         description="Get information about the authenticated user",
     )
     @rate_limiter.limit(config.rate_limit_profile)
-    async def get_me(request: Request, user: CurrentUser) -> ResponseModel[UserResponse]:
+    async def get_me(request: Request, user: CurrentUser) -> ResponseModel[UserResponse]:  # noqa: ARG001
         """Get current authenticated user."""
         return ResponseModel.ok(
             data=UserResponse(
@@ -456,28 +479,56 @@ def _validate_redirect_url(
     config: IdentityPlanKitConfig,
 ) -> str | None:
     """
-    Validate redirect URL against allowed prefixes to prevent open redirect attacks.
+    Validate redirect URL against the allowed list to prevent open redirect attacks.
 
-    Args:
-        redirect_url: The URL to validate
-        config: Configuration with allowed redirect URL prefixes
-
-    Returns:
-        The validated URL if allowed, None otherwise
+    Matches scheme + host + (optional path prefix) exactly. A naive `startswith`
+    check is bypassable: with allowlist `https://myapp.com`, an attacker can
+    use `https://myapp.com.evil.com/...` or `https://myapp.com@evil.com/...`.
     """
     if not config.oauth_allowed_redirect_urls:
-        # No allowed URLs configured - reject all redirects
         logger.warning(
             "oauth_redirect_url_rejected",
             reason="no_allowed_urls_configured",
-            redirect_url=redirect_url[:100],  # Truncate for logging
+            redirect_url=redirect_url[:100],
         )
         return None
 
-    # Check if the redirect URL starts with any allowed prefix
-    for allowed_prefix in config.oauth_allowed_redirect_urls:
-        if redirect_url.startswith(allowed_prefix):
-            return redirect_url
+    try:
+        parsed = urlparse(redirect_url)
+    except (ValueError, TypeError):
+        logger.warning(
+            "oauth_redirect_url_rejected",
+            reason="parse_failed",
+            redirect_url=redirect_url[:100],
+        )
+        return None
+
+    # Reject non-HTTP(S), missing host, or URLs carrying credentials in userinfo.
+    if parsed.scheme not in ("http", "https"):
+        logger.warning("oauth_redirect_url_rejected", reason="bad_scheme")
+        return None
+    if not parsed.netloc or parsed.username or parsed.password:
+        logger.warning("oauth_redirect_url_rejected", reason="bad_authority")
+        return None
+
+    for allowed in config.oauth_allowed_redirect_urls:
+        try:
+            allowed_parsed = urlparse(allowed)
+        except (ValueError, TypeError):
+            continue
+        if parsed.scheme != allowed_parsed.scheme:
+            continue
+        # Compare hosts case-insensitively; netloc may include a port.
+        if parsed.netloc.lower() != allowed_parsed.netloc.lower():
+            continue
+        # If the allowed entry has a non-empty path, require it as a prefix.
+        if (
+            allowed_parsed.path
+            and allowed_parsed.path != "/"
+            and not parsed.path.startswith(allowed_parsed.path)
+        ):
+            continue
+        return redirect_url
 
     logger.warning(
         "oauth_redirect_url_rejected",
@@ -494,7 +545,9 @@ def _set_auth_cookies(
     config: IdentityPlanKitConfig,
 ) -> None:
     """Set authentication cookies."""
-    # Access token cookie
+    # Access token cookie scoped to the API prefix so it isn't sent on every
+    # request to the host (e.g., static files, third-party SDKs on subdomains).
+    access_path = config.api_prefix or "/"
     response.set_cookie(
         key="access_token",
         value=access_token,
@@ -503,10 +556,10 @@ def _set_auth_cookies(
         secure=config.cookie_secure,
         samesite=config.cookie_samesite,
         domain=config.cookie_domain,
+        path=access_path,
     )
 
-    # Refresh token cookie (longer lived)
-    # Include api_prefix in path so browser sends cookie to correct endpoint
+    # Refresh token cookie scoped tighter — only sent to the refresh endpoint.
     refresh_path = f"{config.api_prefix}{config.auth_prefix}/refresh"
     response.set_cookie(
         key="refresh_token",
@@ -516,7 +569,7 @@ def _set_auth_cookies(
         secure=config.cookie_secure,
         samesite=config.cookie_samesite,
         domain=config.cookie_domain,
-        path=refresh_path,  # Only sent to refresh endpoint
+        path=refresh_path,
     )
 
 
@@ -524,12 +577,13 @@ def _clear_auth_cookies(
     response: Response,
     config: IdentityPlanKitConfig,
 ) -> None:
-    """Clear authentication cookies."""
+    """Clear authentication cookies — must match path used in _set_auth_cookies."""
+    access_path = config.api_prefix or "/"
     response.delete_cookie(
         key="access_token",
         domain=config.cookie_domain,
+        path=access_path,
     )
-    # Include api_prefix in path to match cookie path set during login
     refresh_path = f"{config.api_prefix}{config.auth_prefix}/refresh"
     response.delete_cookie(
         key="refresh_token",

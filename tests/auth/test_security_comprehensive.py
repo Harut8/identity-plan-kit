@@ -283,7 +283,7 @@ class TestTokenExpirationEnforcement:
         mock_uow = AsyncMock()
         mock_uow.__aenter__ = AsyncMock(return_value=mock_uow)
         mock_uow.__aexit__ = AsyncMock(return_value=None)
-        mock_uow.tokens.get_by_hash = AsyncMock(return_value=stored_token)
+        mock_uow.tokens.get_by_hash_any = AsyncMock(return_value=stored_token)
 
         mock_state_store = AsyncMock()
         mock_state_store.get = AsyncMock(return_value=None)
@@ -369,7 +369,7 @@ class TestUserDeactivationEnforcement:
         mock_uow = AsyncMock()
         mock_uow.__aenter__ = AsyncMock(return_value=mock_uow)
         mock_uow.__aexit__ = AsyncMock(return_value=None)
-        mock_uow.tokens.get_by_hash = AsyncMock(return_value=stored_token)
+        mock_uow.tokens.get_by_hash_any = AsyncMock(return_value=stored_token)
         mock_uow.users.get_by_id = AsyncMock(return_value=inactive_user)
 
         mock_state_store = AsyncMock()
@@ -514,7 +514,7 @@ class TestTokenTheftDetection:
         mock_uow = AsyncMock()
         mock_uow.__aenter__ = AsyncMock(return_value=mock_uow)
         mock_uow.__aexit__ = AsyncMock(return_value=None)
-        mock_uow.tokens.get_by_hash = AsyncMock(return_value=revoked_token)
+        mock_uow.tokens.get_by_hash_any = AsyncMock(return_value=revoked_token)
         mock_uow.tokens.revoke_all_for_user = AsyncMock()
         mock_uow.users.get_by_id = AsyncMock(return_value=active_user)
         mock_uow.users.deactivate = AsyncMock()

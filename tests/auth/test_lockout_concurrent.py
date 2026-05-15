@@ -45,8 +45,8 @@ class TestLockoutLostUpdateRace:
         """Config with high threshold to test counting without lockout."""
         return LockoutConfig(
             max_attempts=100,  # High to avoid lockout during test
-            lockout_duration_minutes=5,
-            attempt_window_minutes=10,
+            lockout_duration_seconds=300,
+            attempt_window_seconds=600,
             track_by_ip=False,  # Simplify by not tracking IP
         )
 
@@ -133,8 +133,8 @@ class TestConcurrentLockoutTrigger:
         """Config with low threshold to trigger lockout easily."""
         return LockoutConfig(
             max_attempts=5,
-            lockout_duration_minutes=5,
-            attempt_window_minutes=10,
+            lockout_duration_seconds=300,
+            attempt_window_seconds=600,
             track_by_ip=False,
         )
 
@@ -222,8 +222,8 @@ class TestConcurrentClearAndRecord:
         """Standard config."""
         return LockoutConfig(
             max_attempts=5,
-            lockout_duration_minutes=5,
-            attempt_window_minutes=10,
+            lockout_duration_seconds=300,
+            attempt_window_seconds=600,
             track_by_ip=False,
         )
 
@@ -305,8 +305,8 @@ class TestMultipleIdentifiersConcurrent:
         """Config with moderate threshold."""
         return LockoutConfig(
             max_attempts=3,
-            lockout_duration_minutes=5,
-            attempt_window_minutes=10,
+            lockout_duration_seconds=300,
+            attempt_window_seconds=600,
             track_by_ip=False,
         )
 
@@ -410,8 +410,8 @@ class TestRapidFireSingleUser:
         """
         config = LockoutConfig(
             max_attempts=10,
-            lockout_duration_minutes=5,
-            attempt_window_minutes=10,
+            lockout_duration_seconds=300,
+            attempt_window_seconds=600,
             track_by_ip=False,
         )
         manager = LockoutManager(store, config)

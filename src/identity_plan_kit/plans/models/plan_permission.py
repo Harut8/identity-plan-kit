@@ -8,15 +8,14 @@ from uuid import UUID
 from sqlalchemy import ForeignKey, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from identity_plan_kit.shared.database import Base
-from identity_plan_kit.shared.models import UUIDPrimaryKeyMixin
+from identity_plan_kit.shared.models import BaseModel
 
 if TYPE_CHECKING:
     from identity_plan_kit.plans.models.plan import PlanModel
     from identity_plan_kit.rbac.models.permission import PermissionModel
 
 
-class PlanPermissionModel(Base, UUIDPrimaryKeyMixin):
+class PlanPermissionModel(BaseModel):
     """
     Plan-Permission junction table.
 
@@ -38,11 +37,11 @@ class PlanPermissionModel(Base, UUIDPrimaryKeyMixin):
     )
 
     # Relationships
-    plan: Mapped["PlanModel"] = relationship(
+    plan: Mapped[PlanModel] = relationship(
         "PlanModel",
         back_populates="permissions",
     )
-    permission: Mapped["PermissionModel"] = relationship(
+    permission: Mapped[PermissionModel] = relationship(
         "PermissionModel",
         lazy="selectin",
     )

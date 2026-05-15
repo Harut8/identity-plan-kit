@@ -15,12 +15,21 @@ from identity_plan_kit.shared.constants import (
     REDIS_CIRCUIT_FAILURE_THRESHOLD,
     REDIS_CIRCUIT_HALF_OPEN_MAX_CALLS,
     REDIS_CIRCUIT_RECOVERY_TIMEOUT,
+    REDIS_CIRCUIT_SUCCESS_THRESHOLD,
     REDIS_RETRY_ATTEMPTS,
     REDIS_RETRY_BASE_DELAY,
     REDIS_SOCKET_CONNECT_TIMEOUT,
     REDIS_SOCKET_TIMEOUT,
     STATE_STORE_MAX_CONSECUTIVE_ERRORS,
     STATE_STORE_MAX_KEY_LENGTH,
+)
+from urllib.parse import urlparse
+
+from identity_plan_kit.shared.circuit_breaker import CircuitBreakerError
+from identity_plan_kit.shared.exceptions import (
+    BaseError,
+    StateStoreNotInitializedError,
+    ValidationError,
 )
 from identity_plan_kit.shared.logging import get_logger
 
@@ -40,15 +49,17 @@ class RedisCircuitState(Enum):
     OPEN = "open"
     HALF_OPEN = "half_open"
 
+
 # Key validation: alphanumeric, underscores, hyphens, colons, and dots only
 # Max length STATE_STORE_MAX_KEY_LENGTH chars to prevent memory issues
 _KEY_PATTERN = re.compile(rf"^[a-zA-Z0-9_\-:.]{{1,{STATE_STORE_MAX_KEY_LENGTH}}}$")
 
 
-class InvalidKeyError(ValueError):
+class InvalidKeyError(ValidationError):
     """Raised when a state store key is invalid."""
 
-    pass
+    code = "INVALID_KEY"
+    message = "Invalid state store key"
 
 
 def _validate_key(key: str) -> None:
@@ -75,6 +86,7 @@ def _validate_key(key: str) -> None:
             f"Keys must be 1-{STATE_STORE_MAX_KEY_LENGTH} characters containing only alphanumeric, "
             "underscore, hyphen, colon, or dot characters."
         )
+
 
 # Optional Redis support - gracefully degrade if not installed
 try:
@@ -185,15 +197,21 @@ class InMemoryStateStore(StateStore):
         _validate_key(key)
         expires_at = datetime.now(UTC) + timedelta(seconds=ttl_seconds)
 
-        # P2 FIX: Minimize lock contention by checking outside lock first
-        # This is a hint - we may still need to cleanup after acquiring lock
-        needs_cleanup = len(self._store) >= self.MAX_ENTRIES
-
-        if needs_cleanup:
-            # Run expensive cleanup outside the main lock acquisition
+        # Hint: may need eviction. Run expensive sort outside the write lock.
+        if len(self._store) >= self.MAX_ENTRIES:
             await self._enforce_size_limit()
 
         async with self._lock:
+            # Re-check inside the write lock so concurrent setters cannot
+            # collectively push the store past MAX_ENTRIES while each saw a
+            # below-limit snapshot before acquiring the lock.
+            if len(self._store) >= self.MAX_ENTRIES and key not in self._store:
+                # Drop the oldest-by-expiration entry to make room.
+                oldest_key = min(
+                    self._store.items(),
+                    key=lambda kv: kv[1][1],
+                )[0]
+                del self._store[oldest_key]
             self._store[key] = (value, expires_at)
 
     async def _enforce_size_limit(self) -> None:
@@ -319,6 +337,7 @@ class RedisStateStore(StateStore):
     CIRCUIT_FAILURE_THRESHOLD = REDIS_CIRCUIT_FAILURE_THRESHOLD
     CIRCUIT_RECOVERY_TIMEOUT = REDIS_CIRCUIT_RECOVERY_TIMEOUT
     CIRCUIT_HALF_OPEN_MAX_CALLS = REDIS_CIRCUIT_HALF_OPEN_MAX_CALLS
+    CIRCUIT_SUCCESS_THRESHOLD = REDIS_CIRCUIT_SUCCESS_THRESHOLD
 
     def __init__(
         self,
@@ -376,7 +395,9 @@ class RedisStateStore(StateStore):
                     elapsed = (datetime.now(UTC) - self._circuit_opened_at).total_seconds()
                     if elapsed >= self.CIRCUIT_RECOVERY_TIMEOUT:
                         self._circuit_state = RedisCircuitState.HALF_OPEN
-                        self._circuit_half_open_calls = 0
+                        # Claim this slot for the transitioning caller so the
+                        # next probe is correctly counted against the cap.
+                        self._circuit_half_open_calls = 1
                         self._circuit_successes = 0
                         logger.info("redis_circuit_half_open", store="state_store")
                         return True
@@ -395,7 +416,7 @@ class RedisStateStore(StateStore):
         async with self._circuit_lock:
             self._circuit_successes += 1
             if self._circuit_state == RedisCircuitState.HALF_OPEN:
-                if self._circuit_successes >= 2:  # 2 successes to close
+                if self._circuit_successes >= self.CIRCUIT_SUCCESS_THRESHOLD:
                     self._circuit_state = RedisCircuitState.CLOSED
                     self._circuit_failures = 0
                     logger.info("redis_circuit_closed", store="state_store")
@@ -438,7 +459,7 @@ class RedisStateStore(StateStore):
             Result of the operation
 
         Raises:
-            RuntimeError: If circuit is open
+            CircuitBreakerError: If circuit is open
             Exception: If all retries fail
         """
         # Check circuit breaker
@@ -448,8 +469,12 @@ class RedisStateStore(StateStore):
                 store="state_store",
                 operation=operation,
             )
-            raise RuntimeError("Redis state store circuit breaker is open")
+            raise CircuitBreakerError(name="redis_state_store", retry_after=0.0)
 
+        # Record a single failure after the retry budget is exhausted —
+        # matches the pattern used by RedisAuthCache / RedisPlanCache. Recording
+        # per-attempt would inflate the failure counter and trip the circuit
+        # even when the operation eventually succeeds within the retry budget.
         last_error: Exception | None = None
         for attempt in range(REDIS_RETRY_ATTEMPTS):
             try:
@@ -458,7 +483,6 @@ class RedisStateStore(StateStore):
                 return result
             except (redis.ConnectionError, redis.TimeoutError, OSError) as e:
                 last_error = e
-                await self._record_failure()
                 if attempt < REDIS_RETRY_ATTEMPTS - 1:
                     delay = REDIS_RETRY_BASE_DELAY * (2**attempt)
                     logger.warning(
@@ -472,6 +496,7 @@ class RedisStateStore(StateStore):
                     await asyncio.sleep(delay)
             except Exception as e:
                 # Non-retryable errors
+                await self._record_failure()
                 logger.exception(
                     "redis_operation_error",
                     store="state_store",
@@ -480,7 +505,8 @@ class RedisStateStore(StateStore):
                 )
                 raise
 
-        # All retries exhausted
+        # All retries exhausted — count this as one failure.
+        await self._record_failure()
         logger.error(
             "redis_operation_failed",
             store="state_store",
@@ -501,7 +527,12 @@ class RedisStateStore(StateStore):
         )
         # Test connection with retry
         await self._execute_with_retry("ping", self._client.ping)
-        logger.info("redis_state_store_connected", url=self._redis_url.split("@")[-1])
+        parsed = urlparse(self._redis_url)
+        logger.info(
+            "redis_state_store_connected",
+            host=parsed.hostname,
+            port=parsed.port,
+        )
 
     async def stop(self) -> None:
         """Close Redis connection."""
@@ -514,7 +545,7 @@ class RedisStateStore(StateStore):
         """Store a value with TTL, with retry and circuit breaker."""
         _validate_key(key)
         if not self._client:
-            raise RuntimeError("Redis client not connected. Call start() first.")
+            raise StateStoreNotInitializedError("Redis client not connected. Call start() first.")
 
         full_key = self._make_key(key)
         serialized = json.dumps(value)
@@ -530,12 +561,12 @@ class RedisStateStore(StateStore):
         """Get a value by key with retry and circuit breaker."""
         _validate_key(key)
         if not self._client:
-            raise RuntimeError("Redis client not connected. Call start() first.")
+            raise StateStoreNotInitializedError("Redis client not connected. Call start() first.")
 
         full_key = self._make_key(key)
         try:
             value = await self._execute_with_retry("get", self._client.get, full_key)
-        except RuntimeError:
+        except CircuitBreakerError:
             # Circuit breaker open - return None (graceful degradation)
             logger.warning("redis_get_circuit_open", key=key[:50])
             return None
@@ -547,13 +578,13 @@ class RedisStateStore(StateStore):
         """Delete a key with retry and circuit breaker."""
         _validate_key(key)
         if not self._client:
-            raise RuntimeError("Redis client not connected. Call start() first.")
+            raise StateStoreNotInitializedError("Redis client not connected. Call start() first.")
 
         full_key = self._make_key(key)
         try:
             result = await self._execute_with_retry("delete", self._client.delete, full_key)
             return result > 0
-        except RuntimeError:
+        except CircuitBreakerError:
             # Circuit breaker open - return False (graceful degradation)
             logger.warning("redis_delete_circuit_open", key=key[:50])
             return False
@@ -562,13 +593,13 @@ class RedisStateStore(StateStore):
         """Check if key exists with retry and circuit breaker."""
         _validate_key(key)
         if not self._client:
-            raise RuntimeError("Redis client not connected. Call start() first.")
+            raise StateStoreNotInitializedError("Redis client not connected. Call start() first.")
 
         full_key = self._make_key(key)
         try:
             result = await self._execute_with_retry("exists", self._client.exists, full_key)
             return result > 0
-        except RuntimeError:
+        except CircuitBreakerError:
             # Circuit breaker open - return False (graceful degradation)
             logger.warning("redis_exists_circuit_open", key=key[:50])
             return False
@@ -581,12 +612,12 @@ class RedisStateStore(StateStore):
         """
         _validate_key(key)
         if not self._client:
-            raise RuntimeError("Redis client not connected. Call start() first.")
+            raise StateStoreNotInitializedError("Redis client not connected. Call start() first.")
 
         full_key = self._make_key(key)
         try:
             value = await self._execute_with_retry("getdel", self._client.getdel, full_key)
-        except RuntimeError:
+        except CircuitBreakerError:
             # Circuit breaker open - return None (graceful degradation)
             logger.warning("redis_getdel_circuit_open", key=key[:50])
             return None
@@ -595,10 +626,12 @@ class RedisStateStore(StateStore):
         return json.loads(value)
 
 
-class RedisRequiredError(Exception):
+class RedisRequiredError(BaseError):
     """Raised when Redis is required but not available."""
 
-    pass
+    code = "REDIS_REQUIRED"
+    message = "Redis backend is required but not available"
+    status_code = 503
 
 
 class StateStoreManager:
@@ -628,7 +661,7 @@ class StateStoreManager:
     def store(self) -> StateStore:
         """Get the state store instance."""
         if self._store is None:
-            raise RuntimeError("State store not initialized. Call init() first.")
+            raise StateStoreNotInitializedError("State store not initialized. Call init() first.")
         return self._store
 
     @property
@@ -712,6 +745,13 @@ class StateStoreManager:
 
     async def close(self) -> None:
         """Stop the state store."""
+        # Wait for any pending sync-init startup task so its background tasks
+        # are observable to stop() — otherwise close() can race startup and
+        # leave the cleanup loop running after we drop our reference.
+        if self._startup_task is not None:
+            with contextlib.suppress(Exception):
+                await self._startup_task
+            self._startup_task = None
         if self._store is not None:
             await self._store.stop()
             self._store = None
@@ -757,11 +797,15 @@ class StateStoreManager:
                 latency_ms=latency,
                 details={"backend": self.backend_type},
             )
-        except Exception as e:
+        except Exception:
+            # Log full exception internally, return generic message in /health
+            # so internal details (host, port, table names) aren't exposed
+            # via the unauthenticated readiness endpoint.
+            logger.exception("state_store_health_check_failed")
             return ComponentHealth(
                 name="state_store",
                 status=HealthStatus.UNHEALTHY,
-                error=str(e),
+                error="State store unavailable",
             )
 
 
@@ -803,14 +847,17 @@ def get_state_store() -> StateStore:
     """
     manager = _get_default_manager()
     if not manager.is_initialized:
-        # Auto-initialize with in-memory store for backward compatibility
-        loop = asyncio.get_event_loop()
-        if loop.is_running():
-            # We're in an async context but can't await here
-            # Use synchronous initialization method
-            manager._init_sync_in_memory()
-        else:
-            loop.run_until_complete(manager.init())
+        # Auto-initialize with in-memory store. Only safe inside a running
+        # event loop; outside one, callers must explicitly await
+        # ``init_state_store()`` during application startup.
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            raise StateStoreNotInitializedError(
+                "State store not initialized. "
+                "Call await init_state_store() during application startup."
+            ) from None
+        manager._init_sync_in_memory()
     return manager.store
 
 

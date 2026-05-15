@@ -7,6 +7,7 @@ import asyncio
 import json
 import time
 from abc import ABC, abstractmethod
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -16,6 +17,7 @@ from uuid import UUID
 from identity_plan_kit.auth.domain.entities import User
 from identity_plan_kit.shared.constants import (
     AUTH_CACHE_TTL_SECONDS,
+    DEFAULT_MAX_CACHE_ENTRIES,
     REDIS_CIRCUIT_FAILURE_THRESHOLD,
     REDIS_CIRCUIT_HALF_OPEN_MAX_CALLS,
     REDIS_CIRCUIT_RECOVERY_TIMEOUT,
@@ -24,6 +26,7 @@ from identity_plan_kit.shared.constants import (
     REDIS_SOCKET_CONNECT_TIMEOUT,
     REDIS_SOCKET_TIMEOUT,
 )
+from identity_plan_kit.shared.exceptions import BaseError
 from identity_plan_kit.shared.logging import get_logger
 
 logger = get_logger(__name__)
@@ -64,6 +67,14 @@ def _user_to_dict(user: User) -> dict:
     }
 
 
+def _parse_utc_isoformat(value: str) -> datetime:
+    """Parse ISO datetime, ensuring tzinfo=UTC for naive inputs."""
+    parsed = datetime.fromisoformat(value)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed
+
+
 def _dict_to_user(data: dict) -> User:
     """Convert dict back to User entity."""
     return User(
@@ -75,8 +86,8 @@ def _dict_to_user(data: dict) -> User:
         metadata=data.get("metadata", {}),
         is_active=data["is_active"],
         is_verified=data["is_verified"],
-        created_at=datetime.fromisoformat(data["created_at"]),
-        updated_at=datetime.fromisoformat(data["updated_at"]),
+        created_at=_parse_utc_isoformat(data["created_at"]),
+        updated_at=_parse_utc_isoformat(data["updated_at"]),
         role_code=data.get("role_code"),
         permissions=set(data.get("permissions", [])),
     )
@@ -147,24 +158,37 @@ class InMemoryAuthCache(AbstractAuthCache):
         In-memory cache invalidation only affects the local instance.
     """
 
-    def __init__(self, ttl_seconds: int = AUTH_CACHE_TTL_SECONDS) -> None:
+    def __init__(
+        self,
+        ttl_seconds: int = AUTH_CACHE_TTL_SECONDS,
+        max_entries: int = DEFAULT_MAX_CACHE_ENTRIES,
+    ) -> None:
         """
         Initialize auth cache.
 
         Args:
             ttl_seconds: Cache TTL in seconds (default: 60 seconds, 0 to disable)
+            max_entries: Maximum entries before LRU eviction (default: 10_000)
         """
         self._ttl = timedelta(seconds=ttl_seconds)
         self._ttl_seconds = ttl_seconds
-        self._cache: dict[UUID, AuthCacheEntry] = {}
+        self._max_entries = max_entries
+        self._cache: OrderedDict[UUID, AuthCacheEntry] = OrderedDict()
         self._write_lock = asyncio.Lock()
         self._enabled = ttl_seconds > 0
-        self._invalidated_at: dict[UUID, float] = {}
+        # Bounded LRU dict — pruned alongside _cache when entries are evicted
+        self._invalidated_at: OrderedDict[UUID, float] = OrderedDict()
         self._global_invalidated_at: float = 0.0
 
     async def get(self, user_id: UUID) -> User | None:
         """
         Get cached user by ID.
+
+        Reads are intentionally lock-free for hot-path performance. Writes
+        are serialised via ``_write_lock`` with timestamp-based stale-write
+        rejection, so concurrent invalidate() cannot leak past — the worst
+        case is returning a value that is about to be evicted, no worse
+        than its TTL window.
 
         Args:
             user_id: User UUID
@@ -232,13 +256,25 @@ class InMemoryAuthCache(AbstractAuthCache):
                 fetched_at=fetched_at or time.monotonic(),
             )
             self._cache[user_id] = entry
+            self._cache.move_to_end(user_id)
+            # LRU eviction: drop oldest entries past the cap
+            while len(self._cache) > self._max_entries:
+                evicted_key, _ = self._cache.popitem(last=False)
+                self._invalidated_at.pop(evicted_key, None)
             return True
 
     async def invalidate(self, user_id: UUID) -> None:
         """Invalidate cached user by ID."""
         async with self._write_lock:
             self._invalidated_at[user_id] = time.monotonic()
+            self._invalidated_at.move_to_end(user_id)
             self._cache.pop(user_id, None)
+            # LRU eviction: cap invalidation tombstones to bound memory.
+            # The 2x factor lets recent invalidations outlive their corresponding
+            # cache entries (see Lua TTL pattern in RedisAuthCache).
+            max_invalidations = self._max_entries * 2
+            while len(self._invalidated_at) > max_invalidations:
+                self._invalidated_at.popitem(last=False)
             logger.debug("auth_cache_invalidated", user_id=str(user_id))
 
     async def invalidate_all(self) -> None:
@@ -252,9 +288,7 @@ class InMemoryAuthCache(AbstractAuthCache):
     async def cleanup_expired(self) -> int:
         """Remove expired entries from cache."""
         async with self._write_lock:
-            expired_keys = [
-                key for key, entry in self._cache.items() if entry.is_expired
-            ]
+            expired_keys = [key for key, entry in self._cache.items() if entry.is_expired]
             for key in expired_keys:
                 del self._cache[key]
 
@@ -354,12 +388,22 @@ class RedisAuthCache(AbstractAuthCache):
         return f"{self._key_prefix}{user_id}"
 
     def _make_invalidation_key(self, user_id: UUID) -> str:
-        """Create invalidation timestamp key for user."""
-        return f"{self._key_prefix}_invalidated:{user_id}"
+        """
+        Create invalidation timestamp key for user.
+
+        Strip a trailing ``:`` from ``key_prefix`` before re-appending so the
+        invalidation marker is always separated from the prefix by exactly one
+        ``:``. Without this, a caller that configures ``key_prefix`` without a
+        trailing ``:`` produces keys that collide with user-data keys under
+        the SCAN pattern used by ``invalidate_all``.
+        """
+        prefix = self._key_prefix.rstrip(":")
+        return f"{prefix}:_invalidated:{user_id}"
 
     def _make_global_invalidation_key(self) -> str:
         """Create global invalidation timestamp key."""
-        return f"{self._key_prefix}_global_invalidated"
+        prefix = self._key_prefix.rstrip(":")
+        return f"{prefix}:_global_invalidated"
 
     async def _check_circuit(self) -> bool:
         """Check if circuit allows request."""
@@ -614,33 +658,49 @@ class RedisAuthCache(AbstractAuthCache):
         pattern = f"{self._key_prefix}*"
         cursor = 0
         deleted = 0
+        scan_completed = True
 
         while True:
-            result = await self._execute_with_retry("scan", self._client.scan, cursor, match=pattern, count=100)
+            result = await self._execute_with_retry(
+                "scan", self._client.scan, cursor, match=pattern, count=100
+            )
             if result is None:
+                # Circuit open or all retries exhausted — partial scan
+                scan_completed = False
                 break
             cursor, keys = result
             if keys:
-                # Filter out invalidation timestamp keys
+                # Filter out invalidation timestamp keys (consistent bytes-only checks)
                 user_keys = [
-                    k for k in keys
-                    if not k.decode('utf-8').endswith('_global_invalidated')
-                    and b'_invalidated:' not in k
+                    k for k in keys if b"_global_invalidated" not in k and b"_invalidated:" not in k
                 ]
                 if user_keys:
-                    del_result = await self._execute_with_retry("delete", self._client.delete, *user_keys)
-                    if del_result is not None:
+                    del_result = await self._execute_with_retry(
+                        "delete", self._client.delete, *user_keys
+                    )
+                    if del_result is None:
+                        scan_completed = False
+                    else:
                         deleted += del_result
             if cursor == 0:
                 break
 
-        logger.info("auth_cache_cleared", deleted=deleted)
+        if scan_completed:
+            logger.info("auth_cache_cleared", deleted=deleted)
+        else:
+            logger.warning(
+                "auth_cache_clear_partial",
+                deleted=deleted,
+                reason="circuit_breaker_or_redis_error",
+            )
 
 
-class RedisRequiredError(Exception):
+class RedisRequiredError(BaseError):
     """Raised when Redis is required but not available for auth cache."""
 
-    pass
+    code = "REDIS_REQUIRED"
+    message = "Redis is required but not available"
+    status_code = 500
 
 
 class AuthCache(AbstractAuthCache):

@@ -16,8 +16,10 @@ logger = get_logger(__name__)
 # Type alias for health check functions
 HealthCheckFn = Callable[[], Awaitable["ComponentHealth"]]
 
-# Timeout for individual component health checks (5 seconds)
-COMPONENT_HEALTH_CHECK_TIMEOUT = 5.0
+# Default timeout for individual component health checks. Callers should pass
+# a tuned value via ``HealthChecker(check_timeout=...)`` sourced from
+# ``IdentityPlanKitConfig.health_check_timeout_seconds``.
+DEFAULT_COMPONENT_HEALTH_CHECK_TIMEOUT = 5.0
 
 
 class HealthStatus(str, Enum):
@@ -91,14 +93,20 @@ class HealthChecker:
         ```
     """
 
-    def __init__(self, version: str = "0.1.0") -> None:
+    def __init__(
+        self,
+        version: str = "0.1.0",
+        check_timeout: float = DEFAULT_COMPONENT_HEALTH_CHECK_TIMEOUT,
+    ) -> None:
         """
         Initialize health checker.
 
         Args:
             version: Application version string
+            check_timeout: Per-component health check timeout in seconds.
         """
         self._version = version
+        self._check_timeout = check_timeout
         self._start_time = datetime.now(UTC)
         self._checks: dict[str, Any] = {}
         self._router = APIRouter(tags=["health"])
@@ -133,7 +141,7 @@ class HealthChecker:
 
     async def check_health(self) -> SystemHealth:
         """
-        Run all health checks and return system status.
+        Run all health checks concurrently and return system status.
 
         Returns:
             SystemHealth with all component statuses
@@ -142,56 +150,49 @@ class HealthChecker:
         has_critical_failure = False
         has_any_failure = False
 
-        for name, config in self._checks.items():
+        async def _run_one(name: str, fn: HealthCheckFn) -> ComponentHealth:
+            start = datetime.now(UTC)
             try:
-                start = datetime.now(UTC)
-                # Add timeout to prevent slow components from blocking health check
-                component = await asyncio.wait_for(
-                    config["fn"](),
-                    timeout=COMPONENT_HEALTH_CHECK_TIMEOUT,
-                )
+                component = await asyncio.wait_for(fn(), timeout=self._check_timeout)
                 component.latency_ms = (datetime.now(UTC) - start).total_seconds() * 1000
-
-                if component.status != HealthStatus.HEALTHY:
-                    has_any_failure = True
-                    if config["critical"]:
-                        has_critical_failure = True
-
-                components.append(component)
-
-            except asyncio.TimeoutError:
+                return component
+            except TimeoutError:
                 logger.warning(
                     "health_check_timeout",
                     component=name,
-                    timeout=COMPONENT_HEALTH_CHECK_TIMEOUT,
+                    timeout=self._check_timeout,
                 )
-                components.append(
-                    ComponentHealth(
-                        name=name,
-                        status=HealthStatus.UNHEALTHY,
-                        error=f"Health check timed out after {COMPONENT_HEALTH_CHECK_TIMEOUT}s",
-                    )
+                return ComponentHealth(
+                    name=name,
+                    status=HealthStatus.UNHEALTHY,
+                    error=f"Health check timed out after {self._check_timeout}s",
                 )
-                has_any_failure = True
-                if config["critical"]:
-                    has_critical_failure = True
+            except Exception:
+                # Log the exception with traceback internally; surface a
+                # generic message to the /health response so internal
+                # detail (DB hostnames, table names) doesn't leak via the
+                # unauthenticated readiness endpoint.
+                logger.exception("health_check_error", component=name)
+                return ComponentHealth(
+                    name=name,
+                    status=HealthStatus.UNHEALTHY,
+                    error="Component check failed",
+                )
 
-            except Exception as e:
-                logger.exception(
-                    "health_check_error",
-                    component=name,
-                    error=str(e),
-                )
-                components.append(
-                    ComponentHealth(
-                        name=name,
-                        status=HealthStatus.UNHEALTHY,
-                        error=str(e),
-                    )
-                )
+        # Run checks concurrently so a slow/hung component cannot serially
+        # block readiness past Kubernetes' probe timeout.
+        names = list(self._checks.keys())
+        results = await asyncio.gather(
+            *(_run_one(name, self._checks[name]["fn"]) for name in names),
+        )
+
+        for name, component in zip(names, results, strict=True):
+            critical = self._checks[name]["critical"]
+            if component.status != HealthStatus.HEALTHY:
                 has_any_failure = True
-                if config["critical"]:
+                if critical:
                     has_critical_failure = True
+            components.append(component)
 
         # Determine overall status
         if has_critical_failure:
@@ -267,16 +268,20 @@ def get_health_checker() -> HealthChecker:
     return _health_checker
 
 
-def init_health_checker(version: str = "0.1.0") -> HealthChecker:
+def init_health_checker(
+    version: str = "0.1.0",
+    check_timeout: float = DEFAULT_COMPONENT_HEALTH_CHECK_TIMEOUT,
+) -> HealthChecker:
     """
     Initialize the global health checker.
 
     Args:
         version: Application version
+        check_timeout: Per-component health check timeout in seconds.
 
     Returns:
         Configured HealthChecker instance
     """
     global _health_checker  # noqa: PLW0603
-    _health_checker = HealthChecker(version=version)
+    _health_checker = HealthChecker(version=version, check_timeout=check_timeout)
     return _health_checker

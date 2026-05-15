@@ -35,14 +35,19 @@ class RolePermissionModel(Base, UUIDPrimaryKeyMixin):
         index=True,
     )
 
-    # Relationships
+    # Relationships — `lazy="noload"` per database-patterns.md to prevent
+    # accidental lazy loading under async (which raises MissingGreenlet).
+    # Callers in rbac_repo.py explicitly chain `selectinload(RoleModel.permissions)
+    # .selectinload(RolePermissionModel.permission)` for the queries that need
+    # the permission code.
     role: Mapped["RoleModel"] = relationship(
         "RoleModel",
         back_populates="permissions",
+        lazy="noload",
     )
     permission: Mapped["PermissionModel"] = relationship(
         "PermissionModel",
-        lazy="selectin",
+        lazy="noload",
     )
 
     def __repr__(self) -> str:

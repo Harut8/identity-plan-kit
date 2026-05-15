@@ -5,9 +5,11 @@ from uuid import uuid4
 
 import pytest
 
-from identity_plan_kit.shared.security import (
+from identity_plan_kit.auth.domain.exceptions import (
     TokenExpiredError,
     TokenInvalidError,
+)
+from identity_plan_kit.shared.security import (
     create_access_token,
     create_refresh_token,
     decode_token,

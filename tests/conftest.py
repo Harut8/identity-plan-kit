@@ -325,8 +325,8 @@ def lockout_config() -> LockoutConfig:
     """Create lockout configuration for testing."""
     return LockoutConfig(
         max_attempts=5,
-        lockout_duration_minutes=15,
-        attempt_window_minutes=15,
+        lockout_duration_seconds=900,
+        attempt_window_seconds=900,
         track_by_ip=True,
     )
 

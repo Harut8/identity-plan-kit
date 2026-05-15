@@ -33,6 +33,10 @@ from identity_plan_kit.shared.constants import (
     DEFAULT_CONNECTION_RETRY_MAX_WAIT,
     DEFAULT_STARTUP_TIMEOUT,
 )
+from identity_plan_kit.shared.exceptions import (
+    DatabaseConnectionError,
+    DatabaseStartupTimeoutError,
+)
 from identity_plan_kit.shared.logging import get_logger
 
 logger = get_logger(__name__)
@@ -45,16 +49,8 @@ T = TypeVar("T")
 RETRYABLE_EXCEPTIONS = (OperationalError, DBAPIError, OSError, ConnectionRefusedError)
 
 
-class DatabaseConnectionError(Exception):
-    """Raised when database connection fails after retries."""
-
-    pass
-
-
-class DatabaseStartupTimeoutError(Exception):
-    """Raised when database startup exceeds timeout."""
-
-    pass
+# Re-export so existing callers (`from shared.database import ...`) keep working.
+__all__ = ("DatabaseConnectionError", "DatabaseStartupTimeoutError")
 
 
 # Naming convention for constraints (helps with migrations)
@@ -177,9 +173,9 @@ class DatabaseManager:
             config.database_url,
             echo=config.database_echo,
             pool_size=config.database_pool_size,
-            max_overflow=10,
+            max_overflow=config.database_max_overflow,
             pool_pre_ping=True,
-            pool_recycle=3600,  # Recycle connections after 1 hour
+            pool_recycle=config.database_pool_recycle_seconds,
             connect_args={
                 "server_settings": {
                     "statement_timeout": str(config.database_statement_timeout_ms),
@@ -293,9 +289,12 @@ class DatabaseManager:
         try:
             await self.verify_connection()
             return {"healthy": True}  # noqa: TRY300
-        except Exception as e:
-            logger.exception("database_health_check_failed", error=str(e))
-            return {"healthy": False, "error": str(e)}
+        except Exception:
+            # Log full exception internally; return generic message in the
+            # health response so internal detail (DB host, table names) is
+            # not exposed via the unauthenticated readiness endpoint.
+            logger.exception("database_health_check_failed")
+            return {"healthy": False, "error": "Database unavailable"}
 
     async def check_health(self) -> "ComponentHealth":
         """
@@ -322,11 +321,14 @@ class DatabaseManager:
                 status=HealthStatus.UNHEALTHY,
                 error="Database not initialized",
             )
-        except Exception as e:
+        except Exception:
+            # Log full exception; return generic message (avoid leaking
+            # connection-string detail or DB names via /health).
+            logger.exception("database_health_check_failed")
             return ComponentHealth(
                 name="database",
                 status=HealthStatus.UNHEALTHY,
-                error=str(e),
+                error="Database unavailable",
             )
 
     async def create_tables(self) -> None:

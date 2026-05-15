@@ -4,12 +4,13 @@ from datetime import date
 
 from identity_plan_kit.shared.exceptions import (
     AuthorizationError,
+    BaseError,
     NotFoundError,
     RateLimitError,
 )
 
 
-class ForeignKeyViolationError(Exception):
+class ForeignKeyViolationError(BaseError):
     """
     Technical exception for foreign key constraint violations in repository layer.
 
@@ -17,10 +18,14 @@ class ForeignKeyViolationError(Exception):
     business exceptions (UserNotFoundError, PlanNotFoundError, etc.).
     """
 
+    code = "FK_VIOLATION"
+    message = "Foreign key constraint violation"
+    status_code = 409
+
     def __init__(self, constraint_name: str, error_message: str) -> None:
         self.constraint_name = constraint_name
         self.error_message = error_message
-        super().__init__(f"Foreign key violation on {constraint_name}: {error_message}")
+        super().__init__(message=f"Foreign key violation on {constraint_name}")
 
 
 class PlanError(AuthorizationError):
@@ -194,8 +199,6 @@ class PlanAssignmentError(PlanError):
             message=message,
             details={"user_id": user_id, "plan_id": plan_id},
         )
-
-
 
 
 class PlanAuthorizationError(AuthorizationError):

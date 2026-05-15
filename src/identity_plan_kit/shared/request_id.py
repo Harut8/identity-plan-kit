@@ -3,6 +3,7 @@
 P1 FIX: Adds request ID correlation for debugging and log tracing.
 """
 
+import re
 from collections.abc import Callable
 from uuid import uuid4
 
@@ -17,6 +18,23 @@ logger = get_logger(__name__)
 # Header names for request ID
 REQUEST_ID_HEADER = "X-Request-ID"
 CORRELATION_ID_HEADER = "X-Correlation-ID"
+
+# Caller-supplied trace header values are reflected back in response headers
+# and bound into the structlog context. Restrict them to a safe character set
+# and bounded length to prevent CRLF / log-context injection (CWE-93).
+_MAX_TRACE_HEADER_LENGTH = 128
+_TRACE_HEADER_PATTERN = re.compile(r"^[A-Za-z0-9._\-]+$")
+
+
+def _sanitize_trace_header(value: str | None) -> str | None:
+    """Return ``value`` only if it matches the safe trace-header pattern."""
+    if value is None:
+        return None
+    if len(value) > _MAX_TRACE_HEADER_LENGTH:
+        return None
+    if not _TRACE_HEADER_PATTERN.match(value):
+        return None
+    return value
 
 
 class RequestIDMiddleware(BaseHTTPMiddleware):
@@ -46,13 +64,12 @@ class RequestIDMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request: Request, call_next: Callable) -> Response:
         """Process request with request ID tracking."""
-        # Get or generate request ID
-        request_id = request.headers.get(REQUEST_ID_HEADER)
+        # Sanitize attacker-supplied trace headers to prevent header / log injection.
+        request_id = _sanitize_trace_header(request.headers.get(REQUEST_ID_HEADER))
         if not request_id:
             request_id = str(uuid4())
 
-        # Get correlation ID if provided (for distributed tracing)
-        correlation_id = request.headers.get(CORRELATION_ID_HEADER)
+        correlation_id = _sanitize_trace_header(request.headers.get(CORRELATION_ID_HEADER))
 
         # Build context for logging
         log_context = {"request_id": request_id}

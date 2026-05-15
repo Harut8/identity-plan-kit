@@ -39,17 +39,25 @@ def get_client_ip(request: Request, trust_proxy: bool = False) -> str | None:
     if trust_proxy:
         for header in FORWARDED_HEADERS:
             value = request.headers.get(header)
-            if value:
-                # X-Forwarded-For can contain multiple IPs: "client, proxy1, proxy2"
-                # The first one is the original client
-                ip = value.split(",")[0].strip()
-                if ip:
-                    logger.debug(
-                        "client_ip_from_header",
-                        header=header,
-                        ip=ip,
-                    )
-                    return ip
+            if not value:
+                continue
+            # X-Forwarded-For format: "client, proxy1, proxy2".
+            # Each proxy appends to the chain, so the rightmost entry is the
+            # one our trusted edge proxy added — it cannot be spoofed by the
+            # client. Single-value headers (X-Real-IP etc.) collapse to one
+            # element and are unaffected.
+            if header.lower() == "x-forwarded-for":
+                parts = [p.strip() for p in value.split(",") if p.strip()]
+                ip = parts[-1] if parts else None
+            else:
+                ip = value.strip() or None
+            if ip:
+                logger.debug(
+                    "client_ip_from_header",
+                    header=header,
+                    ip=ip,
+                )
+                return ip
 
     # Fall back to direct connection IP
     if request.client:

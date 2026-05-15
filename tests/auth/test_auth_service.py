@@ -23,7 +23,12 @@ from identity_plan_kit.auth.domain.exceptions import (
 )
 from identity_plan_kit.auth.services.auth_service import AuthService
 from identity_plan_kit.config import IdentityPlanKitConfig
-from identity_plan_kit.shared.security import create_access_token, create_refresh_token, hash_token
+from identity_plan_kit.shared.security import (
+    create_access_token,
+    create_refresh_token,
+    encrypt_for_cache,
+    hash_token,
+)
 
 pytestmark = pytest.mark.anyio
 
@@ -196,7 +201,7 @@ class TestRefreshTokens:
         mock_uow = AsyncMock()
         mock_uow.__aenter__ = AsyncMock(return_value=mock_uow)
         mock_uow.__aexit__ = AsyncMock(return_value=None)
-        mock_uow.tokens.get_by_hash = AsyncMock(return_value=stored_token)
+        mock_uow.tokens.get_by_hash_any = AsyncMock(return_value=stored_token)
         mock_uow.tokens.revoke = AsyncMock()
         mock_uow.tokens.create = AsyncMock()
         mock_uow.users.get_by_id = AsyncMock(return_value=mock_user)
@@ -234,39 +239,34 @@ class TestRefreshTokens:
         mock_config: IdentityPlanKitConfig,
         mock_user: User,
     ):
-        """Same refresh token returns regenerated tokens when cache hit occurs."""
+        """
+        On idempotency cache hit with valid encrypted tokens, the SAME tokens
+        are returned (true idempotency) without rotating again.
+        """
         secret = mock_config.secret_key.get_secret_value()
-        refresh_token, token_hash = create_refresh_token(
+        refresh_token, _ = create_refresh_token(
             data={"sub": str(mock_user.id)},
             secret_key=secret,
             algorithm=mock_config.algorithm,
             expires_delta=timedelta(days=30),
         )
 
-        # Create a mock stored token (the "new" token from previous refresh)
-        new_token_hash = "mock_new_token_hash"
-        stored_new_token = RefreshToken(
-            id=UUID("87654321-4321-4321-4321-210987654321"),
-            user_id=mock_user.id,
-            token_hash=new_token_hash,
-            expires_at=datetime.now(UTC) + timedelta(days=30),
-            created_at=datetime.now(UTC),
-        )
-
-        # Simulate cached result from previous refresh (security fix: only stores reference)
+        # Cached entry from a previous successful refresh — encrypted tokens.
+        original_access = "stored-access-token"
+        original_refresh = "stored-refresh-token"
         cached_result = {
             "user_id": str(mock_user.id),
-            "new_token_hash": new_token_hash,
+            "access_token_enc": encrypt_for_cache(original_access, secret),
+            "refresh_token_enc": encrypt_for_cache(original_refresh, secret),
         }
 
         mock_uow = AsyncMock()
         mock_uow.__aenter__ = AsyncMock(return_value=mock_uow)
         mock_uow.__aexit__ = AsyncMock(return_value=None)
         mock_uow.users.get_by_id = AsyncMock(return_value=mock_user)
-        mock_uow.tokens.get_by_hash = AsyncMock(return_value=stored_new_token)
 
         mock_state_store = AsyncMock()
-        mock_state_store.get = AsyncMock(return_value=cached_result)  # Cache hit!
+        mock_state_store.get = AsyncMock(return_value=cached_result)
 
         mock_session_factory = MagicMock()
         service = AuthService(mock_config, mock_session_factory)
@@ -282,12 +282,12 @@ class TestRefreshTokens:
                 refresh_token
             )
 
-        # Should return regenerated tokens (not original)
+        # True idempotency: the same tokens come back, not regenerated ones.
         assert user.id == mock_user.id
-        assert access_token is not None
-        assert new_refresh_token is not None
-        # Tokens are regenerated (JWTs are stateless), so they won't equal the cache reference
-        # The important thing is that the user gets valid tokens without triggering token reuse
+        assert access_token == original_access
+        assert new_refresh_token == original_refresh
+        # No token-by-hash lookup happened — we returned from the cache path.
+        mock_uow.tokens.get_by_hash_any.assert_not_called()
 
     async def test_expired_token_raises_error(
         self,
@@ -315,7 +315,7 @@ class TestRefreshTokens:
         mock_uow = AsyncMock()
         mock_uow.__aenter__ = AsyncMock(return_value=mock_uow)
         mock_uow.__aexit__ = AsyncMock(return_value=None)
-        mock_uow.tokens.get_by_hash = AsyncMock(return_value=stored_token)
+        mock_uow.tokens.get_by_hash_any = AsyncMock(return_value=stored_token)
 
         mock_state_store = AsyncMock()
         mock_state_store.get = AsyncMock(return_value=None)
@@ -370,7 +370,7 @@ class TestRefreshTokens:
         mock_uow = AsyncMock()
         mock_uow.__aenter__ = AsyncMock(return_value=mock_uow)
         mock_uow.__aexit__ = AsyncMock(return_value=None)
-        mock_uow.tokens.get_by_hash = AsyncMock(return_value=revoked_token)
+        mock_uow.tokens.get_by_hash_any = AsyncMock(return_value=revoked_token)
         mock_uow.tokens.revoke_all_for_user = AsyncMock()
         mock_uow.users.get_by_id = AsyncMock(return_value=active_user)
         mock_uow.users.deactivate = AsyncMock()
@@ -416,7 +416,7 @@ class TestRefreshTokens:
         mock_uow = AsyncMock()
         mock_uow.__aenter__ = AsyncMock(return_value=mock_uow)
         mock_uow.__aexit__ = AsyncMock(return_value=None)
-        mock_uow.tokens.get_by_hash = AsyncMock(return_value=None)  # Not found
+        mock_uow.tokens.get_by_hash_any = AsyncMock(return_value=None)  # Not found
 
         mock_state_store = AsyncMock()
         mock_state_store.get = AsyncMock(return_value=None)

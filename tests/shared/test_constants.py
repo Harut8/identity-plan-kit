@@ -45,8 +45,8 @@ from identity_plan_kit.shared.constants import (
     DEFAULT_CONNECTION_RETRY_MAX_WAIT,
     # Lockout
     DEFAULT_LOCKOUT_MAX_ATTEMPTS,
-    DEFAULT_LOCKOUT_DURATION_MINUTES,
-    DEFAULT_LOCKOUT_WINDOW_MINUTES,
+    DEFAULT_LOCKOUT_DURATION_SECONDS,
+    DEFAULT_LOCKOUT_WINDOW_SECONDS,
     # Token
     DEFAULT_ACCESS_TOKEN_EXPIRE_MINUTES,
     DEFAULT_REFRESH_TOKEN_EXPIRE_DAYS,
@@ -210,11 +210,11 @@ class TestLockoutConstants:
 
     def test_lockout_duration_is_positive(self):
         """Lockout duration should be positive."""
-        assert DEFAULT_LOCKOUT_DURATION_MINUTES > 0
+        assert DEFAULT_LOCKOUT_DURATION_SECONDS > 0
 
     def test_lockout_window_is_positive(self):
         """Lockout window should be positive."""
-        assert DEFAULT_LOCKOUT_WINDOW_MINUTES > 0
+        assert DEFAULT_LOCKOUT_WINDOW_SECONDS > 0
 
 
 class TestTokenConstants:

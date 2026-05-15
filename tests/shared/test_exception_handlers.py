@@ -360,7 +360,13 @@ class TestAuthorizationErrors:
         assert "deactivated" in data["error"]["message"].lower()
 
     def test_permission_denied_error(self, app: FastAPI, client: TestClient):
-        """PERMISSION_DENIED should return correct format with context."""
+        """PERMISSION_DENIED must NOT leak the required permission code to clients.
+
+        Returning the permission name (in either ``message`` or ``context``)
+        lets any authenticated user enumerate the internal authorization
+        scheme by probing endpoints (CWE-209). The code is logged
+        server-side only.
+        """
 
         @app.get("/test")
         async def test_endpoint():
@@ -372,7 +378,9 @@ class TestAuthorizationErrors:
         data = response.json()
         assert data["success"] is False
         assert data["error"]["code"] == "PERMISSION_DENIED"
-        assert data["error"]["context"]["permission"] == "admin.write"
+        assert "admin.write" not in response.text, (
+            "Permission code leaked in 403 response body — see CWE-209"
+        )
 
     def test_permission_denied_error_without_permission(
         self, app: FastAPI, client: TestClient
@@ -414,7 +422,10 @@ class TestAuthorizationErrors:
         assert data["error"]["context"]["plan"] == "free"
 
     def test_plan_authorization_error(self, app: FastAPI, client: TestClient):
-        """PLAN_AUTHORIZATION_ERROR should return correct format with context."""
+        """PLAN_AUTHORIZATION_ERROR returns the operation but MUST NOT echo
+        ``target_user_id``. Echoing the probed user id confirms account
+        existence to an unauthenticated probe (IDOR enumeration vector).
+        """
 
         @app.get("/test")
         async def test_endpoint():
@@ -432,7 +443,9 @@ class TestAuthorizationErrors:
         assert data["success"] is False
         assert data["error"]["code"] == "PLAN_AUTHORIZATION_ERROR"
         assert data["error"]["context"]["operation"] == "assign_plan"
-        assert data["error"]["context"]["target_user_id"] == "user-123"
+        # target_user_id must NOT round-trip to the client (IDOR fix).
+        assert "target_user_id" not in data["error"]["context"]
+        assert "user-123" not in response.text
 
 
 # =============================================================================

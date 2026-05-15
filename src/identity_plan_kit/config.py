@@ -44,7 +44,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from identity_plan_kit.shared.registry import ExtensionConfig
+    from identity_plan_kit.registry import ExtensionConfig
 
 
 class Environment(str, Enum):
@@ -166,6 +166,19 @@ class IdentityPlanKitConfig(BaseSettings):
         ge=1,
         le=100,
         description="Database connection pool size",
+    )
+    database_max_overflow: int = Field(
+        default=10,
+        ge=0,
+        le=100,
+        description="Maximum number of connections that can be created beyond pool_size.",
+    )
+    database_pool_recycle_seconds: int = Field(
+        default=3600,
+        ge=60,
+        le=86400,
+        description="Number of seconds before a connection is recycled. "
+        "Prevents stale connections from sitting in the pool.",
     )
     # P2 FIX: Statement timeout to prevent slow queries from holding connections
     database_statement_timeout_ms: int = Field(
@@ -356,6 +369,60 @@ class IdentityPlanKitConfig(BaseSettings):
         "Should be >= database_statement_timeout to prevent killing in-flight queries.",
     )
 
+    # Health checks
+    health_check_timeout_seconds: float = Field(
+        default=5.0,
+        ge=0.5,
+        le=60.0,
+        description="Timeout for individual component health checks in seconds.",
+    )
+
+    # Lockout (TTLs in seconds, per layer-standards)
+    lockout_max_attempts: int = Field(
+        default=5,
+        ge=1,
+        le=100,
+        description="Number of failed authentication attempts before lockout.",
+    )
+    lockout_duration_seconds: int = Field(
+        default=900,
+        ge=1,
+        le=86400,
+        description="Lockout duration in seconds (default 15 minutes).",
+    )
+    lockout_window_seconds: int = Field(
+        default=900,
+        ge=1,
+        le=86400,
+        description="Time window in seconds for counting failed attempts (default 15 minutes).",
+    )
+
+    # Cleanup scheduler
+    cleanup_max_consecutive_failures: int = Field(
+        default=3,
+        ge=1,
+        le=100,
+        description="Maximum consecutive cleanup failures before scheduler self-disables.",
+    )
+    cleanup_error_backoff_seconds: float = Field(
+        default=60.0,
+        ge=1.0,
+        le=3600.0,
+        description="Back-off duration in seconds when cleanup loop hits an error.",
+    )
+    token_cleanup_interval_hours: int = Field(
+        default=6,
+        ge=1,
+        le=168,
+        description="Interval between token-cleanup runs in hours.",
+    )
+    token_cleanup_batch_size: int = Field(
+        default=1000,
+        ge=10,
+        le=100000,
+        description="Number of expired token rows deleted per cleanup batch.",
+    )
+
     # Token refresh idempotency
     token_refresh_idempotency_ttl_seconds: int = Field(
         default=30,
@@ -436,10 +503,10 @@ class IdentityPlanKitConfig(BaseSettings):
 
     # Extension configuration for custom models/entities/DTOs
     # Not a Pydantic field - excluded from env var parsing
-    _extension_config: "ExtensionConfig | None" = None
+    _extension_config: ExtensionConfig | None = None
 
     @property
-    def extension_config(self) -> "ExtensionConfig | None":
+    def extension_config(self) -> ExtensionConfig | None:
         """
         Get the extension configuration.
 
@@ -449,7 +516,7 @@ class IdentityPlanKitConfig(BaseSettings):
 
         Example:
             ```python
-            from identity_plan_kit.shared.registry import (
+            from identity_plan_kit.registry import (
                 ExtensionConfig, ModelRegistry, EntityRegistry
             )
 
@@ -465,7 +532,7 @@ class IdentityPlanKitConfig(BaseSettings):
         """
         return self._extension_config
 
-    def set_extension_config(self, extension_config: "ExtensionConfig | None") -> None:
+    def set_extension_config(self, extension_config: ExtensionConfig | None) -> None:
         """
         Set the extension configuration.
 
@@ -478,7 +545,7 @@ class IdentityPlanKitConfig(BaseSettings):
         object.__setattr__(self, "_extension_config", extension_config)
 
     @model_validator(mode="after")
-    def _set_require_redis_default(self) -> "IdentityPlanKitConfig":
+    def _set_require_redis_default(self) -> IdentityPlanKitConfig:
         """
         Auto-set require_redis based on environment and redis_url.
 
@@ -495,7 +562,7 @@ class IdentityPlanKitConfig(BaseSettings):
         return self
 
     @model_validator(mode="after")
-    def _validate_admin_credentials(self) -> "IdentityPlanKitConfig":
+    def _validate_admin_credentials(self) -> IdentityPlanKitConfig:
         """
         Validate that admin credentials are provided together.
 
@@ -528,7 +595,7 @@ class IdentityPlanKitConfig(BaseSettings):
         cls,
         prefix: str = "IPK_",
         env_file: str | tuple[str, ...] | None = (".env.local", ".env"),
-    ) -> "IdentityPlanKitConfig":
+    ) -> IdentityPlanKitConfig:
         """
         Create configuration from environment variables with custom prefix.
 
@@ -589,7 +656,7 @@ class IdentityPlanKitConfig(BaseSettings):
         cls,
         settings: Any,
         mapping: Mapping[str, str] | None = None,
-    ) -> "IdentityPlanKitConfig":
+    ) -> IdentityPlanKitConfig:
         """
         Create configuration from any Pydantic settings object.
 
@@ -656,7 +723,7 @@ class IdentityPlanKitConfig(BaseSettings):
         return cls(**kwargs)
 
     @classmethod
-    def from_mapping(cls, **kwargs: Any) -> "IdentityPlanKitConfig":
+    def from_mapping(cls, **kwargs: Any) -> IdentityPlanKitConfig:
         """
         Create configuration from explicit keyword arguments.
 

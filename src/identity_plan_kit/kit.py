@@ -23,7 +23,7 @@ from identity_plan_kit.shared.error_formatter import (
     ErrorFormatter,
     RFC7807ErrorFormatter,
 )
-from identity_plan_kit.shared.exception_handlers import register_exception_handlers
+from identity_plan_kit.exception_handlers import register_exception_handlers
 from identity_plan_kit.shared.graceful_shutdown import (
     GracefulShutdownMiddleware,
     get_shutdown_state,
@@ -253,7 +253,10 @@ class IdentityPlanKit:
     def health_checker(self) -> HealthChecker:
         """Get health checker for registering custom health checks."""
         if self._health_checker is None:
-            self._health_checker = init_health_checker(version=__version__)
+            self._health_checker = init_health_checker(
+                version=__version__,
+                check_timeout=self._config.health_check_timeout_seconds,
+            )
         return self._health_checker
 
     @property
@@ -366,11 +369,20 @@ class IdentityPlanKit:
                 backend="redis" if self._auth_cache.is_redis else "in_memory",
             )
 
-        # Initialize services with session factory and extension config
+        # Initialize services with session factory and extension config.
+        # Build LockoutConfig from IdentityPlanKitConfig so IPK_LOCKOUT_*
+        # env vars actually take effect — otherwise AuthService falls back
+        # to LockoutConfig() module-level defaults regardless of config.
         extension_config = self._config.extension_config
+        lockout_config = LockoutConfig(
+            max_attempts=self._config.lockout_max_attempts,
+            lockout_duration_seconds=self._config.lockout_duration_seconds,
+            attempt_window_seconds=self._config.lockout_window_seconds,
+        )
         self._auth_service = AuthService(
             self._config,
             self._session_factory,
+            lockout_config=lockout_config,
             auth_cache=self._auth_cache,
             extension_config=extension_config,
         )
@@ -378,8 +390,6 @@ class IdentityPlanKit:
         self._plan_service = PlanService(
             self._config,
             self._session_factory,
-            plan_cache_ttl_seconds=self._config.plan_cache_ttl_seconds,
-            user_plan_cache_ttl_seconds=self._config.plan_cache_ttl_seconds,
             redis_url=self._config.redis_url,
             require_redis=self._config.require_redis or False,
             state_store_manager=get_state_store_manager(),
@@ -453,6 +463,8 @@ class IdentityPlanKit:
         }
 
         async with self._session_factory() as session:
+            # RoleModel uses UUIDPrimaryKeyMixin only (no TimestampMixin) — the
+            # roles table has no created_at/updated_at columns.
             for code, name in roles_to_seed.items():
                 await session.execute(
                     text(
@@ -462,11 +474,15 @@ class IdentityPlanKit:
                     ),
                     {"id": str(uuid7()), "code": code, "name": name},
                 )
+            # PlanModel inherits TimestampMixin via BaseModel. The Python-side
+            # ``default=lambda: datetime.now(UTC)`` only fires through the ORM,
+            # so raw INSERT must populate the timestamps explicitly — otherwise
+            # NOT-NULL fails on schemas without a DB-level ``server_default``.
             for code, name in plans_to_seed.items():
                 await session.execute(
                     text(
-                        "INSERT INTO plans (id, code, name) "
-                        "VALUES (:id, :code, :name) "
+                        "INSERT INTO plans (id, code, name, created_at, updated_at) "
+                        "VALUES (:id, :code, :name, NOW(), NOW()) "
                         "ON CONFLICT (code) DO NOTHING"
                     ),
                     {"id": str(uuid7()), "code": code, "name": name},
@@ -629,7 +645,9 @@ class IdentityPlanKit:
             plans_prefix=plans_prefix,
             health_prefix=health_prefix if include_health_routes else None,
             error_handlers=register_error_handlers,
-            error_formatter=type(error_formatter).__name__ if error_formatter else "DefaultErrorFormatter",
+            error_formatter=type(error_formatter).__name__
+            if error_formatter
+            else "DefaultErrorFormatter",
             request_id_middleware=include_request_id,
             metrics_enabled=self._metrics_manager is not None,
             metrics_prefix=metrics_prefix if self._metrics_manager else None,

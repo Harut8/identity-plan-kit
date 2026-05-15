@@ -22,7 +22,11 @@ FAILED_LOGIN_WARNING_THRESHOLD = 3
 
 # SECURITY FIX: Control email masking in audit logs via environment variable
 # Default to True for privacy protection
-MASK_PII_IN_AUDIT_LOGS = os.getenv("IPK_MASK_PII_IN_AUDIT_LOGS", "true").lower() in ("true", "1", "yes")
+MASK_PII_IN_AUDIT_LOGS = os.getenv("IPK_MASK_PII_IN_AUDIT_LOGS", "true").lower() in (
+    "true",
+    "1",
+    "yes",
+)
 
 
 def mask_email(email: str | None) -> str | None:
@@ -50,7 +54,10 @@ def mask_email(email: str | None) -> str | None:
         return None
 
     if not MASK_PII_IN_AUDIT_LOGS:
-        return email
+        # Even with masking disabled, never write attacker-supplied plaintext
+        # email into the audit log (any failed-login probe can drive this).
+        # Return a stable hash so operators retain correlation capability.
+        return f"[hash:{hashlib.sha256(email.encode()).hexdigest()[:16]}]"
 
     # SECURITY FIX: Always compute the hash to prevent timing attacks
     # The hash is computed regardless of whether we use it, ensuring
@@ -221,7 +228,7 @@ def audit_user_registered(
         AuditEvent(
             action=AuditAction.USER_REGISTERED,
             actor_id=user_id,
-            actor_email=email,
+            actor_email=mask_email(email),
             actor_ip=ip_address,
             actor_user_agent=user_agent,
             target_id=user_id,
@@ -245,7 +252,7 @@ def audit_user_authenticated(
         AuditEvent(
             action=AuditAction.USER_AUTHENTICATED,
             actor_id=user_id,
-            actor_email=email,
+            actor_email=mask_email(email),
             actor_ip=ip_address,
             actor_user_agent=user_agent,
             target_id=user_id,
@@ -349,10 +356,14 @@ def audit_account_locked(
     email: str | None = None,
     ip_address: str | None = None,
     failed_attempts: int = 0,
-    lock_duration_minutes: int = 0,
+    lock_duration_seconds: int = 0,
     request_id: str | None = None,
 ) -> None:
-    """Log account lockout event - WARNING severity."""
+    """Log account lockout event - WARNING severity.
+
+    Callers should pass an already-masked email (via :func:`mask_email`) to
+    avoid leaking plaintext PII into the audit log.
+    """
     log_audit_event(
         AuditEvent(
             action=AuditAction.SECURITY_ACCOUNT_LOCKED,
@@ -363,7 +374,7 @@ def audit_account_locked(
             details={
                 "email": email,
                 "failed_attempts": failed_attempts,
-                "lock_duration_minutes": lock_duration_minutes,
+                "lock_duration_seconds": lock_duration_seconds,
             },
             request_id=request_id,
         )
@@ -379,7 +390,11 @@ def audit_failed_login_attempt(
     request_id: str | None = None,
 ) -> None:
     """Log failed login attempt - INFO or WARNING based on count."""
-    severity = AuditSeverity.WARNING if attempt_count >= FAILED_LOGIN_WARNING_THRESHOLD else AuditSeverity.INFO
+    severity = (
+        AuditSeverity.WARNING
+        if attempt_count >= FAILED_LOGIN_WARNING_THRESHOLD
+        else AuditSeverity.INFO
+    )
     # SECURITY FIX: Mask email to prevent PII exposure in logs
     log_audit_event(
         AuditEvent(

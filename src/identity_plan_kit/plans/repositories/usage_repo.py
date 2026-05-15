@@ -1,17 +1,20 @@
 """Usage repository for tracking feature usage."""
 
 from calendar import monthrange
-from datetime import date
+from datetime import UTC, date, datetime
+from typing import Any
 from uuid import UUID
 
-from sqlalchemy import and_, select, update
+from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from identity_plan_kit.plans.domain.entities import FeatureUsage, PeriodType
 from identity_plan_kit.plans.models.feature_usage import FeatureUsageModel
+from identity_plan_kit.shared.exceptions import BaseError
 from identity_plan_kit.shared.logging import get_logger
+from identity_plan_kit.shared.repository import BaseRepository
 from identity_plan_kit.shared.uuid7 import uuid7
 
 logger = get_logger(__name__)
@@ -21,21 +24,31 @@ DEFAULT_LIFETIME_START_YEAR = 2000
 DEFAULT_LIFETIME_END_YEAR = 2100
 
 
-class QuotaExceededInRepoError(Exception):
-    """Raised when atomic quota check fails due to limit exceeded."""
+class QuotaExceededInRepoError(BaseError):
+    """Repo-internal signal that atomic quota check exceeded the limit.
+
+    Translated by the service layer into the public ``QuotaExceededError``.
+    """
+
+    code = "QUOTA_EXCEEDED_INTERNAL"
+    message = "Quota exceeded"
+    status_code = 429
 
     def __init__(self, current_usage: int, limit: int, requested: int) -> None:
         self.current_usage = current_usage
         self.limit = limit
         self.requested = requested
-        super().__init__(f"Quota exceeded: {current_usage}+{requested} > {limit}")
+        super().__init__(message="Quota exceeded")
 
 
-class UsageRepository:
+class UsageRepository(BaseRepository[FeatureUsageModel, FeatureUsage]):
     """Repository for feature usage data access."""
 
+    _model_class = FeatureUsageModel
+    _entity_class = FeatureUsage
+
     def __init__(self, session: AsyncSession) -> None:
-        self._session = session
+        super().__init__(session)
 
     async def get_current_usage(
         self,
@@ -88,6 +101,11 @@ class UsageRepository:
         Returns:
             New total usage
         """
+        # A negative or zero amount would let callers reset their counter
+        # via `feature_usage + amount` and bypass the quota.
+        if amount <= 0:
+            raise ValueError(f"amount must be a positive integer, got {amount}")
+
         start, end = self._get_period_range(period)
 
         # Upsert usage record
@@ -139,15 +157,23 @@ class UsageRepository:
         Raises:
             QuotaExceededInRepoError: If consumption would exceed limit
         """
+        # A negative or zero amount would let callers reset their counter
+        # via `feature_usage + amount` and bypass the quota.
+        if amount <= 0:
+            raise ValueError(f"amount must be a positive integer, got {amount}")
+
         start, end = self._get_period_range(period)
 
         # For unlimited, just record usage without checking
         if limit == -1:
             return await self.record_usage(user_plan_id, feature_id, amount, period)
 
-        # Check if initial amount exceeds limit (fast fail)
+        # Check if initial amount alone exceeds limit (fast fail).
+        # Fetch real current usage so the error surfaces accurate numbers
+        # to clients instead of a misleading current_usage=0.
         if amount > limit:
-            raise QuotaExceededInRepoError(current_usage=0, limit=limit, requested=amount)
+            current = await self.get_current_usage(user_plan_id, feature_id, period)
+            raise QuotaExceededInRepoError(current_usage=current, limit=limit, requested=amount)
 
         # Use INSERT...ON CONFLICT DO UPDATE with WHERE clause for atomic operation
         # This handles both new record creation and existing record update atomically
@@ -199,7 +225,7 @@ class UsageRepository:
         Returns:
             List of current usage records
         """
-        today = date.today()
+        today = datetime.now(UTC).date()
         stmt = (
             select(FeatureUsageModel)
             .options(selectinload(FeatureUsageModel.feature))
@@ -226,7 +252,7 @@ class UsageRepository:
             user_plan_id: User plan UUID
             feature_id: Feature UUID
         """
-        today = date.today()
+        today = datetime.now(UTC).date()
         stmt = (
             update(FeatureUsageModel)
             .where(
@@ -255,7 +281,7 @@ class UsageRepository:
         Returns:
             Number of usage records reset
         """
-        today = date.today()
+        today = datetime.now(UTC).date()
         stmt = (
             update(FeatureUsageModel)
             .where(
@@ -273,13 +299,17 @@ class UsageRepository:
         """
         Get start and end dates for a period.
 
+        Uses UTC so daily/monthly period boundaries don't shift with the
+        deploy server's local timezone — every other date computation in the
+        codebase uses ``datetime.now(UTC).date()``.
+
         Args:
             period: Period type
 
         Returns:
             Tuple of (start_date, end_date)
         """
-        today = date.today()
+        today = datetime.now(UTC).date()
 
         if period == PeriodType.DAILY:
             return today, today
@@ -294,7 +324,11 @@ class UsageRepository:
             date(DEFAULT_LIFETIME_END_YEAR, 12, 31),
         )
 
-    def _to_entity(self, model: FeatureUsageModel) -> FeatureUsage:
+    def _to_entity(
+        self,
+        model: FeatureUsageModel,
+        extra_fields: dict[str, Any] | None = None,  # noqa: ARG002 - matches BaseRepository contract
+    ) -> FeatureUsage:
         """
         Convert model to entity.
 

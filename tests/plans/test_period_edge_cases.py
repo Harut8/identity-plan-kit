@@ -38,8 +38,8 @@ class TestDailyPeriodCalculation:
         """Daily period starts and ends on same day."""
         repo = UsageRepository(MockSession())
 
-        with patch("identity_plan_kit.plans.repositories.usage_repo.date") as mock_date:
-            mock_date.today.return_value = date(2024, 6, 15)
+        with patch("identity_plan_kit.plans.repositories.usage_repo.datetime") as mock_dt:
+            mock_dt.now.return_value.date.return_value = date(2024, 6, 15)
 
             start, end = repo._get_period_range(PeriodType.DAILY)
 
@@ -50,8 +50,8 @@ class TestDailyPeriodCalculation:
         """Daily period works on Feb 29."""
         repo = UsageRepository(MockSession())
 
-        with patch("identity_plan_kit.plans.repositories.usage_repo.date") as mock_date:
-            mock_date.today.return_value = date(2024, 2, 29)
+        with patch("identity_plan_kit.plans.repositories.usage_repo.datetime") as mock_dt:
+            mock_dt.now.return_value.date.return_value = date(2024, 2, 29)
 
             start, end = repo._get_period_range(PeriodType.DAILY)
 
@@ -62,8 +62,8 @@ class TestDailyPeriodCalculation:
         """Daily period works on Dec 31."""
         repo = UsageRepository(MockSession())
 
-        with patch("identity_plan_kit.plans.repositories.usage_repo.date") as mock_date:
-            mock_date.today.return_value = date(2024, 12, 31)
+        with patch("identity_plan_kit.plans.repositories.usage_repo.datetime") as mock_dt:
+            mock_dt.now.return_value.date.return_value = date(2024, 12, 31)
 
             start, end = repo._get_period_range(PeriodType.DAILY)
 
@@ -74,8 +74,8 @@ class TestDailyPeriodCalculation:
         """Daily period works on Jan 1."""
         repo = UsageRepository(MockSession())
 
-        with patch("identity_plan_kit.plans.repositories.usage_repo.date") as mock_date:
-            mock_date.today.return_value = date(2025, 1, 1)
+        with patch("identity_plan_kit.plans.repositories.usage_repo.datetime") as mock_dt:
+            mock_dt.now.return_value.date.return_value = date(2025, 1, 1)
 
             start, end = repo._get_period_range(PeriodType.DAILY)
 
@@ -90,8 +90,8 @@ class TestMonthlyPeriodCalculation:
         """Monthly period covers full month."""
         repo = UsageRepository(MockSession())
 
-        with patch("identity_plan_kit.plans.repositories.usage_repo.date") as mock_date:
-            mock_date.today.return_value = date(2024, 6, 15)
+        with patch("identity_plan_kit.plans.repositories.usage_repo.datetime") as mock_dt:
+            mock_dt.now.return_value.date.return_value = date(2024, 6, 15)
 
             start, end = repo._get_period_range(PeriodType.MONTHLY)
 
@@ -102,8 +102,8 @@ class TestMonthlyPeriodCalculation:
         """Monthly period in 31-day month."""
         repo = UsageRepository(MockSession())
 
-        with patch("identity_plan_kit.plans.repositories.usage_repo.date") as mock_date:
-            mock_date.today.return_value = date(2024, 7, 15)  # July
+        with patch("identity_plan_kit.plans.repositories.usage_repo.datetime") as mock_dt:
+            mock_dt.now.return_value.date.return_value = date(2024, 7, 15)  # July
 
             start, end = repo._get_period_range(PeriodType.MONTHLY)
 
@@ -114,8 +114,8 @@ class TestMonthlyPeriodCalculation:
         """Monthly period in 30-day month."""
         repo = UsageRepository(MockSession())
 
-        with patch("identity_plan_kit.plans.repositories.usage_repo.date") as mock_date:
-            mock_date.today.return_value = date(2024, 4, 15)  # April
+        with patch("identity_plan_kit.plans.repositories.usage_repo.datetime") as mock_dt:
+            mock_dt.now.return_value.date.return_value = date(2024, 4, 15)  # April
 
             start, end = repo._get_period_range(PeriodType.MONTHLY)
 
@@ -126,8 +126,8 @@ class TestMonthlyPeriodCalculation:
         """Monthly period in February (non-leap year)."""
         repo = UsageRepository(MockSession())
 
-        with patch("identity_plan_kit.plans.repositories.usage_repo.date") as mock_date:
-            mock_date.today.return_value = date(2023, 2, 15)  # 2023 is not a leap year
+        with patch("identity_plan_kit.plans.repositories.usage_repo.datetime") as mock_dt:
+            mock_dt.now.return_value.date.return_value = date(2023, 2, 15)  # 2023 is not a leap year
 
             start, end = repo._get_period_range(PeriodType.MONTHLY)
 
@@ -138,8 +138,8 @@ class TestMonthlyPeriodCalculation:
         """Monthly period in February (leap year)."""
         repo = UsageRepository(MockSession())
 
-        with patch("identity_plan_kit.plans.repositories.usage_repo.date") as mock_date:
-            mock_date.today.return_value = date(2024, 2, 15)  # 2024 is a leap year
+        with patch("identity_plan_kit.plans.repositories.usage_repo.datetime") as mock_dt:
+            mock_dt.now.return_value.date.return_value = date(2024, 2, 15)  # 2024 is a leap year
 
             start, end = repo._get_period_range(PeriodType.MONTHLY)
 
@@ -150,8 +150,8 @@ class TestMonthlyPeriodCalculation:
         """Monthly period when today is first of month."""
         repo = UsageRepository(MockSession())
 
-        with patch("identity_plan_kit.plans.repositories.usage_repo.date") as mock_date:
-            mock_date.today.return_value = date(2024, 3, 1)
+        with patch("identity_plan_kit.plans.repositories.usage_repo.datetime") as mock_dt:
+            mock_dt.now.return_value.date.return_value = date(2024, 3, 1)
 
             start, end = repo._get_period_range(PeriodType.MONTHLY)
 
@@ -162,8 +162,8 @@ class TestMonthlyPeriodCalculation:
         """Monthly period when today is last of month."""
         repo = UsageRepository(MockSession())
 
-        with patch("identity_plan_kit.plans.repositories.usage_repo.date") as mock_date:
-            mock_date.today.return_value = date(2024, 3, 31)
+        with patch("identity_plan_kit.plans.repositories.usage_repo.datetime") as mock_dt:
+            mock_dt.now.return_value.date.return_value = date(2024, 3, 31)
 
             start, end = repo._get_period_range(PeriodType.MONTHLY)
 
@@ -196,8 +196,8 @@ class TestLeapYearHandling:
         """Monthly period includes Feb 29 in leap year."""
         repo = UsageRepository(MockSession())
 
-        with patch("identity_plan_kit.plans.repositories.usage_repo.date") as mock_date:
-            mock_date.today.return_value = date(2024, 2, 29)
+        with patch("identity_plan_kit.plans.repositories.usage_repo.datetime") as mock_dt:
+            mock_dt.now.return_value.date.return_value = date(2024, 2, 29)
 
             start, end = repo._get_period_range(PeriodType.MONTHLY)
 
@@ -208,8 +208,8 @@ class TestLeapYearHandling:
         """Year 2100 is correctly identified as non-leap."""
         repo = UsageRepository(MockSession())
 
-        with patch("identity_plan_kit.plans.repositories.usage_repo.date") as mock_date:
-            mock_date.today.return_value = date(2100, 2, 15)
+        with patch("identity_plan_kit.plans.repositories.usage_repo.datetime") as mock_dt:
+            mock_dt.now.return_value.date.return_value = date(2100, 2, 15)
 
             start, end = repo._get_period_range(PeriodType.MONTHLY)
 
@@ -254,13 +254,13 @@ class TestYearBoundaryTransitions:
         repo = UsageRepository(MockSession())
 
         # December
-        with patch("identity_plan_kit.plans.repositories.usage_repo.date") as mock_date:
-            mock_date.today.return_value = date(2024, 12, 31)
+        with patch("identity_plan_kit.plans.repositories.usage_repo.datetime") as mock_dt:
+            mock_dt.now.return_value.date.return_value = date(2024, 12, 31)
             dec_start, dec_end = repo._get_period_range(PeriodType.MONTHLY)
 
         # January (next year)
-        with patch("identity_plan_kit.plans.repositories.usage_repo.date") as mock_date:
-            mock_date.today.return_value = date(2025, 1, 1)
+        with patch("identity_plan_kit.plans.repositories.usage_repo.datetime") as mock_dt:
+            mock_dt.now.return_value.date.return_value = date(2025, 1, 1)
             jan_start, jan_end = repo._get_period_range(PeriodType.MONTHLY)
 
         # December should be complete month in 2024
@@ -278,12 +278,12 @@ class TestYearBoundaryTransitions:
         """Daily period transitions correctly at year boundary."""
         repo = UsageRepository(MockSession())
 
-        with patch("identity_plan_kit.plans.repositories.usage_repo.date") as mock_date:
-            mock_date.today.return_value = date(2024, 12, 31)
+        with patch("identity_plan_kit.plans.repositories.usage_repo.datetime") as mock_dt:
+            mock_dt.now.return_value.date.return_value = date(2024, 12, 31)
             dec_start, dec_end = repo._get_period_range(PeriodType.DAILY)
 
-        with patch("identity_plan_kit.plans.repositories.usage_repo.date") as mock_date:
-            mock_date.today.return_value = date(2025, 1, 1)
+        with patch("identity_plan_kit.plans.repositories.usage_repo.datetime") as mock_dt:
+            mock_dt.now.return_value.date.return_value = date(2025, 1, 1)
             jan_start, jan_end = repo._get_period_range(PeriodType.DAILY)
 
         assert dec_start == dec_end == date(2024, 12, 31)
@@ -319,8 +319,8 @@ class TestMonthBoundaryTransitions:
         # Get period for last day of current month
         _, last_day = monthrange(year, month)
 
-        with patch("identity_plan_kit.plans.repositories.usage_repo.date") as mock_date:
-            mock_date.today.return_value = date(year, month, last_day)
+        with patch("identity_plan_kit.plans.repositories.usage_repo.datetime") as mock_dt:
+            mock_dt.now.return_value.date.return_value = date(year, month, last_day)
             current_start, current_end = repo._get_period_range(PeriodType.MONTHLY)
 
         # Get period for first day of next month
@@ -329,8 +329,8 @@ class TestMonthBoundaryTransitions:
         else:
             next_year, next_month = year, month + 1
 
-        with patch("identity_plan_kit.plans.repositories.usage_repo.date") as mock_date:
-            mock_date.today.return_value = date(next_year, next_month, 1)
+        with patch("identity_plan_kit.plans.repositories.usage_repo.datetime") as mock_dt:
+            mock_dt.now.return_value.date.return_value = date(next_year, next_month, 1)
             next_start, next_end = repo._get_period_range(PeriodType.MONTHLY)
 
         # Verify no gap between months
@@ -344,8 +344,8 @@ class TestPeriodTypeHandling:
         """PeriodType.DAILY is handled correctly."""
         repo = UsageRepository(MockSession())
 
-        with patch("identity_plan_kit.plans.repositories.usage_repo.date") as mock_date:
-            mock_date.today.return_value = date(2024, 6, 15)
+        with patch("identity_plan_kit.plans.repositories.usage_repo.datetime") as mock_dt:
+            mock_dt.now.return_value.date.return_value = date(2024, 6, 15)
 
             start, end = repo._get_period_range(PeriodType.DAILY)
 
@@ -355,8 +355,8 @@ class TestPeriodTypeHandling:
         """PeriodType.MONTHLY is handled correctly."""
         repo = UsageRepository(MockSession())
 
-        with patch("identity_plan_kit.plans.repositories.usage_repo.date") as mock_date:
-            mock_date.today.return_value = date(2024, 6, 15)
+        with patch("identity_plan_kit.plans.repositories.usage_repo.datetime") as mock_dt:
+            mock_dt.now.return_value.date.return_value = date(2024, 6, 15)
 
             start, end = repo._get_period_range(PeriodType.MONTHLY)
 
@@ -381,8 +381,8 @@ class TestEdgeCaseDates:
         repo = UsageRepository(MockSession())
 
         # Dec 31, 2099
-        with patch("identity_plan_kit.plans.repositories.usage_repo.date") as mock_date:
-            mock_date.today.return_value = date(2099, 12, 31)
+        with patch("identity_plan_kit.plans.repositories.usage_repo.datetime") as mock_dt:
+            mock_dt.now.return_value.date.return_value = date(2099, 12, 31)
 
             start, end = repo._get_period_range(PeriodType.MONTHLY)
 
@@ -393,8 +393,8 @@ class TestEdgeCaseDates:
         """Period calculation works with early dates."""
         repo = UsageRepository(MockSession())
 
-        with patch("identity_plan_kit.plans.repositories.usage_repo.date") as mock_date:
-            mock_date.today.return_value = date(2000, 1, 1)
+        with patch("identity_plan_kit.plans.repositories.usage_repo.datetime") as mock_dt:
+            mock_dt.now.return_value.date.return_value = date(2000, 1, 1)
 
             start, end = repo._get_period_range(PeriodType.MONTHLY)
 
@@ -405,8 +405,8 @@ class TestEdgeCaseDates:
         """Feb 28 in non-leap year is last day."""
         repo = UsageRepository(MockSession())
 
-        with patch("identity_plan_kit.plans.repositories.usage_repo.date") as mock_date:
-            mock_date.today.return_value = date(2023, 2, 28)
+        with patch("identity_plan_kit.plans.repositories.usage_repo.datetime") as mock_dt:
+            mock_dt.now.return_value.date.return_value = date(2023, 2, 28)
 
             start, end = repo._get_period_range(PeriodType.MONTHLY)
 
@@ -422,9 +422,9 @@ class TestPeriodDurationConsistency:
 
         for month in range(1, 13):
             with patch(
-                "identity_plan_kit.plans.repositories.usage_repo.date"
-            ) as mock_date:
-                mock_date.today.return_value = date(2024, month, 15)
+                "identity_plan_kit.plans.repositories.usage_repo.datetime"
+            ) as mock_dt:
+                mock_dt.now.return_value.date.return_value = date(2024, month, 15)
 
                 start, end = repo._get_period_range(PeriodType.DAILY)
 
@@ -437,9 +437,9 @@ class TestPeriodDurationConsistency:
 
         for month in range(1, 13):
             with patch(
-                "identity_plan_kit.plans.repositories.usage_repo.date"
-            ) as mock_date:
-                mock_date.today.return_value = date(2024, month, 15)
+                "identity_plan_kit.plans.repositories.usage_repo.datetime"
+            ) as mock_dt:
+                mock_dt.now.return_value.date.return_value = date(2024, month, 15)
 
                 start, end = repo._get_period_range(PeriodType.MONTHLY)
 

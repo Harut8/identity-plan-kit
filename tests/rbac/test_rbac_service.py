@@ -53,7 +53,10 @@ class TestGetUserPermissions:
 
         assert result == expected_permissions
         mock_uow.rbac.get_role_permissions.assert_called_once_with(mock_user.role_id)
-        mock_cache.set.assert_called_once_with(mock_user.id, expected_permissions)
+        mock_cache.set.assert_called_once()
+        call_args = mock_cache.set.call_args
+        assert call_args.args == (mock_user.id, expected_permissions)
+        assert "fetched_at" in call_args.kwargs
 
     async def test_returns_cached_permissions_on_hit(
         self,
@@ -101,7 +104,10 @@ class TestGetUserPermissions:
         ):
             await service.get_user_permissions(mock_user.id, mock_user.role_id)
 
-        mock_cache.set.assert_called_once_with(mock_user.id, permissions)
+        mock_cache.set.assert_called_once()
+        call_args = mock_cache.set.call_args
+        assert call_args.args == (mock_user.id, permissions)
+        assert "fetched_at" in call_args.kwargs
 
 
 class TestCheckPermission:
@@ -193,7 +199,11 @@ class TestRequirePermission:
                     mock_user.id, mock_user.role_id, "admin:delete"
                 )
 
-        assert "admin:delete" in str(exc_info.value)
+        # The required permission code must NOT appear in the user-facing
+        # message (CWE-209 — leaks authz scheme). It is preserved as an
+        # attribute for server-side logging.
+        assert "admin:delete" not in str(exc_info.value)
+        assert exc_info.value.permission_code == "admin:delete"
 
 
 class TestRequireRole:
@@ -221,7 +231,10 @@ class TestRequireRole:
         with pytest.raises(PermissionDeniedError) as exc_info:
             await service.require_role("user", "admin")
 
-        assert "admin" in str(exc_info.value)
+        # The required role code must NOT appear in the user-facing message
+        # (CWE-209). The generic class-level message is used.
+        assert "admin" not in str(exc_info.value)
+        assert "Permission denied" in str(exc_info.value)
 
 
 class TestCacheInvalidation:

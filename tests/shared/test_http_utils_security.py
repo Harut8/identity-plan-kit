@@ -100,7 +100,8 @@ class TestIPv6Addresses:
         assert ip == "::ffff:192.0.2.1"
 
     def test_ipv6_mixed_chain(self):
-        """Chain of mixed IPv4 and IPv6 addresses."""
+        """Chain of mixed IPv4 and IPv6 addresses returns the rightmost
+        (proxy-appended) entry — that's the trustworthy one."""
         request = create_mock_request(
             headers={"X-Forwarded-For": "2001:db8::1, 192.168.1.1, 10.0.0.1"},
             client_host="10.0.0.1",
@@ -108,8 +109,7 @@ class TestIPv6Addresses:
 
         ip = get_client_ip(request, trust_proxy=True)
 
-        # Should return first IP (IPv6)
-        assert ip == "2001:db8::1"
+        assert ip == "10.0.0.1"
 
 
 class TestMalformedIPAddresses:
@@ -179,7 +179,8 @@ class TestMalformedIPAddresses:
         assert ip == malformed
 
     def test_very_long_header_value(self):
-        """Very long header value is handled without crash."""
+        """Very long header value is handled without crash, returning the
+        rightmost entry (proxy-appended) per the trusted-proxy rule."""
         long_value = "192.168.1.1, " * 1000 + "10.0.0.1"
         request = create_mock_request(
             headers={"X-Forwarded-For": long_value},
@@ -188,8 +189,7 @@ class TestMalformedIPAddresses:
 
         ip = get_client_ip(request, trust_proxy=True)
 
-        # Should extract first IP
-        assert ip == "192.168.1.1"
+        assert ip == "10.0.0.1"
 
 
 class TestIPSpoofingScenarios:

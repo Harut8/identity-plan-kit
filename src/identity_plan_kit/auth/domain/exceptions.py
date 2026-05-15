@@ -22,14 +22,21 @@ class InvalidCredentialsError(AuthError):
     message = "Invalid credentials"
 
 
-class TokenExpiredError(AuthError):
+class TokenError(AuthError):
+    """Base exception for JWT/refresh token errors."""
+
+    code = "TOKEN_ERROR"
+    message = "Token error"
+
+
+class TokenExpiredError(TokenError):
     """Token has expired."""
 
     code = "TOKEN_EXPIRED"
     message = "Token has expired"
 
 
-class TokenInvalidError(AuthError):
+class TokenInvalidError(TokenError):
     """Token is invalid or malformed."""
 
     code = "TOKEN_INVALID"

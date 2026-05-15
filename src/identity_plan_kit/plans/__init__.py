@@ -2,6 +2,7 @@
 
 from identity_plan_kit.plans.dependencies import (
     FeatureUsage,
+    feature_usage,
     requires_feature,
     requires_plan,
 )
@@ -51,6 +52,7 @@ __all__ = [
     "UserPlanNotFoundError",
     # Dependencies
     "FeatureUsage",
+    "feature_usage",
     "requires_feature",
     "requires_plan",
 ]

@@ -1,7 +1,7 @@
 """Plans domain entities."""
 
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import UTC, date, datetime
 from enum import Enum
 from typing import Any
 from uuid import UUID
@@ -100,13 +100,13 @@ class UserPlan:
     @property
     def is_active(self) -> bool:
         """Check if plan is currently active."""
-        today = date.today()
+        today = datetime.now(UTC).date()
         return self.started_at <= today <= self.ends_at
 
     @property
     def is_expired(self) -> bool:
         """Check if plan has expired."""
-        return date.today() > self.ends_at
+        return datetime.now(UTC).date() > self.ends_at
 
     def get_custom_limit(self, feature_code: str) -> int | None:
         """Get custom limit for a feature if defined."""
@@ -132,5 +132,5 @@ class FeatureUsage:
     @property
     def is_current_period(self) -> bool:
         """Check if this is the current usage period."""
-        today = date.today()
+        today = datetime.now(UTC).date()
         return self.start_period <= today <= self.end_period

@@ -88,3 +88,27 @@ class RateLimitError(BaseError):
     code = "RATE_LIMIT_EXCEEDED"
     message = "Rate limit exceeded"
     status_code = 429
+
+
+class StateStoreNotInitializedError(BaseError):
+    """State store has not been initialized (start() not called)."""
+
+    code = "STATE_STORE_NOT_INITIALIZED"
+    message = "State store not connected"
+    status_code = 503
+
+
+class DatabaseConnectionError(BaseError):
+    """Raised when database connection fails after retries."""
+
+    code = "DATABASE_CONNECTION_ERROR"
+    message = "Database connection failed"
+    status_code = 503
+
+
+class DatabaseStartupTimeoutError(BaseError):
+    """Raised when database startup exceeds timeout."""
+
+    code = "DATABASE_STARTUP_TIMEOUT"
+    message = "Database startup timed out"
+    status_code = 503

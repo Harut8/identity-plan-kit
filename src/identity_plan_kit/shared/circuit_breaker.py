@@ -8,6 +8,7 @@ from enum import Enum
 from functools import wraps
 from typing import TypeVar
 
+from identity_plan_kit.shared.exceptions import BaseError
 from identity_plan_kit.shared.logging import get_logger
 
 logger = get_logger(__name__)
@@ -34,13 +35,20 @@ class CircuitStats:
     state_changed_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
 
-class CircuitBreakerError(Exception):
+class CircuitBreakerError(BaseError):
     """Raised when circuit is open and request is rejected."""
+
+    code = "CIRCUIT_OPEN"
+    message = "Service temporarily unavailable"
+    status_code = 503
 
     def __init__(self, name: str, retry_after: float) -> None:
         self.name = name
         self.retry_after = retry_after
-        super().__init__(f"Circuit breaker '{name}' is open. Retry after {retry_after:.1f}s")
+        super().__init__(
+            message=f"Circuit breaker '{name}' is open. Retry after {retry_after:.1f}s",
+            details={"name": name, "retry_after": retry_after},
+        )
 
 
 class CircuitBreaker:
@@ -154,7 +162,10 @@ class CircuitBreaker:
         self._stats.successes += 1
         self._stats.last_success_time = datetime.now(UTC)
 
-        if self._state == CircuitState.HALF_OPEN and self._stats.successes >= self.success_threshold:
+        if (
+            self._state == CircuitState.HALF_OPEN
+            and self._stats.successes >= self.success_threshold
+        ):
             self._transition_to(CircuitState.CLOSED)
 
     def _record_failure(self) -> None:
@@ -191,39 +202,17 @@ class CircuitBreaker:
 
         @wraps(func)
         async def wrapper(*args: object, **kwargs: object) -> T:
-            # Optimistic read for the common case (CLOSED state)
-            # Avoids lock contention when circuit is healthy
-            current_state = self._state
-
-            if current_state == CircuitState.CLOSED:
-                # Fast path: circuit is closed, proceed without lock
-                pass
-            elif current_state == CircuitState.OPEN:
-                # Check if we should transition to half-open (requires lock)
-                async with self._lock:
-                    if not self._should_allow_request():
-                        retry_after = self._get_retry_after()
-                        logger.warning(
-                            "circuit_breaker_rejected",
-                            name=self.name,
-                            state=self._state.value,
-                            retry_after=retry_after,
-                        )
-                        raise CircuitBreakerError(self.name, retry_after)
-                    # State may have changed to HALF_OPEN in _should_allow_request
-                    if self._state == CircuitState.HALF_OPEN:
-                        self._half_open_calls += 1
-            else:  # HALF_OPEN
-                async with self._lock:
-                    if self._half_open_calls >= self.half_open_max_calls:
-                        retry_after = self._get_retry_after()
-                        logger.warning(
-                            "circuit_breaker_rejected",
-                            name=self.name,
-                            state=self._state.value,
-                            retry_after=retry_after,
-                        )
-                        raise CircuitBreakerError(self.name, retry_after)
+            async with self._lock:
+                if not self._should_allow_request():
+                    retry_after = self._get_retry_after()
+                    logger.warning(
+                        "circuit_breaker_rejected",
+                        name=self.name,
+                        state=self._state.value,
+                        retry_after=retry_after,
+                    )
+                    raise CircuitBreakerError(self.name, retry_after)
+                if self._state == CircuitState.HALF_OPEN:
                     self._half_open_calls += 1
 
             try:

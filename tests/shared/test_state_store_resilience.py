@@ -175,8 +175,16 @@ class TestRedisRetryLogic:
         except ImportError:
             pytest.skip("Redis not installed")
 
-    async def test_records_failure_on_each_retry(self, redis_store: RedisStateStore):
-        """Should record circuit breaker failure on each retry."""
+    async def test_records_single_failure_after_retry_budget_exhausted(
+        self, redis_store: RedisStateStore
+    ):
+        """Should record exactly one circuit-breaker failure after retries.
+
+        Recording per attempt would inflate the failure counter and trip the
+        circuit on a single transient blip even when the operation eventually
+        succeeds within the retry budget. Matches RedisAuthCache /
+        RedisPlanCache behaviour.
+        """
         try:
             import redis.asyncio as redis_lib
 
@@ -187,8 +195,8 @@ class TestRedisRetryLogic:
             except redis_lib.ConnectionError:
                 pass
 
-            # Should have recorded REDIS_RETRY_ATTEMPTS failures
-            assert redis_store._circuit_failures == REDIS_RETRY_ATTEMPTS
+            # Exactly one failure recorded after the retry budget is exhausted.
+            assert redis_store._circuit_failures == 1
         except ImportError:
             pytest.skip("Redis not installed")
 
@@ -203,13 +211,20 @@ class TestRedisRetryLogic:
         assert redis_store._circuit_successes >= 1
 
     async def test_circuit_breaker_rejects_during_open(self, redis_store: RedisStateStore):
-        """Should reject operations when circuit is open."""
+        """Should reject operations when circuit is open.
+
+        The store now raises ``CircuitBreakerError`` (a ``BaseError``
+        subclass) instead of bare ``RuntimeError`` so the global error
+        mapper can serialize it instead of producing a 500.
+        """
+        from identity_plan_kit.shared.circuit_breaker import CircuitBreakerError
+
         redis_store._circuit_state = RedisCircuitState.OPEN
         redis_store._circuit_opened_at = datetime.now(UTC)
 
         mock_func = AsyncMock(return_value="success")
 
-        with pytest.raises(RuntimeError, match="circuit breaker is open"):
+        with pytest.raises(CircuitBreakerError):
             await redis_store._execute_with_retry("test_op", mock_func)
 
         # Function should never be called

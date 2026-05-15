@@ -20,6 +20,12 @@ class RBACUnitOfWork(BaseUnitOfWork):
             # Commits automatically on successful exit
         ```
 
+    Read-only transaction (no commit, releases locks via rollback):
+        ```python
+        async with RBACUnitOfWork(session_factory, auto_commit=False) as uow:
+            role = await uow.rbac.get_role_by_id(role_id)
+        ```
+
     Usage with external session:
         ```python
         async with RBACUnitOfWork(session_factory, session=your_session) as uow:
@@ -34,8 +40,9 @@ class RBACUnitOfWork(BaseUnitOfWork):
         self,
         session_factory: async_sessionmaker[AsyncSession],
         session: AsyncSession | None = None,
+        auto_commit: bool = True,
     ) -> None:
-        super().__init__(session_factory, session=session)
+        super().__init__(session_factory, session=session, auto_commit=auto_commit)
         self.rbac: RBACRepository
 
     def _init_repositories(self) -> None:

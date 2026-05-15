@@ -8,6 +8,8 @@ from typing import Any
 
 import jwt
 from cryptography.fernet import Fernet, InvalidToken
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from passlib.context import CryptContext
 
 from identity_plan_kit.shared.logging import get_logger
@@ -16,24 +18,6 @@ logger = get_logger(__name__)
 
 # Password hashing context (for future password auth support)
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
-
-
-class TokenError(Exception):
-    """Base exception for token errors."""
-
-    pass
-
-
-class TokenExpiredError(TokenError):
-    """Token has expired."""
-
-    pass
-
-
-class TokenInvalidError(TokenError):
-    """Token is invalid or malformed."""
-
-    pass
 
 
 # Minimum secret key length for security
@@ -180,6 +164,15 @@ def decode_token(
         >>> user_id = claims["sub"]
     """
     _validate_secret_key(secret_key)
+    # Late-bind auth-domain exceptions to keep shared.security free of an
+    # auth-feature import at module load. Raising the canonical types ensures
+    # the registered FastAPI exception handlers fire (instead of falling
+    # through to the generic BaseError handler).
+    from identity_plan_kit.auth.domain.exceptions import (  # noqa: PLC0415
+        TokenExpiredError,
+        TokenInvalidError,
+    )
+
     try:
         # PyJWT requires options to be passed with 'verify_' prefix
         options = {"verify_exp": verify_exp}
@@ -194,7 +187,9 @@ def decode_token(
         logger.debug("token_expired")
         raise TokenExpiredError("Token has expired") from e
     except (jwt.DecodeError, jwt.InvalidTokenError) as e:
-        logger.warning("token_invalid", error=str(e))
+        # Log the exception type only — InvalidTokenError str() can include
+        # internal token detail useful to attackers with log read access.
+        logger.warning("token_invalid", error_type=type(e).__name__)
         raise TokenInvalidError("Token is invalid") from e
 
 
@@ -259,12 +254,18 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
 # =============================================================================
 
 
+# Domain-separation label so the Fernet cache key cannot collide with the JWT
+# signing key, even though both are derived from the same application secret.
+_CACHE_ENCRYPTION_HKDF_INFO = b"identity-plan-kit/v1/cache-encryption"
+
+
 def _derive_fernet_key(secret_key: str) -> bytes:
     """
-    Derive a Fernet-compatible key from the application secret.
+    Derive a Fernet-compatible key from the application secret using HKDF.
 
-    Fernet requires a 32-byte base64-encoded key. We derive this from
-    the secret_key using SHA-256 to ensure consistent key length.
+    HKDF (RFC 5869) provides domain separation via the ``info`` parameter,
+    so the cache encryption key cannot be confused with the JWT signing key
+    even though both originate from the same ``secret_key``.
 
     Args:
         secret_key: The application secret key
@@ -272,9 +273,13 @@ def _derive_fernet_key(secret_key: str) -> bytes:
     Returns:
         Base64-encoded 32-byte key suitable for Fernet
     """
-    # SHA-256 produces exactly 32 bytes
-    key_bytes = hashlib.sha256(secret_key.encode()).digest()
-    return base64.urlsafe_b64encode(key_bytes)
+    derived = HKDF(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=None,
+        info=_CACHE_ENCRYPTION_HKDF_INFO,
+    ).derive(secret_key.encode())
+    return base64.urlsafe_b64encode(derived)
 
 
 def encrypt_for_cache(data: str, secret_key: str) -> str:
@@ -328,5 +333,7 @@ def decrypt_from_cache(encrypted_data: str, secret_key: str) -> str | None:
         decrypted = fernet.decrypt(encrypted_data.encode())
         return decrypted.decode()
     except (InvalidToken, ValueError) as e:
-        logger.warning("cache_decryption_failed", error=str(e))
+        # Log only the exception type; str(e) on InvalidToken/ValueError can
+        # include internal cipher detail.
+        logger.warning("cache_decryption_failed", error_type=type(e).__name__)
         return None

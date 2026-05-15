@@ -3,7 +3,7 @@
 from datetime import UTC, datetime
 from uuid import UUID
 
-from sqlalchemy import DateTime
+from sqlalchemy import DateTime, func
 from sqlalchemy.orm import Mapped, declared_attr, mapped_column
 
 from identity_plan_kit.shared.database import Base
@@ -14,6 +14,10 @@ class TimestampMixin:
     """
     Mixin that adds created_at and updated_at columns.
 
+    Both Python-side (``default``) and DB-side (``server_default``) defaults
+    are set so timestamps populate even on raw SQL inserts (e.g., seed scripts
+    that bypass the ORM) and so ``create_all`` matches the alembic schema.
+
     Usage:
         class MyModel(Base, TimestampMixin):
             __tablename__ = "my_table"
@@ -23,12 +27,14 @@ class TimestampMixin:
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=lambda: datetime.now(UTC),
+        server_default=func.now(),
         nullable=False,
     )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=lambda: datetime.now(UTC),
         onupdate=lambda: datetime.now(UTC),
+        server_default=func.now(),
         nullable=False,
     )
 

@@ -9,14 +9,13 @@ from uuid import UUID
 from sqlalchemy import BigInteger, Date, ForeignKey, Index, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from identity_plan_kit.shared.database import Base
-from identity_plan_kit.shared.models import UUIDPrimaryKeyMixin
+from identity_plan_kit.shared.models import BaseModel
 
 if TYPE_CHECKING:
     from identity_plan_kit.plans.models.feature import FeatureModel
 
 
-class FeatureUsageModel(Base, UUIDPrimaryKeyMixin):
+class FeatureUsageModel(BaseModel):
     """
     Feature usage database model.
 

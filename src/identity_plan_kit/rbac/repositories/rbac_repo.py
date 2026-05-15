@@ -3,6 +3,7 @@
 from uuid import UUID
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -10,27 +11,24 @@ from identity_plan_kit.rbac.domain.entities import Permission, PermissionType, R
 from identity_plan_kit.rbac.models.permission import PermissionModel
 from identity_plan_kit.rbac.models.role import RoleModel
 from identity_plan_kit.rbac.models.role_permission import RolePermissionModel
+from identity_plan_kit.shared.exceptions import ConflictError
 from identity_plan_kit.shared.logging import get_logger
+from identity_plan_kit.shared.repository import BaseRepository
 
 logger = get_logger(__name__)
 
 
-class RBACRepository:
-    """Repository for RBAC data access."""
+class RBACRepository(BaseRepository[RoleModel, Role]):
+    """Repository for RBAC data access (roles, permissions, role_permissions)."""
+
+    _model_class: type[RoleModel] = RoleModel
+    _entity_class: type[Role] = Role
 
     def __init__(self, session: AsyncSession) -> None:
-        self._session = session
+        super().__init__(session)
 
     async def get_role_by_id(self, role_id: UUID) -> Role | None:
-        """
-        Get role by ID with permissions.
-
-        Args:
-            role_id: Role UUID
-
-        Returns:
-            Role entity with permissions or None
-        """
+        """Get role by ID with permissions, or None if not found."""
         stmt = (
             select(RoleModel)
             .options(
@@ -47,15 +45,7 @@ class RBACRepository:
         return self._role_to_entity(model)
 
     async def get_role_by_code(self, code: str) -> Role | None:
-        """
-        Get role by code with permissions.
-
-        Args:
-            code: Role code (e.g., "admin")
-
-        Returns:
-            Role entity with permissions or None
-        """
+        """Get role by code with permissions, or None if not found."""
         stmt = (
             select(RoleModel)
             .options(
@@ -73,32 +63,24 @@ class RBACRepository:
 
     async def get_role_permissions(self, role_id: UUID) -> set[str]:
         """
-        Get all permission codes for a role.
+        Get all role-type permission codes for a role.
 
-        Args:
-            role_id: Role UUID
-
-        Returns:
-            Set of permission codes
+        Filters by `PermissionType.ROLE` so plan-type permissions accidentally
+        linked to a role are never returned via the role grant path.
         """
         stmt = (
             select(PermissionModel.code)
-            .join(RolePermissionModel)
-            .where(RolePermissionModel.role_id == role_id)
+            .join(RolePermissionModel, RolePermissionModel.permission_id == PermissionModel.id)
+            .where(
+                RolePermissionModel.role_id == role_id,
+                PermissionModel.type == PermissionType.ROLE.value,
+            )
         )
         result = await self._session.execute(stmt)
         return {row[0] for row in result.fetchall()}
 
     async def get_permission_by_code(self, code: str) -> Permission | None:
-        """
-        Get permission by code.
-
-        Args:
-            code: Permission code (e.g., "users:read")
-
-        Returns:
-            Permission entity or None
-        """
+        """Get permission by code, or None if not found."""
         stmt = select(PermissionModel).where(PermissionModel.code == code)
         result = await self._session.execute(stmt)
         model = result.scalar_one_or_none()
@@ -109,12 +91,7 @@ class RBACRepository:
         return self._permission_to_entity(model)
 
     async def get_all_roles(self) -> list[Role]:
-        """
-        Get all roles with permissions.
-
-        Returns:
-            List of role entities
-        """
+        """Get all roles with permissions."""
         stmt = (
             select(RoleModel)
             .options(
@@ -128,38 +105,32 @@ class RBACRepository:
         return [self._role_to_entity(m) for m in models]
 
     async def create_role(self, code: str, name: str) -> Role:
-        """
-        Create a new role.
-
-        Args:
-            code: Role code
-            name: Role display name
-
-        Returns:
-            Created role entity
-        """
+        """Create a new role. Raises ConflictError on duplicate code."""
         model = RoleModel(code=code, name=name)
         self._session.add(model)
-        await self._session.flush()
+        try:
+            await self._session.flush()
+        except IntegrityError as e:
+            raise ConflictError(
+                message="Role with this code already exists",
+                details={"code": code},
+            ) from e
 
         logger.info("role_created", role_id=str(model.id), code=code)
 
         return Role(id=model.id, code=model.code, name=model.name)
 
     async def create_permission(self, code: str, type: PermissionType) -> Permission:
-        """
-        Create a new permission.
-
-        Args:
-            code: Permission code
-            type: Permission type (role or plan)
-
-        Returns:
-            Created permission entity
-        """
+        """Create a new permission. Raises ConflictError on duplicate code."""
         model = PermissionModel(code=code, type=type.value)
         self._session.add(model)
-        await self._session.flush()
+        try:
+            await self._session.flush()
+        except IntegrityError as e:
+            raise ConflictError(
+                message="Permission with this code already exists",
+                details={"code": code},
+            ) from e
 
         logger.info("permission_created", permission_id=str(model.id), code=code)
 
@@ -170,16 +141,16 @@ class RBACRepository:
         role_id: UUID,
         permission_id: UUID,
     ) -> None:
-        """
-        Assign a permission to a role.
-
-        Args:
-            role_id: Role UUID
-            permission_id: Permission UUID
-        """
+        """Assign a permission to a role. Raises ConflictError if already assigned."""
         model = RolePermissionModel(role_id=role_id, permission_id=permission_id)
         self._session.add(model)
-        await self._session.flush()
+        try:
+            await self._session.flush()
+        except IntegrityError as e:
+            raise ConflictError(
+                message="Permission already assigned to role",
+                details={"role_id": str(role_id), "permission_id": str(permission_id)},
+            ) from e
 
         logger.info(
             "permission_assigned",

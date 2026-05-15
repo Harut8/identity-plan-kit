@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, ClassVar
 from uuid import UUID
 
 
@@ -85,15 +85,18 @@ class UserProvider:
     Links a user to an external OAuth provider (e.g., Google).
     """
 
+    # Provider codes recognized by the domain. Add new providers here when
+    # wiring up additional OAuth backends. ClassVar so the dataclass machinery
+    # doesn't treat it as a constructor field.
+    VALID_PROVIDER_CODES: ClassVar[frozenset[str]] = frozenset({"google"})
+
     id: UUID
     user_id: UUID
     code: str  # e.g., "google"
     external_user_id: str  # Provider's user ID
 
     def __post_init__(self) -> None:
-        """Validate entity after initialization."""
-        valid_codes = {"google"}  # Extend as needed
-        if self.code not in valid_codes:
+        if self.code not in self.VALID_PROVIDER_CODES:
             raise ValueError(f"Invalid provider code: {self.code}")
 
 

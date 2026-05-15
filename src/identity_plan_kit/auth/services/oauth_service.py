@@ -18,6 +18,12 @@ from tenacity import (
 from identity_plan_kit.auth.domain.exceptions import OAuthError
 from identity_plan_kit.config import IdentityPlanKitConfig
 from identity_plan_kit.shared.circuit_breaker import CircuitBreaker, CircuitBreakerError
+from identity_plan_kit.shared.constants import (
+    DEFAULT_RETRY_ATTEMPTS,
+    OAUTH_MAX_CONCURRENT_CALLS,
+    OAUTH_SEMAPHORE_ACQUIRE_TIMEOUT,
+)
+from identity_plan_kit.shared.exceptions import BaseError
 from identity_plan_kit.shared.logging import get_logger
 
 logger = get_logger(__name__)
@@ -26,16 +32,16 @@ GOOGLE_AUTHORIZE_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"  # noqa: S105
 GOOGLE_USERINFO_URL = "https://www.googleapis.com/oauth2/v3/userinfo"
 
-# HTTP timeout configuration
+# HTTP timeout configuration. Connect/pool kept tight; read/write longer to
+# accommodate occasional Google latency on userinfo.
 HTTP_TIMEOUT = httpx.Timeout(
-    connect=5.0,  # Connection timeout
-    read=10.0,  # Read timeout
-    write=10.0,  # Write timeout
-    pool=5.0,  # Pool timeout
+    connect=5.0,
+    read=10.0,
+    write=10.0,
+    pool=5.0,
 )
 
-# Retry configuration for transient network errors
-# Only retry on network errors, NOT on HTTP 4xx errors (those indicate bad requests)
+# Retry only on transient network errors. HTTP 4xx (bad request) is never retried.
 RETRYABLE_EXCEPTIONS = (
     httpx.ConnectError,
     httpx.ConnectTimeout,
@@ -46,7 +52,7 @@ RETRYABLE_EXCEPTIONS = (
     ConnectionError,
 )
 
-MAX_RETRY_ATTEMPTS = 3
+MAX_RETRY_ATTEMPTS = DEFAULT_RETRY_ATTEMPTS
 
 # HTTP status code ranges for error handling
 HTTP_CLIENT_ERROR_MIN = 400
@@ -54,10 +60,9 @@ HTTP_CLIENT_ERROR_MAX = 500
 RETRY_MIN_WAIT = 0.5  # seconds
 RETRY_MAX_WAIT = 5.0  # seconds
 
-# P2 FIX: Bulkhead - maximum concurrent calls to Google OAuth
-DEFAULT_MAX_CONCURRENT_CALLS = 10
-# Timeout for semaphore acquisition (prevents indefinite waiting)
-SEMAPHORE_ACQUIRE_TIMEOUT = 30.0  # seconds
+# Bulkhead and semaphore acquire timeout sourced from shared constants.
+DEFAULT_MAX_CONCURRENT_CALLS = OAUTH_MAX_CONCURRENT_CALLS
+SEMAPHORE_ACQUIRE_TIMEOUT = OAUTH_SEMAPHORE_ACQUIRE_TIMEOUT
 
 
 @dataclass
@@ -90,10 +95,12 @@ class GoogleUserInfo:
     picture: str | None  # Profile picture URL
 
 
-class SemaphoreTimeoutError(Exception):
+class SemaphoreTimeoutError(BaseError):
     """Raised when semaphore acquisition times out."""
 
-    pass
+    code = "OAUTH_SEMAPHORE_TIMEOUT"
+    message = "OAuth service overloaded"
+    status_code = 503
 
 
 class GoogleOAuthService:
@@ -144,18 +151,19 @@ class GoogleOAuthService:
         """
         Acquire semaphore with timeout.
 
+        `asyncio.Semaphore.acquire()` returns None on success and raises on
+        cancellation, so we don't need a truthiness check on the return value.
+        On timeout we raise without holding the semaphore — the caller's
+        finally must guard release with an `acquired` flag.
+
         Raises:
             SemaphoreTimeoutError: If semaphore cannot be acquired within timeout
         """
         try:
-            acquired = await asyncio.wait_for(
+            await asyncio.wait_for(
                 self._semaphore.acquire(),
                 timeout=self._semaphore_timeout,
             )
-            if not acquired:
-                raise SemaphoreTimeoutError(
-                    f"Failed to acquire OAuth semaphore within {self._semaphore_timeout}s"
-                )
         except TimeoutError as e:
             logger.warning(
                 "oauth_semaphore_timeout",
@@ -243,9 +251,14 @@ class GoogleOAuthService:
             reraise=True,
         )
         async def _do_exchange() -> dict[str, Any]:
-            # P2 FIX: Bulkhead with timeout - limit concurrent calls to Google
-            await self._acquire_semaphore()
+            # Bulkhead with timeout. `acquired` flag prevents over-release of the
+            # semaphore when `_acquire_semaphore()` itself raises (timeout) —
+            # otherwise `finally` would increment the counter without a matching
+            # decrement, slowly defeating the bulkhead.
+            acquired = False
             try:
+                await self._acquire_semaphore()
+                acquired = True
                 async with AsyncOAuth2Client(
                     client_id=self._client_id,
                     client_secret=self._client_secret,
@@ -264,10 +277,8 @@ class GoogleOAuthService:
                             "oauth_code_exchange_timeout",
                             provider="google",
                         )
-                        # Re-raise as retryable if it's a timeout
                         raise
                     except httpx.HTTPStatusError as e:
-                        # HTTP errors (4xx, 5xx) - don't retry 4xx
                         if HTTP_CLIENT_ERROR_MIN <= e.response.status_code < HTTP_CLIENT_ERROR_MAX:
                             logger.exception(
                                 "oauth_code_exchange_client_error",
@@ -275,10 +286,9 @@ class GoogleOAuthService:
                                 status=e.response.status_code,
                             )
                             raise OAuthError(
-                                message=f"Failed to exchange code: {e}",
+                                message="Failed to exchange authorization code",
                                 provider="google",
                             ) from e
-                        # 5xx errors are transient, will be retried
                         logger.warning(
                             "oauth_code_exchange_server_error",
                             provider="google",
@@ -296,7 +306,8 @@ class GoogleOAuthService:
                             provider="google",
                         ) from e
             finally:
-                self._semaphore.release()
+                if acquired:
+                    self._semaphore.release()
 
         return await _do_exchange()
 
@@ -347,9 +358,11 @@ class GoogleOAuthService:
             reraise=True,
         )
         async def _do_fetch() -> GoogleUserInfo:
-            # P2 FIX: Bulkhead with timeout - limit concurrent calls to Google
-            await self._acquire_semaphore()
+            # Bulkhead with timeout — see _do_exchange for why we use `acquired`.
+            acquired = False
             try:
+                await self._acquire_semaphore()
+                acquired = True
                 async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
                     try:
                         response = await client.get(
@@ -411,7 +424,8 @@ class GoogleOAuthService:
                             provider="google",
                         ) from e
             finally:
-                self._semaphore.release()
+                if acquired:
+                    self._semaphore.release()
 
         return await _do_fetch()
 

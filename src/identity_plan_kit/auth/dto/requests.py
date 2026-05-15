@@ -2,7 +2,7 @@
 
 from typing import Any
 
-from pydantic import Field
+from pydantic import Field, field_validator
 
 from identity_plan_kit.shared.schemas import BaseRequest
 
@@ -64,3 +64,11 @@ class UpdateProfileRequest(BaseRequest):
         default=None,
         description="Metadata to merge into existing metadata, or null to clear all metadata",
     )
+
+    @field_validator("picture_url", mode="before")
+    @classmethod
+    def _normalize_picture_url(cls, value: str | None) -> str | None:
+        """Treat empty string as 'clear' (None) — explicit semantics for clients."""
+        if value == "":
+            return None
+        return value

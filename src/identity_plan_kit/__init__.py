@@ -76,14 +76,14 @@ from identity_plan_kit.shared.error_formatter import (
     ErrorFormatter,
     RFC7807ErrorFormatter,
 )
-from identity_plan_kit.shared.schemas import ResponseModel
-from identity_plan_kit.shared.exception_handlers import register_exception_handlers
+from identity_plan_kit.exception_handlers import register_exception_handlers
 from identity_plan_kit.shared.lockout import AccountLockedError, LockoutConfig
 from identity_plan_kit.shared.metrics import (
     MetricsManager,
     get_metrics_manager,
     is_prometheus_available,
 )
+from identity_plan_kit.shared.schemas import ResponseModel
 from identity_plan_kit.shared.state_store import StateStoreManager
 from identity_plan_kit.shared.uow import BaseUnitOfWork
 

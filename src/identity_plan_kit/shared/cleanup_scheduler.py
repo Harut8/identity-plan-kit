@@ -45,6 +45,10 @@ class CleanupConfig:
     # Jitter to prevent thundering herd (percentage of interval)
     jitter_percent: float = 0.1
 
+    # Reliability tuning
+    max_consecutive_failures: int = 3
+    error_backoff_seconds: float = 60.0
+
 
 class CleanupScheduler:
     """
@@ -91,7 +95,6 @@ class CleanupScheduler:
         self._last_run: datetime | None = None
         self._total_cleaned: int = 0
         self._consecutive_failures: int = 0
-        self._max_consecutive_failures: int = 3  # Stop after 3 consecutive failures
         self._lock = threading.Lock()  # Protects _running and _task
 
     @property
@@ -121,14 +124,22 @@ class CleanupScheduler:
                 return
 
             self._running = True
-            self._task = asyncio.create_task(self._run_loop())
-            # RELIABILITY FIX: Add task supervision to detect unexpected failures
-            self._task.add_done_callback(self._handle_task_done)
-            logger.info(
-                "cleanup_scheduler_started",
-                interval=str(self._config.token_cleanup_interval),
-                batch_size=self._config.token_cleanup_batch_size,
-            )
+
+        # asyncio.create_task is called outside the threading.Lock so the
+        # done-callback (which reacquires the lock) cannot deadlock against
+        # a concurrent stop()/start() invocation from another thread. This
+        # is safe in single-thread async because the coroutine only starts
+        # on the next event-loop turn — by then the lock is released and
+        # self._task is assigned.
+        task = asyncio.create_task(self._run_loop())
+        task.add_done_callback(self._handle_task_done)
+        with self._lock:
+            self._task = task
+        logger.info(
+            "cleanup_scheduler_started",
+            interval=str(self._config.token_cleanup_interval),
+            batch_size=self._config.token_cleanup_batch_size,
+        )
 
     def _handle_task_done(self, task: asyncio.Task[None]) -> None:
         """
@@ -161,13 +172,14 @@ class CleanupScheduler:
 
     def _attempt_restart(self) -> None:
         """Attempt to restart the cleanup task after failure."""
+        max_failures = self._config.max_consecutive_failures
         with self._lock:
             if not self._running:
                 return
 
             self._consecutive_failures += 1
 
-            if self._consecutive_failures >= self._max_consecutive_failures:
+            if self._consecutive_failures >= max_failures:
                 logger.critical(
                     "cleanup_scheduler_max_failures_reached",
                     consecutive_failures=self._consecutive_failures,
@@ -179,10 +191,15 @@ class CleanupScheduler:
             logger.warning(
                 "cleanup_scheduler_restarting",
                 consecutive_failures=self._consecutive_failures,
-                max_failures=self._max_consecutive_failures,
+                max_failures=max_failures,
             )
-            self._task = asyncio.create_task(self._run_loop())
-            self._task.add_done_callback(self._handle_task_done)
+
+        # Same as start(): create_task outside the lock to avoid threading
+        # deadlock with the done-callback that reacquires the lock.
+        task = asyncio.create_task(self._run_loop())
+        task.add_done_callback(self._handle_task_done)
+        with self._lock:
+            self._task = task
 
     def stop(self) -> None:
         """Stop the cleanup scheduler."""
@@ -208,9 +225,16 @@ class CleanupScheduler:
                 interval = self._config.token_cleanup_interval
                 jitter_seconds = interval.total_seconds() * self._config.jitter_percent
 
-                # random.uniform is fine for jitter (not cryptographic)
-                actual_interval = interval.total_seconds() + random.uniform(  # noqa: S311
-                    -jitter_seconds, jitter_seconds
+                # random.uniform is fine for jitter (not cryptographic).
+                # Clamp to >= 0 so a misconfigured jitter_percent (>= 1.0)
+                # cannot produce a negative sleep, which would raise
+                # ValueError, hit the except below, and tight-loop.
+                actual_interval = max(
+                    0.0,
+                    interval.total_seconds()
+                    + random.uniform(  # noqa: S311
+                        -jitter_seconds, jitter_seconds
+                    ),
                 )
 
                 await asyncio.sleep(actual_interval)
@@ -226,7 +250,7 @@ class CleanupScheduler:
                     error=str(e),
                 )
                 # Continue running despite errors
-                await asyncio.sleep(60)  # Back off for a minute on error
+                await asyncio.sleep(self._config.error_backoff_seconds)
 
     async def run_cleanup(self) -> int:
         """
@@ -330,6 +354,19 @@ def create_cleanup_scheduler_for_kit(
     # Check for required method instead of importing to avoid circular import
     if not hasattr(kit, "cleanup_expired_tokens") or not callable(kit.cleanup_expired_tokens):
         raise TypeError("Expected IdentityPlanKit instance with cleanup_expired_tokens method")
+
+    # If the caller didn't provide explicit overrides, derive defaults from
+    # the kit's IdentityPlanKitConfig so operators can tune cleanup timing
+    # via env vars (per layer-standards: never hardcode TTLs/intervals).
+    if config is None:
+        kit_config = getattr(kit, "_config", None) or getattr(kit, "config", None)
+        if kit_config is not None:
+            config = CleanupConfig(
+                token_cleanup_interval=timedelta(hours=kit_config.token_cleanup_interval_hours),
+                token_cleanup_batch_size=kit_config.token_cleanup_batch_size,
+                max_consecutive_failures=kit_config.cleanup_max_consecutive_failures,
+                error_backoff_seconds=kit_config.cleanup_error_backoff_seconds,
+            )
 
     return CleanupScheduler(
         cleanup_func=kit.cleanup_expired_tokens,

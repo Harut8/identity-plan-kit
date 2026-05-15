@@ -5,9 +5,10 @@ import json
 import random
 import time
 from abc import ABC, abstractmethod
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, date, timedelta
+from datetime import UTC, datetime, timedelta
 from enum import Enum
 from typing import Any
 from uuid import UUID
@@ -19,8 +20,9 @@ from identity_plan_kit.plans.cache.serializers import (
     plan_to_dict,
     user_plan_to_dict,
 )
-from identity_plan_kit.plans.domain.entities import Plan, PlanLimit, PeriodType, UserPlan
+from identity_plan_kit.plans.domain.entities import Plan, UserPlan
 from identity_plan_kit.shared.constants import (
+    DEFAULT_MAX_CACHE_ENTRIES,
     REDIS_CIRCUIT_FAILURE_THRESHOLD,
     REDIS_CIRCUIT_HALF_OPEN_MAX_CALLS,
     REDIS_CIRCUIT_RECOVERY_TIMEOUT,
@@ -40,6 +42,7 @@ class CacheCircuitState(Enum):
     CLOSED = "closed"
     OPEN = "open"
     HALF_OPEN = "half_open"
+
 
 # Optional Redis support
 try:
@@ -124,24 +127,34 @@ class InMemoryUserPlanCache(AbstractUserPlanCache):
         In-memory cache invalidation only affects the local instance.
     """
 
-    def __init__(self, ttl_seconds: int = 300) -> None:
+    def __init__(
+        self,
+        ttl_seconds: int = 300,
+        max_entries: int = DEFAULT_MAX_CACHE_ENTRIES,
+    ) -> None:
         """
         Initialize user plan cache.
 
         Args:
             ttl_seconds: Cache TTL in seconds (default: 5 minutes, 0 to disable)
+            max_entries: Maximum number of entries to cache (LRU eviction)
         """
         self._ttl = timedelta(seconds=ttl_seconds)
         self._ttl_seconds = ttl_seconds
-        self._cache: dict[UUID, UserPlanCacheEntry] = {}
+        self._max_entries = max_entries
+        self._cache: OrderedDict[UUID, UserPlanCacheEntry] = OrderedDict()
         self._write_lock = asyncio.Lock()
         self._enabled = ttl_seconds > 0
-        self._invalidated_at: dict[UUID, float] = {}
+        self._invalidated_at: OrderedDict[UUID, float] = OrderedDict()
         self._global_invalidated_at: float = 0.0
 
     async def get(self, user_id: UUID) -> tuple[UserPlan, Plan] | None:
         """
         Get cached user plan by user ID.
+
+        Reads are intentionally lock-free for hot-path performance; writes
+        are serialised via ``_write_lock`` with timestamp-based stale-write
+        rejection.
 
         Args:
             user_id: User UUID
@@ -211,7 +224,11 @@ class InMemoryUserPlanCache(AbstractUserPlanCache):
                 expires_at=datetime.now(UTC) + self._ttl,
                 fetched_at=fetched_at or time.monotonic(),
             )
+            # LRU: bump to most-recently-used; evict oldest if over capacity
             self._cache[user_id] = entry
+            self._cache.move_to_end(user_id)
+            if len(self._cache) > self._max_entries:
+                self._cache.popitem(last=False)
             return True
 
     async def invalidate(self, user_id: UUID) -> None:
@@ -223,7 +240,13 @@ class InMemoryUserPlanCache(AbstractUserPlanCache):
         """
         async with self._write_lock:
             self._invalidated_at[user_id] = time.monotonic()
+            self._invalidated_at.move_to_end(user_id)
             self._cache.pop(user_id, None)
+
+            # LRU eviction: bound the invalidation timestamp dict too
+            if len(self._invalidated_at) > self._max_entries:
+                self._invalidated_at.popitem(last=False)
+
             logger.debug("user_plan_cache_invalidated", user_id=str(user_id))
 
     async def invalidate_all(self) -> None:
@@ -237,9 +260,7 @@ class InMemoryUserPlanCache(AbstractUserPlanCache):
     async def cleanup_expired(self) -> int:
         """Remove expired entries from cache."""
         async with self._write_lock:
-            expired_keys = [
-                key for key, entry in self._cache.items() if entry.is_expired
-            ]
+            expired_keys = [key for key, entry in self._cache.items() if entry.is_expired]
             for key in expired_keys:
                 del self._cache[key]
 
@@ -276,6 +297,27 @@ class RedisUserPlanCache(AbstractUserPlanCache):
     CIRCUIT_FAILURE_THRESHOLD = REDIS_CIRCUIT_FAILURE_THRESHOLD
     CIRCUIT_RECOVERY_TIMEOUT = REDIS_CIRCUIT_RECOVERY_TIMEOUT
     CIRCUIT_HALF_OPEN_MAX_CALLS = REDIS_CIRCUIT_HALF_OPEN_MAX_CALLS
+
+    # Atomic SETEX with timestamp check; rejects stale writes scheduled before
+    # the most recent invalidation. Mirrors RedisPlanCache.
+    LUA_SET_WITH_TIMESTAMP_CHECK = """
+        local fetched_at = ARGV[3]
+        if fetched_at == "nil" then
+            redis.call("SETEX", KEYS[1], tonumber(ARGV[2]), ARGV[1])
+            return 1
+        end
+        fetched_at = tonumber(fetched_at)
+        local global_inv = redis.call("GET", KEYS[2])
+        if global_inv and tonumber(global_inv) > fetched_at then
+            return 0
+        end
+        local key_inv = redis.call("GET", KEYS[3])
+        if key_inv and tonumber(key_inv) > fetched_at then
+            return 0
+        end
+        redis.call("SETEX", KEYS[1], tonumber(ARGV[2]), ARGV[1])
+        return 1
+    """
 
     def __init__(
         self,
@@ -319,6 +361,14 @@ class RedisUserPlanCache(AbstractUserPlanCache):
     def _make_key(self, user_id: UUID) -> str:
         """Create cache key for user."""
         return f"{self._key_prefix}{user_id}"
+
+    def _make_invalidation_key(self, user_id: UUID) -> str:
+        """Create invalidation timestamp key for user."""
+        return f"{self._key_prefix}_invalidated:{user_id}"
+
+    def _make_global_invalidation_key(self) -> str:
+        """Create global invalidation timestamp key."""
+        return f"{self._key_prefix}_global_invalidated"
 
     async def _check_circuit(self) -> bool:
         """Check if circuit allows request."""
@@ -404,13 +454,12 @@ class RedisUserPlanCache(AbstractUserPlanCache):
                 await self._record_success()
                 return result
             except (
+                TimeoutError,
                 redis.ConnectionError,
                 redis.TimeoutError,
                 redis.ResponseError,
-                asyncio.TimeoutError,
             ) as e:
                 last_error = e
-                await self._record_failure()
 
                 if attempt < REDIS_RETRY_ATTEMPTS - 1:
                     delay = REDIS_RETRY_BASE_DELAY * (2**attempt)
@@ -426,6 +475,8 @@ class RedisUserPlanCache(AbstractUserPlanCache):
                 logger.error(f"user_plan_cache_{operation}_error", error=str(e))
                 raise
 
+        # Record single failure after all retries exhausted (matches RedisPlanCache).
+        await self._record_failure()
         logger.error(
             f"user_plan_cache_{operation}_failed",
             attempts=REDIS_RETRY_ATTEMPTS,
@@ -515,16 +566,21 @@ class RedisUserPlanCache(AbstractUserPlanCache):
         plan: Plan,
         fetched_at: float | None = None,
     ) -> bool:
-        """Cache user plan by user ID."""
+        """Cache user plan by user ID with stale write prevention."""
         if not self._enabled or not self._client:
             return False
 
         key = self._make_key(user_id)
+        global_inv_key = self._make_global_invalidation_key()
+        inv_key = self._make_invalidation_key(user_id)
+
         try:
-            value = json.dumps({
-                "user_plan": user_plan_to_dict(user_plan),
-                "plan": plan_to_dict(plan),
-            })
+            value = json.dumps(
+                {
+                    "user_plan": user_plan_to_dict(user_plan),
+                    "plan": plan_to_dict(plan),
+                }
+            )
         except (TypeError, ValueError) as e:
             logger.warning(
                 "user_plan_cache_json_encode_error",
@@ -533,28 +589,61 @@ class RedisUserPlanCache(AbstractUserPlanCache):
             )
             return False
 
-        async def _set_in_redis() -> None:
-            await self._client.setex(key, self._ttl_seconds, value)  # type: ignore[union-attr]
+        result = await self._execute_with_retry(
+            "eval",
+            self._client.eval,
+            self.LUA_SET_WITH_TIMESTAMP_CHECK,
+            3,
+            key,
+            global_inv_key,
+            inv_key,
+            value,
+            str(self._ttl_seconds),
+            str(fetched_at) if fetched_at is not None else "nil",
+        )
 
-        result = await self._execute_with_retry("set", _set_in_redis)
-        return result is not None
+        if result == 0:
+            logger.debug("user_plan_cache_stale_write_rejected", user_id=str(user_id))
+            return False
+
+        return result == 1
 
     async def invalidate(self, user_id: UUID) -> None:
-        """Invalidate cached user plan by user ID."""
+        """Invalidate cached user plan by user ID with timestamp storage."""
         if not self._client:
             return
 
-        async def _invalidate_in_redis() -> None:
-            key = self._make_key(user_id)
-            await self._client.delete(key)  # type: ignore[union-attr]
+        # Store invalidation timestamp (2x TTL to outlive in-flight writes)
+        timestamp = time.monotonic()
+        inv_key = self._make_invalidation_key(user_id)
+        await self._execute_with_retry(
+            "setex",
+            self._client.setex,
+            inv_key,
+            self._ttl_seconds * 2,
+            str(timestamp),
+        )
 
-        await self._execute_with_retry("invalidate", _invalidate_in_redis)
+        key = self._make_key(user_id)
+        await self._execute_with_retry("delete", self._client.delete, key)
         logger.debug("user_plan_cache_invalidated", user_id=str(user_id))
 
     async def invalidate_all(self) -> None:
-        """Invalidate all cached user plans."""
+        """Invalidate all cached user plans with global timestamp."""
         if not self._client:
             return
+
+        # Store global invalidation timestamp FIRST so in-flight writes are
+        # rejected even if the SCAN below fails partway through.
+        timestamp = time.monotonic()
+        global_inv_key = self._make_global_invalidation_key()
+        await self._execute_with_retry(
+            "setex",
+            self._client.setex,
+            global_inv_key,
+            self._ttl_seconds * 2,
+            str(timestamp),
+        )
 
         async def _invalidate_all_in_redis() -> int:
             pattern = f"{self._key_prefix}*"
@@ -564,7 +653,15 @@ class RedisUserPlanCache(AbstractUserPlanCache):
             while True:
                 cursor, keys = await self._client.scan(cursor, match=pattern, count=100)  # type: ignore[union-attr]
                 if keys:
-                    deleted += await self._client.delete(*keys)  # type: ignore[union-attr]
+                    # Keep invalidation timestamp keys so in-flight writes stay rejected.
+                    plan_keys = [
+                        k
+                        for k in keys
+                        if not k.decode("utf-8").endswith("_global_invalidated")
+                        and b"_invalidated:" not in k
+                    ]
+                    if plan_keys:
+                        deleted += await self._client.delete(*plan_keys)  # type: ignore[union-attr]
                 if cursor == 0:
                     break
             return deleted

@@ -21,9 +21,15 @@ class PermissionDeniedError(RBACError):
         permission: str | None = None,
         message: str | None = None,
     ) -> None:
+        # `permission` is preserved as an attribute for server-side logging only.
+        # Do NOT include it in the user-facing message or exception details: the
+        # permission/role code identifies the authz scheme of the endpoint and
+        # leaking it to any authenticated user enables full enumeration of the
+        # internal permission taxonomy (CWE-209). The handler at
+        # shared/exception_handlers.py:permission_denied_handler logs it
+        # server-side without surfacing it to clients.
         self._permission = permission
-        msg = message or (f"Permission denied: {permission}" if permission else "Permission denied")
-        super().__init__(message=msg, details={"permission": permission} if permission else None)
+        super().__init__(message=message or self.__class__.message)
 
     @property
     def permission(self) -> str | None:

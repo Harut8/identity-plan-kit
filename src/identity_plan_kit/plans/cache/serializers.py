@@ -7,7 +7,7 @@ to prevent inconsistencies between plan_cache and user_plan_cache.
 from datetime import date
 from uuid import UUID
 
-from identity_plan_kit.plans.domain.entities import Plan, PlanLimit, PeriodType, UserPlan
+from identity_plan_kit.plans.domain.entities import PeriodType, Plan, PlanLimit, UserPlan
 
 
 def plan_to_dict(plan: Plan) -> dict:

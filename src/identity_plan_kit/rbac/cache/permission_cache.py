@@ -3,10 +3,11 @@
 import asyncio
 import json
 import random
+import time
 from abc import ABC, abstractmethod
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import Enum
 from typing import Any
@@ -21,6 +22,7 @@ from identity_plan_kit.shared.constants import (
     REDIS_SOCKET_CONNECT_TIMEOUT,
     REDIS_SOCKET_TIMEOUT,
 )
+from identity_plan_kit.shared.exceptions import BaseError
 from identity_plan_kit.shared.logging import get_logger
 
 logger = get_logger(__name__)
@@ -32,6 +34,7 @@ class CacheCircuitState(Enum):
     CLOSED = "closed"
     OPEN = "open"
     HALF_OPEN = "half_open"
+
 
 # Optional Redis support
 try:
@@ -52,7 +55,12 @@ class AbstractPermissionCache(ABC):
         pass
 
     @abstractmethod
-    async def set(self, user_id: UUID, permissions: set[str]) -> None:
+    async def set(
+        self,
+        user_id: UUID,
+        permissions: set[str],
+        fetched_at: float | None = None,
+    ) -> bool:
         """Cache permissions for user."""
         pass
 
@@ -66,13 +74,18 @@ class AbstractPermissionCache(ABC):
         """Invalidate all cached permissions."""
         pass
 
+    def get_fetch_timestamp(self) -> float:
+        """Get a monotonic timestamp for stale write prevention."""
+        return time.monotonic()
+
 
 @dataclass
 class CacheEntry:
-    """Cache entry with expiration."""
+    """Cache entry with expiration and fetch timestamp for race condition prevention."""
 
     permissions: set[str]
     expires_at: datetime
+    fetched_at: float = field(default_factory=time.monotonic)
 
     @property
     def is_expired(self) -> bool:
@@ -87,6 +100,12 @@ class InMemoryPermissionCache(AbstractPermissionCache):
     Caches user permissions with configurable TTL to reduce database queries.
     Thread-safe using asyncio locks.
     Uses LRU (Least Recently Used) eviction when cache reaches MAX_ENTRIES.
+
+    **Race Condition Prevention:**
+
+    Prevents stale writes after invalidation using a timestamp-based approach.
+    invalidate() records the invalidation time; subsequent set() calls only
+    succeed if their fetch timestamp is newer than the last invalidation.
 
     Warning:
         For multi-instance deployments, use RedisPermissionCache instead.
@@ -104,12 +123,26 @@ class InMemoryPermissionCache(AbstractPermissionCache):
         """
         self._ttl = timedelta(seconds=ttl_seconds)
         self._cache: OrderedDict[UUID, CacheEntry] = OrderedDict()
-        self._lock = asyncio.Lock()
+        # `_write_lock` protects all mutations of `_cache` (set/invalidate/cleanup
+        # and the LRU `move_to_end` performed on read). Naming follows the
+        # convention used by `InMemoryAuthCache` / `InMemoryPlanCache`.
+        self._write_lock = asyncio.Lock()
         self._enabled = ttl_seconds > 0
+        # Stale-write prevention: invalidation timestamps. Tombstones are kept
+        # past TTL so an in-flight set() with an older fetched_at is rejected
+        # (mirrors the 2x TTL window used by RedisPermissionCache).
+        self._invalidated_at: OrderedDict[UUID, float] = OrderedDict()
+        self._global_invalidated_at: float = 0.0
 
     async def get(self, user_id: UUID) -> set[str] | None:
         """
         Get cached permissions for user.
+
+        Reads are intentionally lock-free for hot-path performance — matches
+        the InMemoryAuthCache / InMemoryUserPlanCache pattern. The regression
+        test ``test_concurrent_cache_reads`` fails if this method takes the
+        write lock. LRU ordering is maintained by ``set()`` under the lock;
+        we accept that ``get()`` does not refresh recency.
 
         Args:
             user_id: User UUID
@@ -120,37 +153,60 @@ class InMemoryPermissionCache(AbstractPermissionCache):
         if not self._enabled:
             return None
 
-        async with self._lock:
-            entry = self._cache.get(user_id)
+        entry = self._cache.get(user_id)
 
-            if entry is None:
-                return None
+        if entry is None:
+            return None
 
-            if entry.is_expired:
-                del self._cache[user_id]
-                return None
+        if entry.is_expired:
+            return None
 
-            # Move to end (most recently used) for LRU
-            self._cache.move_to_end(user_id)
-            return entry.permissions
+        return entry.permissions
 
-    async def set(self, user_id: UUID, permissions: set[str]) -> None:
+    async def set(
+        self,
+        user_id: UUID,
+        permissions: set[str],
+        fetched_at: float | None = None,
+    ) -> bool:
         """
         Cache permissions for user.
 
         Args:
             user_id: User UUID
             permissions: Set of permission codes
+            fetched_at: Monotonic timestamp captured before the DB fetch.
+                When provided, the write is rejected if it predates the most
+                recent invalidate()/invalidate_all() call.
+
+        Returns:
+            True if cached, False if rejected as stale or caching disabled.
         """
         if not self._enabled:
-            return
+            return False
 
-        async with self._lock:
-            # Evict oldest entry if cache is full
+        async with self._write_lock:
+            if fetched_at is not None:
+                if fetched_at < self._global_invalidated_at:
+                    logger.debug(
+                        "permission_cache_stale_write_rejected",
+                        user_id=str(user_id),
+                        reason="global_invalidation",
+                    )
+                    return False
+
+                key_invalidated_at = self._invalidated_at.get(user_id, 0.0)
+                if fetched_at < key_invalidated_at:
+                    logger.debug(
+                        "permission_cache_stale_write_rejected",
+                        user_id=str(user_id),
+                        reason="key_invalidation",
+                    )
+                    return False
+
             if len(self._cache) >= self.MAX_ENTRIES and user_id not in self._cache:
-                # Remove the first (oldest) item
-                evicted_key = next(iter(self._cache))
-                del self._cache[evicted_key]
+                evicted_key, _ = self._cache.popitem(last=False)
+                self._invalidated_at.pop(evicted_key, None)
                 logger.debug(
                     "permission_cache_eviction",
                     evicted_user=str(evicted_key),
@@ -160,9 +216,10 @@ class InMemoryPermissionCache(AbstractPermissionCache):
             self._cache[user_id] = CacheEntry(
                 permissions=permissions.copy(),
                 expires_at=datetime.now(UTC) + self._ttl,
+                fetched_at=fetched_at or time.monotonic(),
             )
-            # Move to end (most recently used)
             self._cache.move_to_end(user_id)
+            return True
 
     async def invalidate(self, user_id: UUID) -> None:
         """
@@ -171,13 +228,21 @@ class InMemoryPermissionCache(AbstractPermissionCache):
         Args:
             user_id: User UUID
         """
-        async with self._lock:
+        async with self._write_lock:
+            self._invalidated_at[user_id] = time.monotonic()
+            self._invalidated_at.move_to_end(user_id)
             self._cache.pop(user_id, None)
+            # Cap tombstones at 2x cache cap so they outlive their entries.
+            max_invalidations = self.MAX_ENTRIES * 2
+            while len(self._invalidated_at) > max_invalidations:
+                self._invalidated_at.popitem(last=False)
 
     async def invalidate_all(self) -> None:
         """Invalidate all cached permissions."""
-        async with self._lock:
+        async with self._write_lock:
+            self._global_invalidated_at = time.monotonic()
             self._cache.clear()
+            self._invalidated_at.clear()
             logger.info("permission_cache_cleared")
 
     async def cleanup_expired(self) -> int:
@@ -187,7 +252,7 @@ class InMemoryPermissionCache(AbstractPermissionCache):
         Returns:
             Number of entries removed
         """
-        async with self._lock:
+        async with self._write_lock:
             now = datetime.now(UTC)
             expired = [uid for uid, entry in self._cache.items() if entry.expires_at < now]
             for uid in expired:
@@ -215,6 +280,8 @@ class RedisPermissionCache(AbstractPermissionCache):
     - Circuit breaker: Fails fast when Redis is unavailable
     - Retry with exponential backoff: Handles transient failures
     - Configurable timeouts: Prevents hanging connections
+    - Stale-write prevention: Lua script atomically rejects writes that predate
+      the most recent invalidation timestamp.
 
     Requires: pip install redis
     """
@@ -224,11 +291,32 @@ class RedisPermissionCache(AbstractPermissionCache):
     CIRCUIT_RECOVERY_TIMEOUT = REDIS_CIRCUIT_RECOVERY_TIMEOUT
     CIRCUIT_HALF_OPEN_MAX_CALLS = REDIS_CIRCUIT_HALF_OPEN_MAX_CALLS
 
+    # Lua script for atomic set with stale-write prevention.
+    # Mirrors the script used by RedisAuthCache / RedisPlanCache.
+    LUA_SET_WITH_TIMESTAMP_CHECK = """
+        local fetched_at = ARGV[3]
+        if fetched_at == "nil" then
+            redis.call("SETEX", KEYS[1], tonumber(ARGV[2]), ARGV[1])
+            return 1
+        end
+        fetched_at = tonumber(fetched_at)
+        local global_inv = redis.call("GET", KEYS[2])
+        if global_inv and tonumber(global_inv) > fetched_at then
+            return 0
+        end
+        local key_inv = redis.call("GET", KEYS[3])
+        if key_inv and tonumber(key_inv) > fetched_at then
+            return 0
+        end
+        redis.call("SETEX", KEYS[1], tonumber(ARGV[2]), ARGV[1])
+        return 1
+    """
+
     def __init__(
         self,
         redis_url: str = "redis://localhost:6379/0",
         ttl_seconds: int = 60,
-        key_prefix: str = "ipk:perms:",
+        key_prefix: str = "rbac:permission:",
         socket_timeout: float = REDIS_SOCKET_TIMEOUT,
         socket_connect_timeout: float = REDIS_SOCKET_CONNECT_TIMEOUT,
     ) -> None:
@@ -238,7 +326,7 @@ class RedisPermissionCache(AbstractPermissionCache):
         Args:
             redis_url: Redis connection URL
             ttl_seconds: Cache TTL in seconds (0 to disable)
-            key_prefix: Prefix for cache keys
+            key_prefix: Prefix for cache keys (follows `{feature}:{entity}:` convention)
             socket_timeout: Timeout for socket operations (default: 5s)
             socket_connect_timeout: Timeout for connection (default: 5s)
         """
@@ -266,6 +354,16 @@ class RedisPermissionCache(AbstractPermissionCache):
     def _make_key(self, user_id: UUID) -> str:
         """Create cache key for user."""
         return f"{self._key_prefix}{user_id}"
+
+    def _make_invalidation_key(self, user_id: UUID) -> str:
+        """Create invalidation timestamp key for user (colon-separated)."""
+        prefix = self._key_prefix.rstrip(":")
+        return f"{prefix}:_invalidated:{user_id}"
+
+    def _make_global_invalidation_key(self) -> str:
+        """Create global invalidation timestamp key (colon-separated)."""
+        prefix = self._key_prefix.rstrip(":")
+        return f"{prefix}:_global_invalidated"
 
     async def _check_circuit(self) -> bool:
         """Check if circuit allows request."""
@@ -296,7 +394,11 @@ class RedisPermissionCache(AbstractPermissionCache):
         """Record successful operation."""
         async with self._circuit_lock:
             self._circuit_successes += 1
-            if self._circuit_state == CacheCircuitState.HALF_OPEN:
+            if self._circuit_state == CacheCircuitState.CLOSED:
+                # Reset failure count on success to prevent gradual circuit
+                # trips from intermittent failures accumulating over long uptimes.
+                self._circuit_failures = 0
+            elif self._circuit_state == CacheCircuitState.HALF_OPEN:
                 if self._circuit_successes >= 2:
                     self._circuit_state = CacheCircuitState.CLOSED
                     self._circuit_failures = 0
@@ -310,9 +412,7 @@ class RedisPermissionCache(AbstractPermissionCache):
                 if self._circuit_failures >= self.CIRCUIT_FAILURE_THRESHOLD:
                     self._circuit_state = CacheCircuitState.OPEN
                     self._circuit_opened_at = datetime.now(UTC)
-                    logger.warning(
-                        "permission_cache_circuit_open", failures=self._circuit_failures
-                    )
+                    logger.warning("permission_cache_circuit_open", failures=self._circuit_failures)
             elif self._circuit_state == CacheCircuitState.HALF_OPEN:
                 self._circuit_state = CacheCircuitState.OPEN
                 self._circuit_opened_at = datetime.now(UTC)
@@ -328,19 +428,15 @@ class RedisPermissionCache(AbstractPermissionCache):
         """
         Execute Redis operation with circuit breaker and retry logic.
 
-        Args:
-            operation: Operation name for logging
-            func: Async function to execute
-            *args: Positional arguments for func
-            **kwargs: Keyword arguments for func
+        Records a single failure after the retry budget is exhausted (matches
+        RedisAuthCache / RedisPlanCache). Recording per-attempt would inflate
+        the failure counter and trip the circuit even when the operation
+        eventually succeeds within the retry budget.
 
-        Returns:
-            Result from func, or None on failure
-
-        Raises:
-            Exception: Re-raises non-retryable exceptions
+        `redis.ResponseError` (WRONGTYPE / OOM / READONLY / NOSCRIPT) is a
+        protocol-level rejection, not a transient failure, so it is treated
+        as non-retryable: we record one failure and re-raise.
         """
-        # Check circuit breaker
         if not await self._check_circuit():
             logger.warning(f"permission_cache_{operation}_circuit_open")
             return None
@@ -352,15 +448,8 @@ class RedisPermissionCache(AbstractPermissionCache):
                 result = await func(*args, **kwargs)
                 await self._record_success()
                 return result
-            except (
-                redis.ConnectionError,
-                redis.TimeoutError,
-                redis.ResponseError,
-                asyncio.TimeoutError,
-            ) as e:
+            except (TimeoutError, redis.ConnectionError, redis.TimeoutError, OSError) as e:
                 last_error = e
-                await self._record_failure()
-
                 if attempt < REDIS_RETRY_ATTEMPTS - 1:
                     delay = REDIS_RETRY_BASE_DELAY * (2**attempt)
                     jitter = random.uniform(0, 0.1 * delay)
@@ -375,6 +464,7 @@ class RedisPermissionCache(AbstractPermissionCache):
                 logger.error(f"permission_cache_{operation}_error", error=str(e))
                 raise
 
+        await self._record_failure()
         logger.error(
             f"permission_cache_{operation}_failed",
             attempts=REDIS_RETRY_ATTEMPTS,
@@ -460,12 +550,20 @@ class RedisPermissionCache(AbstractPermissionCache):
             await self.invalidate(user_id)
             return None
 
-    async def set(self, user_id: UUID, permissions: set[str]) -> None:
-        """Cache permissions for user."""
+    async def set(
+        self,
+        user_id: UUID,
+        permissions: set[str],
+        fetched_at: float | None = None,
+    ) -> bool:
+        """Cache permissions for user with stale-write prevention."""
         if not self._enabled or not self._client:
-            return
+            return False
 
         key = self._make_key(user_id)
+        global_inv_key = self._make_global_invalidation_key()
+        inv_key = self._make_invalidation_key(user_id)
+
         try:
             value = json.dumps(list(permissions))
         except (TypeError, ValueError) as e:
@@ -474,32 +572,64 @@ class RedisPermissionCache(AbstractPermissionCache):
                 user_id=str(user_id),
                 error=str(e),
             )
-            return
+            return False
 
-        async def _set_in_redis() -> None:
-            await self._client.setex(key, self._ttl_seconds, value)  # type: ignore[union-attr]
+        result = await self._execute_with_retry(
+            "eval",
+            self._client.eval,
+            self.LUA_SET_WITH_TIMESTAMP_CHECK,
+            3,
+            key,
+            global_inv_key,
+            inv_key,
+            value,
+            str(self._ttl_seconds),
+            str(fetched_at) if fetched_at is not None else "nil",
+        )
 
-        await self._execute_with_retry("set", _set_in_redis)
+        if result == 0:
+            logger.debug("permission_cache_stale_write_rejected", user_id=str(user_id))
+            return False
+
+        return result == 1
 
     async def invalidate(self, user_id: UUID) -> None:
-        """Invalidate cached permissions for user."""
+        """Invalidate cached permissions for user (records timestamp for stale-write check)."""
         if not self._client:
             return
 
-        async def _invalidate_in_redis() -> None:
-            key = self._make_key(user_id)
-            await self._client.delete(key)  # type: ignore[union-attr]
+        timestamp = time.monotonic()
+        inv_key = self._make_invalidation_key(user_id)
+        await self._execute_with_retry(
+            "setex",
+            self._client.setex,
+            inv_key,
+            self._ttl_seconds * 2,
+            str(timestamp),
+        )
 
-        await self._execute_with_retry("invalidate", _invalidate_in_redis)
+        key = self._make_key(user_id)
+        await self._execute_with_retry("delete", self._client.delete, key)
 
     async def invalidate_all(self) -> None:
         """
         Invalidate all cached permissions.
 
-        Warning: This scans all keys with the prefix and may be slow on large caches.
+        Writes the global invalidation timestamp FIRST so in-flight set() calls
+        are rejected by the Lua script even if the SCAN+DEL phase fails partway.
         """
         if not self._client:
             return
+
+        timestamp = time.monotonic()
+        global_inv_key = self._make_global_invalidation_key()
+        await self._execute_with_retry(
+            "setex",
+            self._client.setex,
+            global_inv_key,
+            self._ttl_seconds * 2,
+            str(timestamp),
+        )
 
         async def _invalidate_all_in_redis() -> int:
             pattern = f"{self._key_prefix}*"
@@ -509,7 +639,13 @@ class RedisPermissionCache(AbstractPermissionCache):
             while True:
                 cursor, keys = await self._client.scan(cursor, match=pattern, count=100)  # type: ignore[union-attr]
                 if keys:
-                    deleted += await self._client.delete(*keys)  # type: ignore[union-attr]
+                    user_keys = [
+                        k
+                        for k in keys
+                        if b"_global_invalidated" not in k and b"_invalidated:" not in k
+                    ]
+                    if user_keys:
+                        deleted += await self._client.delete(*user_keys)  # type: ignore[union-attr]
                 if cursor == 0:
                     break
             return deleted
@@ -519,10 +655,12 @@ class RedisPermissionCache(AbstractPermissionCache):
             logger.info("permission_cache_cleared", deleted=deleted)
 
 
-class RedisRequiredError(Exception):
+class RedisRequiredError(BaseError):
     """Raised when Redis is required but not available for permission cache."""
 
-    pass
+    code = "REDIS_REQUIRED"
+    message = "Redis is required but not available"
+    status_code = 503
 
 
 class PermissionCache(AbstractPermissionCache):
@@ -551,7 +689,7 @@ class PermissionCache(AbstractPermissionCache):
         self,
         ttl_seconds: int = 60,
         redis_url: str | None = None,
-        key_prefix: str = "ipk:perms:",
+        key_prefix: str = "rbac:permission:",
         require_redis: bool = False,
     ) -> None:
         """
@@ -560,7 +698,7 @@ class PermissionCache(AbstractPermissionCache):
         Args:
             ttl_seconds: Cache TTL in seconds (0 to disable)
             redis_url: Redis URL for distributed caching (optional)
-            key_prefix: Prefix for Redis keys
+            key_prefix: Prefix for Redis keys (follows `{feature}:{entity}:` convention)
             require_redis: If True, fail if Redis is not available. Use this in
                           production multi-instance deployments to prevent silent
                           fallback to in-memory storage.
@@ -572,7 +710,6 @@ class PermissionCache(AbstractPermissionCache):
         self._ttl_seconds = ttl_seconds
         self._key_prefix = key_prefix
 
-        # P2 FIX: Fail-fast if Redis is required but not available
         if require_redis:
             if not redis_url:
                 raise RedisRequiredError(
@@ -617,9 +754,14 @@ class PermissionCache(AbstractPermissionCache):
         """Get cached permissions for user."""
         return await self._backend.get(user_id)
 
-    async def set(self, user_id: UUID, permissions: set[str]) -> None:
+    async def set(
+        self,
+        user_id: UUID,
+        permissions: set[str],
+        fetched_at: float | None = None,
+    ) -> bool:
         """Cache permissions for user."""
-        await self._backend.set(user_id, permissions)
+        return await self._backend.set(user_id, permissions, fetched_at=fetched_at)
 
     async def invalidate(self, user_id: UUID) -> None:
         """Invalidate cached permissions for user."""

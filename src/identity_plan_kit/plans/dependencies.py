@@ -121,8 +121,11 @@ def requires_feature(
 
         try:
             if consume > 0:
-                # Extract idempotency key from header for safe retries
-                idempotency_key = request.headers.get("X-Idempotency-Key")
+                # Extract idempotency key from header for safe retries.
+                # Cap length so an attacker cannot mint giant state-store keys
+                # via the X-Idempotency-Key header.
+                raw_idempotency_key = request.headers.get("X-Idempotency-Key")
+                idempotency_key = raw_idempotency_key[:128] if raw_idempotency_key else None
 
                 # Check and consume quota - returns UsageInfo
                 # When idempotency_key provided, duplicate requests return cached result
@@ -149,7 +152,12 @@ def requires_feature(
 
             return usage_info
 
-        except (QuotaExceededError, UserPlanNotFoundError, PlanExpiredError, FeatureNotAvailableError):
+        except (
+            QuotaExceededError,
+            UserPlanNotFoundError,
+            PlanExpiredError,
+            FeatureNotAvailableError,
+        ):
             # Let exception handlers process these with proper error codes
             # Quota headers are added by quota_exceeded_handler
             raise
@@ -157,7 +165,7 @@ def requires_feature(
     return Depends(dependency)
 
 
-def FeatureUsage(  # noqa: N802 - intentionally PascalCase for type alias convention
+def feature_usage(
     feature_code: str,
     consume: int = 0,
     include_headers: bool = True,
@@ -170,7 +178,7 @@ def FeatureUsage(  # noqa: N802 - intentionally PascalCase for type alias conven
         @app.post("/api/generate")
         async def generate(
             user: CurrentUser,
-            usage: FeatureUsage("ai_generation", consume=1),
+            usage: feature_usage("ai_generation", consume=1),
         ):
             # Client can include X-Idempotency-Key header for safe retries
             return {"success": True, "remaining": usage.remaining}
@@ -190,3 +198,9 @@ def FeatureUsage(  # noqa: N802 - intentionally PascalCase for type alias conven
         Annotated type hint with the dependency
     """
     return Annotated[UsageInfo, requires_feature(feature_code, consume, include_headers)]
+
+
+# Backwards-compatible alias. The previous PascalCase name collided with the
+# ``FeatureUsage`` domain entity in ``plans.domain.entities``; kept as an
+# alias so existing user code keeps working while new code uses ``feature_usage``.
+FeatureUsage = feature_usage

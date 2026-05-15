@@ -73,15 +73,13 @@ from identity_plan_kit.shared.state_store import (
     get_state_store,
     init_state_store,
 )
-from identity_plan_kit.shared.uow import AbstractUnitOfWork, BaseUnitOfWork
+from identity_plan_kit.shared.uow import BaseUnitOfWork
 from identity_plan_kit.shared.uuid7 import uuid7, uuid7_str
 
 # Note: register_exception_handlers moved to avoid circular import
 # Import it directly: from identity_plan_kit.shared.exception_handlers import register_exception_handlers
 
 __all__ = [
-    # Unit of Work
-    "AbstractUnitOfWork",
     # Lockout (P1 fix)
     "AccountLockedError",
     # Audit logging (P1 fix)

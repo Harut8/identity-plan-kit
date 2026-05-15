@@ -10,11 +10,10 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import Enum
 from typing import Any
-from uuid import UUID
 
 from identity_plan_kit.plans.cache.exceptions import RedisRequiredError
 from identity_plan_kit.plans.cache.serializers import dict_to_plan, plan_to_dict
-from identity_plan_kit.plans.domain.entities import Plan, PlanLimit, PeriodType
+from identity_plan_kit.plans.domain.entities import Plan
 from identity_plan_kit.shared.constants import (
     DEFAULT_CACHE_TTL_SECONDS,
     DEFAULT_MAX_CACHE_ENTRIES,
@@ -319,9 +318,7 @@ class InMemoryPlanCache(AbstractPlanCache):
         """Remove expired entries from cache and old invalidation timestamps."""
         async with self._write_lock:
             # Clean expired cache entries
-            expired_keys = [
-                key for key, entry in self._cache.items() if entry.is_expired
-            ]
+            expired_keys = [key for key, entry in self._cache.items() if entry.is_expired]
             for key in expired_keys:
                 del self._cache[key]
 
@@ -330,9 +327,7 @@ class InMemoryPlanCache(AbstractPlanCache):
             current_time = time.monotonic()
             ttl_threshold = current_time - self._ttl_seconds
             stale_invalidations = [
-                key
-                for key, timestamp in self._invalidated_at.items()
-                if timestamp < ttl_threshold
+                key for key, timestamp in self._invalidated_at.items() if timestamp < ttl_threshold
             ]
             for key in stale_invalidations:
                 del self._invalidated_at[key]
@@ -692,7 +687,9 @@ class RedisPlanCache(AbstractPlanCache):
             )
             return False
 
-        result = await self._execute_with_retry("setex", self._client.setex, key, self._ttl_seconds, value)
+        result = await self._execute_with_retry(
+            "setex", self._client.setex, key, self._ttl_seconds, value
+        )
         if result is None:
             return False
 
@@ -749,19 +746,24 @@ class RedisPlanCache(AbstractPlanCache):
         deleted = 0
 
         while True:
-            result = await self._execute_with_retry("scan", self._client.scan, cursor, match=pattern, count=100)
+            result = await self._execute_with_retry(
+                "scan", self._client.scan, cursor, match=pattern, count=100
+            )
             if result is None:
                 break
             cursor, keys = result
             if keys:
                 # Filter out invalidation timestamp keys (we want to keep those)
                 plan_keys = [
-                    k for k in keys
-                    if not k.decode('utf-8').endswith('_global_invalidated')
-                    and b'_invalidated:' not in k
+                    k
+                    for k in keys
+                    if not k.decode("utf-8").endswith("_global_invalidated")
+                    and b"_invalidated:" not in k
                 ]
                 if plan_keys:
-                    del_result = await self._execute_with_retry("delete", self._client.delete, *plan_keys)
+                    del_result = await self._execute_with_retry(
+                        "delete", self._client.delete, *plan_keys
+                    )
                     if del_result is not None:
                         deleted += del_result
             if cursor == 0:

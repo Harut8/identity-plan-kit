@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from identity_plan_kit.shared.logging import get_logger
 
 if TYPE_CHECKING:
-    from identity_plan_kit.shared.registry import ExtensionConfig
+    from identity_plan_kit.registry import ExtensionConfig
 
 logger = get_logger(__name__)
 
@@ -32,7 +32,7 @@ class AbstractUnitOfWork(ABC):
     """
 
     @abstractmethod
-    async def __aenter__(self) -> "AbstractUnitOfWork":
+    async def __aenter__(self) -> AbstractUnitOfWork:
         """Enter the async context and start a transaction."""
         raise NotImplementedError
 
@@ -78,6 +78,7 @@ class BaseUnitOfWork(AbstractUnitOfWork):
         session_factory: async_sessionmaker[AsyncSession],
         session: AsyncSession | None = None,
         extension_config: ExtensionConfig | None = None,
+        auto_commit: bool = True,
     ) -> None:
         """
         Initialize Unit of Work.
@@ -89,11 +90,16 @@ class BaseUnitOfWork(AbstractUnitOfWork):
                 The external caller is responsible for commit/rollback/close.
             extension_config: Optional extension configuration for custom model/entity classes.
                 If not provided, uses default classes from the library.
+            auto_commit: When True (default), the UoW commits on successful exit.
+                Pass `False` for read-only blocks so the transaction is rolled back
+                instead of committed, releasing locks without persisting state.
+                Has no effect when an external session is supplied.
         """
         self._session_factory = session_factory
         self._session: AsyncSession | None = session
         self._owns_session = session is None  # True if we created the session
         self._extension_config = extension_config
+        self._auto_commit = auto_commit
 
     @property
     def session(self) -> AsyncSession:
@@ -112,7 +118,7 @@ class BaseUnitOfWork(AbstractUnitOfWork):
         if self._extension_config:
             return self._extension_config.models
         # Import here to avoid circular imports
-        from identity_plan_kit.shared.registry import ModelRegistry
+        from identity_plan_kit.registry import ModelRegistry
 
         return ModelRegistry()
 
@@ -121,11 +127,11 @@ class BaseUnitOfWork(AbstractUnitOfWork):
         if self._extension_config:
             return self._extension_config.entities
         # Import here to avoid circular imports
-        from identity_plan_kit.shared.registry import EntityRegistry
+        from identity_plan_kit.registry import EntityRegistry
 
         return EntityRegistry()
 
-    async def __aenter__(self) -> "BaseUnitOfWork":
+    async def __aenter__(self) -> BaseUnitOfWork:
         """Start a new session/transaction or use external session."""
         if self._session is None:
             self._session = self._session_factory()
@@ -144,9 +150,13 @@ class BaseUnitOfWork(AbstractUnitOfWork):
             if exc_type is not None:
                 await self.rollback()
                 logger.debug("uow_rollback", exception=str(exc_val))
-            else:
+            elif self._auto_commit:
                 await self.commit()
                 logger.debug("uow_commit")
+            else:
+                # Read-only UoW: rollback to release locks without persisting state.
+                await self.rollback()
+                logger.debug("uow_rollback_readonly")
 
             await self._session.close()
             self._session = None

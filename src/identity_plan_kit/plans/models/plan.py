@@ -7,15 +7,14 @@ from typing import TYPE_CHECKING
 from sqlalchemy import String
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from identity_plan_kit.shared.database import Base
-from identity_plan_kit.shared.models import UUIDPrimaryKeyMixin
+from identity_plan_kit.shared.models import BaseModel
 
 if TYPE_CHECKING:
     from identity_plan_kit.plans.models.plan_limit import PlanLimitModel
     from identity_plan_kit.plans.models.plan_permission import PlanPermissionModel
 
 
-class PlanModel(Base, UUIDPrimaryKeyMixin):
+class PlanModel(BaseModel):
     """
     Plan database model.
 
@@ -36,15 +35,15 @@ class PlanModel(Base, UUIDPrimaryKeyMixin):
     )
 
     # Relationships
-    permissions: Mapped[list["PlanPermissionModel"]] = relationship(
+    permissions: Mapped[list[PlanPermissionModel]] = relationship(
         "PlanPermissionModel",
         back_populates="plan",
-        lazy="selectin",
+        lazy="noload",
     )
-    limits: Mapped[list["PlanLimitModel"]] = relationship(
+    limits: Mapped[list[PlanLimitModel]] = relationship(
         "PlanLimitModel",
         back_populates="plan",
-        lazy="selectin",
+        lazy="noload",
     )
 
     def __repr__(self) -> str:

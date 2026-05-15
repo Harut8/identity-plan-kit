@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import json
+import re
 from datetime import UTC, datetime, timedelta
+from functools import lru_cache
 from typing import TYPE_CHECKING
+from urllib.parse import urlparse
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -37,14 +41,9 @@ from identity_plan_kit.shared.constants import (
     USER_METADATA_MAX_SIZE_BYTES,
     USER_PICTURE_URL_MAX_LENGTH,
 )
+from identity_plan_kit.shared.exceptions import ValidationError
 from identity_plan_kit.shared.lockout import AccountLockedError, LockoutConfig, LockoutManager
 from identity_plan_kit.shared.logging import get_logger
-from identity_plan_kit.shared.security import (
-    TokenExpiredError as SecurityTokenExpiredError,
-)
-from identity_plan_kit.shared.security import (
-    TokenInvalidError as SecurityTokenInvalidError,
-)
 from identity_plan_kit.shared.security import (
     create_access_token,
     create_refresh_token,
@@ -58,12 +57,55 @@ from identity_plan_kit.shared.security import (
 from identity_plan_kit.shared.state_store import get_state_store
 
 if TYPE_CHECKING:
-    from identity_plan_kit.shared.registry import ExtensionConfig
+    from identity_plan_kit.registry import ExtensionConfig
 
 logger = get_logger(__name__)
 
 # Key prefix for refresh idempotency tracking
 REFRESH_IDEMPOTENCY_PREFIX = "token_refresh:"
+
+# Key prefix for logout tombstones. Set by ``logout()``; checked by
+# ``refresh_tokens()`` before firing the reuse-detection branch so a stale
+# multi-tab refresh that arrives *after* a legitimate logout is rejected as
+# "session ended" instead of being escalated to suspected theft (which would
+# deactivate the user's account).
+LOGOUT_TOMBSTONE_PREFIX = "logout_tombstone:"
+
+# Minimum password length for security (module-level constant per conventions).
+MIN_PASSWORD_LENGTH = 8
+
+# Pre-compiled regex for password complexity checks (avoid recompiling per call).
+_PASSWORD_UPPER_RE = re.compile(r"[A-Z]")
+_PASSWORD_DIGIT_RE = re.compile(r"\d")
+_PASSWORD_SPECIAL_RE = re.compile(r"[!@#$%^&*(),.?\":{}|<>_\-+=\[\]\\\/;'`~]")
+
+
+def _is_safe_picture_url(url: str) -> bool:
+    """
+    Whitelist-check a profile picture URL before persisting/caching it.
+
+    Google profile pictures are HTTPS URLs. Anything else (javascript:, data:,
+    file:, http:, internal hostnames presented by a crafted Google account)
+    is dropped — apps render this value as <img src=...> or proxy it, so an
+    unvalidated URL is both an XSS and an SSRF vector.
+    """
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+    return parsed.scheme == "https" and bool(parsed.netloc)
+
+
+@lru_cache(maxsize=1)
+def _timing_padding_hash() -> str:
+    """
+    A bcrypt hash used solely as timing padding when verifying passwords for users
+    that have no stored hash (OAuth-only). Computed once per process.
+    """
+    # The plaintext below is never used as a real password — it's just a stable
+    # input for generating a single padding hash with the configured cost.
+    return hash_password("ipk-timing-padding-not-a-real-password")
+
 
 # Re-export for convenience
 __all__ = ["AccountLockedError", "AuthService"]
@@ -80,16 +122,7 @@ class AuthService:
         extension_config: ExtensionConfig | None = None,
         auth_cache: AbstractAuthCache | None = None,
     ) -> None:
-        """
-        Initialize AuthService.
-
-        Args:
-            config: Library configuration
-            session_factory: SQLAlchemy async session factory
-            lockout_config: Optional lockout configuration for brute-force protection
-            extension_config: Optional extension configuration for custom model/entity classes
-            auth_cache: Optional auth cache for reducing DB queries (user+role lookup)
-        """
+        """Initialize AuthService."""
         self._config = config
         self._session_factory = session_factory
         self._google_oauth = GoogleOAuthService(config)
@@ -104,13 +137,7 @@ class AuthService:
         self,
         session: AsyncSession | None = None,
     ) -> AuthUnitOfWork:
-        """
-        Create a new Unit of Work instance.
-
-        Args:
-            session: Optional external session for transaction participation.
-                If provided, the UoW will use this session instead of creating a new one.
-        """
+        """Create a new Unit of Work instance."""
         return AuthUnitOfWork(
             self._session_factory,
             session=session,
@@ -136,36 +163,13 @@ class AuthService:
         token: str,
         include_role: bool = True,
     ) -> User:
-        """
-        Get user from access token.
+        """Get user from access token."""
+        payload = decode_token(
+            token,
+            self._secret_key,
+            self._algorithm,
+        )
 
-        Args:
-            token: JWT access token
-            include_role: If True, eagerly load the user's role (default: True).
-                Set to False to skip the role query when role info is not needed,
-                reducing database queries for better performance.
-
-        Returns:
-            User entity
-
-        Raises:
-            TokenExpiredError: If token has expired
-            TokenInvalidError: If token is invalid
-            UserNotFoundError: If user doesn't exist
-            UserInactiveError: If user is inactive
-        """
-        try:
-            payload = decode_token(
-                token,
-                self._secret_key,
-                self._algorithm,
-            )
-        except SecurityTokenExpiredError as e:
-            raise TokenExpiredError() from e
-        except SecurityTokenInvalidError as e:
-            raise TokenInvalidError() from e
-
-        # Verify token type
         if payload.get("type") != "access":
             raise TokenInvalidError("Invalid token type")
 
@@ -176,18 +180,17 @@ class AuthService:
         user_uuid = UUID(user_id)
 
         # Check auth cache first (if enabled).
-        # Cache stores user+role data, which is a superset of what
-        # include_role=False needs, so serve from cache regardless.
         if self._auth_cache:
             cached_user = await self._auth_cache.get(user_uuid)
             if cached_user:
-                # Verify user is still active (cache may be stale)
                 if not cached_user.is_active:
                     raise UserInactiveError()
                 logger.debug("auth_cache_hit", user_id=user_id)
                 return cached_user
 
-        # Cache miss or cache disabled - fetch from DB
+        # Cache miss or cache disabled — fetch from DB.
+        # Capture the timestamp BEFORE the DB read so the stale-write check can
+        # reject any cache write that races with a concurrent invalidation.
         fetch_timestamp = self._auth_cache.get_fetch_timestamp() if self._auth_cache else None
 
         async with self._create_uow() as uow:
@@ -199,13 +202,16 @@ class AuthService:
             if not user.is_active:
                 raise UserInactiveError()
 
-            # Cache the user+role for future requests (if enabled and role included)
-            if self._auth_cache and include_role:
+        # Cache the user+role for future requests (best-effort, after commit).
+        if self._auth_cache and include_role:
+            try:
                 await self._auth_cache.set(user_uuid, user, fetched_at=fetch_timestamp)
+            except Exception:
+                logger.warning("auth_cache_set_failed", user_id=str(user_uuid))
 
-            return user
+        return user
 
-    async def authenticate_google(
+    async def authenticate_google(  # noqa: PLR0912
         self,
         code: str,
         default_role_code: str | None = None,
@@ -216,41 +222,23 @@ class AuthService:
         Authenticate user via Google OAuth.
 
         Creates new user if not exists, or links Google account if email exists.
-        Includes lockout protection against brute-force attacks.
-
-        Args:
-            code: Authorization code from Google
-            default_role_code: Role code for new users (uses config default if None)
-            user_agent: Client user agent
-            ip_address: Client IP address
-
-        Returns:
-            Tuple of (user, access_token, refresh_token)
-
-        Raises:
-            AccountLockedError: If too many failed attempts
-            UserInactiveError: If user account is deactivated
         """
-        # Use config default if not specified
         role_code = default_role_code or self._config.default_role_code
         plan_code = self._config.default_plan_code
         lockout = self._get_lockout_manager()
 
-        # Get user info from Google (this validates the OAuth code)
-        # We don't know email yet, so we check lockout by IP first
+        # Check IP-based lockout before contacting Google (we don't know email yet).
         if ip_address:
             await lockout.check_lockout(f"ip:{ip_address}", ip_address)
 
         try:
             google_user = await self._google_oauth.authenticate(code)
         except Exception as e:
-            # Log the OAuth failure for debugging (without exposing code)
             logger.warning(
                 "google_oauth_authentication_failed",
                 error_type=type(e).__name__,
                 ip_address=ip_address,
             )
-            # Record failed attempt (OAuth code was invalid/expired)
             if ip_address:
                 await lockout.record_failure(
                     f"ip:{ip_address}",
@@ -260,41 +248,41 @@ class AuthService:
                 )
             raise
 
-        # Now we have the email, check lockout for this specific user
         await lockout.check_lockout(google_user.email, ip_address)
 
         async with self._create_uow() as uow:
-            # Look up role and plan by code
             role = await uow.rbac.get_role_by_code(role_code)
             if role is None:
-                raise ValueError(f"Default role '{role_code}' not found")
+                # Server-side configuration issue — surface as a 422 (validation
+                # error) rather than an unhandled 500. Generic message keeps
+                # internal config details out of the response.
+                raise ValidationError("Default role is not configured")
 
             plan = await uow.plans.get_plan_by_code(plan_code)
             if plan is None:
-                raise ValueError(f"Default plan '{plan_code}' not found")
+                raise ValidationError("Default plan is not configured")
 
-            # Determine display_name: use Google's name, fallback to email prefix
-            # Handle edge cases: empty string, None, or too long
             display_name = google_user.name
             if not display_name or not display_name.strip():
-                # Fallback to email prefix if name is empty/whitespace
                 display_name = google_user.email.split("@")[0]
             else:
                 display_name = display_name.strip()
 
-            # Truncate if too long (max USER_DISPLAY_NAME_MAX_LENGTH chars for database column)
             if len(display_name) > USER_DISPLAY_NAME_MAX_LENGTH:
                 display_name = display_name[:USER_DISPLAY_NAME_MAX_LENGTH]
 
-            # Handle picture_url: truncate if too long (max USER_PICTURE_URL_MAX_LENGTH chars)
             picture_url = google_user.picture
+            if picture_url and not _is_safe_picture_url(picture_url):
+                # Reject non-https, non-network-locator URLs to block
+                # javascript:/data:/file: schemes (XSS) and metadata SSRF
+                # vectors that can ride in on a crafted Google profile.
+                picture_url = None
             if picture_url and len(picture_url) > USER_PICTURE_URL_MAX_LENGTH:
-                # URL is too long, skip it rather than truncate (would be invalid)
+                # URL is too long, skip rather than truncate (would be invalid).
                 picture_url = None
 
-            # Race-condition safe: get existing user or create new one
-            # Note: display_name and picture_url only used for NEW users
-            # Existing users keep their current profile (don't overwrite on re-login)
+            # Race-condition safe: get existing user or create new one.
+            # display_name and picture_url only used for NEW users.
             user, created = await uow.users.get_or_create_with_provider(
                 email=google_user.email,
                 role_id=role.id,
@@ -306,7 +294,6 @@ class AuthService:
             )
 
             if created:
-                # Create default plan for new user (atomic with user creation)
                 await uow.plans.create_user_plan(
                     user_id=user.id,
                     plan_id=plan.id,
@@ -317,7 +304,6 @@ class AuthService:
                     provider="google",
                     default_plan=plan_code,
                 )
-                # Audit: User registration
                 audit_user_registered(
                     user_id=user.id,
                     email=user.email,
@@ -335,7 +321,6 @@ class AuthService:
             if not user.is_active:
                 raise UserInactiveError()
 
-            # Generate tokens
             access_token, refresh_token = await self._create_and_store_tokens(
                 user=user,
                 token_repo=uow.tokens,
@@ -343,14 +328,12 @@ class AuthService:
                 ip_address=ip_address,
             )
 
-            # UoW commits automatically on successful exit
             logger.info(
                 "user_authenticated",
                 user_id=str(user.id),
                 provider="google",
             )
 
-            # Audit: Successful authentication
             audit_user_authenticated(
                 user_id=user.id,
                 email=user.email,
@@ -359,126 +342,145 @@ class AuthService:
                 user_agent=user_agent,
             )
 
-            # Clear any failed attempts on successful auth
             await lockout.clear_failures(google_user.email, ip_address)
             if ip_address:
                 await lockout.clear_failures(f"ip:{ip_address}", ip_address)
 
             return user, access_token, refresh_token
 
-    async def refresh_tokens(
+    async def refresh_tokens(  # noqa: PLR0912, PLR0915
         self,
         refresh_token: str,
         user_agent: str | None = None,
         ip_address: str | None = None,
     ) -> tuple[User, str, str]:
         """
-        Refresh access token using refresh token.
+        Refresh access token using refresh token (with rotation and idempotency).
 
-        Implements token rotation for security with idempotency support.
-
-        P2 FIX: Added idempotency to handle network retries gracefully.
-        If the same refresh token is used twice within 30 seconds, the second
-        request returns the cached tokens instead of failing with "Token revoked".
-
-        Args:
-            refresh_token: Current refresh token
-            user_agent: Client user agent
-            ip_address: Client IP address
-
-        Returns:
-            Tuple of (user, new_access_token, new_refresh_token)
-
-        Raises:
-            TokenExpiredError: If refresh token has expired
-            TokenInvalidError: If refresh token is invalid
+        Idempotency: if the same refresh token is presented twice within the
+        configured TTL, the second request returns the same tokens cached from
+        the first call instead of (incorrectly) tripping reuse detection.
         """
-        # Decode token (without expiry check - we check manually)
-        try:
-            payload = decode_token(
-                refresh_token,
-                self._secret_key,
-                self._algorithm,
-                verify_exp=False,
-            )
-        except SecurityTokenInvalidError as e:
-            raise TokenInvalidError() from e
+        payload = decode_token(
+            refresh_token,
+            self._secret_key,
+            self._algorithm,
+            verify_exp=False,
+        )
 
         if payload.get("type") != "refresh":
             raise TokenInvalidError("Invalid token type")
 
-        # P2 FIX: Check idempotency cache for recent refresh of this token
-        # SECURITY FIX: Don't store full tokens in cache - only store reference
         token_hash = hash_token(refresh_token)
         idempotency_key = f"{REFRESH_IDEMPOTENCY_PREFIX}{token_hash}"
         state_store = get_state_store()
 
+        # Step 1: idempotency hit path. If the cache entry is malformed or the
+        # tokens cannot be decrypted, we delete the entry and reject the request
+        # with TokenInvalidError. We deliberately do NOT fall through to the
+        # normal rotation flow — falling through would re-look up the now-revoked
+        # token and trigger the theft-detection branch against a legitimate retry.
         cached_result = await state_store.get(idempotency_key)
         if cached_result is not None and isinstance(cached_result, dict):
-            # This token was recently refreshed - return the SAME tokens from cache
-            # to ensure idempotent behavior (client gets identical response on retry)
             cached_data: dict[str, str] = cached_result  # type: ignore[assignment]
-            logger.debug(
-                "token_refresh_idempotency_hit",
-                user_id=cached_data.get("user_id"),
-            )
+            cached_user_id_str = cached_data.get("user_id")
+            logger.debug("token_refresh_idempotency_hit", user_id=cached_user_id_str)
 
-            # Verify user is still valid
+            encrypted_access = cached_data.get("access_token_enc")
+            encrypted_refresh = cached_data.get("refresh_token_enc")
+
+            if not (cached_user_id_str and encrypted_access and encrypted_refresh):
+                logger.warning(
+                    "token_refresh_idempotency_cache_malformed",
+                    user_id=cached_user_id_str,
+                )
+                await state_store.delete(idempotency_key)
+                raise TokenInvalidError("Session expired, please log in again")
+
+            cached_access = decrypt_from_cache(encrypted_access, self._secret_key)
+            cached_refresh = decrypt_from_cache(encrypted_refresh, self._secret_key)
+            if not (cached_access and cached_refresh):
+                logger.warning(
+                    "token_refresh_idempotency_decryption_failed",
+                    user_id=cached_user_id_str,
+                )
+                await state_store.delete(idempotency_key)
+                raise TokenInvalidError("Session expired, please log in again")
+
+            # Verify the user is still valid before returning cached tokens.
             async with self._create_uow() as uow:
-                user = await uow.users.get_by_id(UUID(cached_data["user_id"]))
+                user = await uow.users.get_by_id(UUID(cached_user_id_str))
                 if user is None:
                     raise UserNotFoundError()
                 if not user.is_active:
                     raise UserInactiveError()
+            return user, cached_access, cached_refresh
 
-                # Return the EXACT same tokens that were generated on first request
-                # This ensures true idempotency - client gets identical response
-                # SECURITY: Tokens are encrypted in cache - decrypt them
-                encrypted_access = cached_data.get("access_token_enc")
-                encrypted_refresh = cached_data.get("refresh_token_enc")
-
-                if encrypted_access and encrypted_refresh:
-                    cached_access = decrypt_from_cache(encrypted_access, self._secret_key)
-                    cached_refresh = decrypt_from_cache(encrypted_refresh, self._secret_key)
-
-                    if cached_access and cached_refresh:
-                        return user, cached_access, cached_refresh
-
-                    # Decryption failed - possible key rotation or tampering
-                    logger.warning(
-                        "token_refresh_idempotency_decryption_failed",
-                        user_id=str(user.id),
-                    )
-                else:
-                    # Fallback: cache entry malformed, proceed with normal flow
-                    logger.warning(
-                        "token_refresh_idempotency_cache_malformed",
-                        user_id=str(user.id),
-                    )
+        # Step 2: rotation / theft-detection branch. We must persist the
+        # deactivation BEFORE raising — letting the UoW commit guarantees this.
+        # If we raised inside the UoW, rollback would silently discard the
+        # security response.
+        deactivated_user_id: UUID | None = None
+        rotation_user: User | None = None
+        rotation_access: str | None = None
+        rotation_refresh: str | None = None
 
         async with self._create_uow() as uow:
-            # Find token by hash with row lock (prevents race condition)
-            stored_token = await uow.tokens.get_by_hash(token_hash, for_update=True)
-
+            # Use get_by_hash_any so revoked tokens are observable here —
+            # required for the reuse-detection branch below. Check is_revoked
+            # BEFORE is_expired so a stolen-and-expired token still triggers
+            # the security response instead of being dismissed as expired.
+            stored_token = await uow.tokens.get_by_hash_any(token_hash, for_update=True)
             if stored_token is None:
                 logger.warning("refresh_token_not_found")
                 raise TokenInvalidError("Token not found")
 
-            if stored_token.is_expired:
-                logger.warning(
-                    "refresh_token_expired",
-                    user_id=str(stored_token.user_id),
-                )
-                raise TokenExpiredError()
-
             if stored_token.is_revoked:
-                # SECURITY: Token reuse detected - potential token theft!
-                # This happens when:
-                # 1. Attacker stole a refresh token
-                # 2. Either attacker or legitimate user used it first
-                # 3. The other party is now trying to use the already-revoked token
-                #
-                # Response: Revoke ALL tokens and deactivate user for safety
+                # Re-check the idempotency cache while holding the SELECT FOR
+                # UPDATE lock. A concurrent retry of the same refresh token
+                # can land here when the winning rotation has already revoked
+                # the row but not yet committed the idempotency entry. In
+                # that case the loser would otherwise trip theft detection
+                # and deactivate a legitimate user. If the entry is now
+                # present, the rotation is the loser's own retry — return the
+                # cached tokens instead of escalating.
+                retry_cached = await state_store.get(idempotency_key)
+                if retry_cached is not None and isinstance(retry_cached, dict):
+                    retry_user_id_str = retry_cached.get("user_id")
+                    enc_access = retry_cached.get("access_token_enc")
+                    enc_refresh = retry_cached.get("refresh_token_enc")
+                    if retry_user_id_str and enc_access and enc_refresh:
+                        retry_access = decrypt_from_cache(enc_access, self._secret_key)
+                        retry_refresh = decrypt_from_cache(enc_refresh, self._secret_key)
+                        if retry_access and retry_refresh:
+                            user = await uow.users.get_by_id(UUID(retry_user_id_str))
+                            if user is None:
+                                raise UserNotFoundError()
+                            if not user.is_active:
+                                raise UserInactiveError()
+                            logger.info(
+                                "token_refresh_idempotency_hit_after_revoke",
+                                user_id=retry_user_id_str,
+                            )
+                            return user, retry_access, retry_refresh
+
+                # Logout tombstone check — distinguish "user explicitly
+                # logged out" from "attacker replayed a rotated token".
+                # Without this, a stale tab calling refresh after the user
+                # clicked logout would trigger reuse detection and deactivate
+                # the account. Tombstone set in ``logout()``.
+                tombstone_key = f"{LOGOUT_TOMBSTONE_PREFIX}{token_hash}"
+                try:
+                    tombstone = await state_store.get(tombstone_key)
+                except Exception:
+                    tombstone = None
+                if tombstone is not None:
+                    logger.info(
+                        "refresh_token_used_after_logout",
+                        user_id=str(stored_token.user_id),
+                    )
+                    raise TokenInvalidError("Session ended")
+
                 logger.critical(
                     "refresh_token_reuse_detected",
                     user_id=str(stored_token.user_id),
@@ -487,8 +489,6 @@ class AuthService:
                     current_ip=ip_address,
                     current_user_agent=user_agent,
                 )
-
-                # Audit: Critical security event
                 audit_token_reuse_detected(
                     user_id=stored_token.user_id,
                     ip_address=ip_address,
@@ -497,70 +497,77 @@ class AuthService:
                     original_user_agent=stored_token.user_agent,
                 )
 
-                # Revoke all tokens for this user
                 await uow.tokens.revoke_all_for_user(stored_token.user_id)
-
-                # P1 SECURITY FIX: Deactivate user to prevent further access
-                # User must contact support to reactivate
-                # Use FOR UPDATE to prevent race condition with concurrent requests
-                user = await uow.users.get_by_id(stored_token.user_id, for_update=True)
-                if user and user.is_active:
+                victim = await uow.users.get_by_id(stored_token.user_id, for_update=True)
+                if victim and victim.is_active:
                     await uow.users.deactivate(
                         stored_token.user_id,
                         reason="token_theft_suspected",
                     )
+                    deactivated_user_id = stored_token.user_id
                     audit_user_deactivated(
                         user_id=stored_token.user_id,
                         reason="Automatic deactivation due to refresh token reuse (potential theft)",
                     )
+                # Fall through — UoW commits the revocation/deactivation, then
+                # we invalidate cache and raise outside the block.
+            else:
+                if stored_token.is_expired:
+                    logger.warning(
+                        "refresh_token_expired",
+                        user_id=str(stored_token.user_id),
+                    )
+                    raise TokenExpiredError()
 
-                # Invalidate auth cache (user is now deactivated)
-                if self._auth_cache:
-                    await self._auth_cache.invalidate(stored_token.user_id)
-                    logger.debug("auth_cache_invalidated_on_deactivation", user_id=str(stored_token.user_id))
+                # Normal rotation path.
+                user = await uow.users.get_by_id(stored_token.user_id, for_update=True)
+                if user is None:
+                    raise UserNotFoundError()
+                if not user.is_active:
+                    raise UserInactiveError()
 
-                raise TokenInvalidError("Token has been revoked - account secured")
+                await uow.tokens.revoke(stored_token.id)
 
-            # Get user with FOR UPDATE lock to prevent race condition
-            # where user is deactivated between this check and token creation
-            # Without this, a deactivated user could get new tokens if the
-            # deactivation happens after this read but before the commit
-            user = await uow.users.get_by_id(stored_token.user_id, for_update=True)
-            if user is None:
-                raise UserNotFoundError()
+                access_token, new_refresh_token = await self._create_and_store_tokens(
+                    user=user,
+                    token_repo=uow.tokens,
+                    user_agent=user_agent,
+                    ip_address=ip_address,
+                )
+                logger.info("tokens_refreshed", user_id=str(user.id))
+                audit_token_refreshed(
+                    user_id=user.id,
+                    ip_address=ip_address,
+                    user_agent=user_agent,
+                )
+                rotation_user = user
+                rotation_access = access_token
+                rotation_refresh = new_refresh_token
 
-            if not user.is_active:
-                raise UserInactiveError()
+        # After UoW commit — handle the security response if applicable.
+        if deactivated_user_id is not None:
+            if self._auth_cache:
+                try:
+                    await self._auth_cache.invalidate(deactivated_user_id)
+                except Exception:
+                    logger.warning(
+                        "auth_cache_invalidate_failed_on_deactivation",
+                        user_id=str(deactivated_user_id),
+                    )
+            raise TokenInvalidError("Token has been revoked - account secured")
 
-            # Revoke old token (rotation)
-            await uow.tokens.revoke(stored_token.id)
+        # Defensive guard — should never trigger, all branches above raise or
+        # set the rotation_* locals.
+        if rotation_user is None or rotation_access is None or rotation_refresh is None:
+            raise TokenInvalidError("Token refresh failed unexpectedly")
 
-            # Generate new tokens
-            access_token, new_refresh_token = await self._create_and_store_tokens(
-                user=user,
-                token_repo=uow.tokens,
-                user_agent=user_agent,
-                ip_address=ip_address,
-            )
-
-            # UoW commits automatically on successful exit
-            logger.info(
-                "tokens_refreshed",
-                user_id=str(user.id),
-            )
-
-            # Audit: Token refresh
-            audit_token_refreshed(
-                user_id=user.id,
-                ip_address=ip_address,
-                user_agent=user_agent,
-            )
-
-            # Cache the actual tokens for idempotency
-            # This ensures retries get the EXACT same tokens (true idempotency)
-            # SECURITY: Encrypt tokens before storing in cache to prevent
-            # exposure if cache (Redis) is compromised. Uses Fernet encryption
-            # with key derived from secret_key.
+        # Idempotency cache write happens AFTER commit (best-effort). If it
+        # fails we still return the issued tokens — the only consequence is
+        # that a network retry won't get idempotency.
+        user = rotation_user
+        access_token = rotation_access
+        new_refresh_token = rotation_refresh
+        try:
             await state_store.set(
                 idempotency_key,
                 {
@@ -570,8 +577,13 @@ class AuthService:
                 },
                 ttl_seconds=self._config.token_refresh_idempotency_ttl_seconds,
             )
+        except Exception:
+            logger.warning(
+                "token_refresh_idempotency_cache_set_failed",
+                user_id=str(user.id),
+            )
 
-            return user, access_token, new_refresh_token
+        return user, access_token, new_refresh_token
 
     async def logout(
         self,
@@ -580,15 +592,7 @@ class AuthService:
         everywhere: bool = False,
         ip_address: str | None = None,
     ) -> None:
-        """
-        Logout user by revoking tokens.
-
-        Args:
-            user_id: User UUID
-            refresh_token: Current refresh token to revoke
-            everywhere: If True, revoke all sessions
-            ip_address: Client IP address (for audit logging)
-        """
+        """Logout user by revoking tokens."""
         tokens_revoked = 0
         state_store = get_state_store()
 
@@ -606,26 +610,45 @@ class AuthService:
                 if stored_token:
                     await uow.tokens.revoke(stored_token.id)
                     tokens_revoked = 1
-                    logger.info(
-                        "user_logged_out",
-                        user_id=str(user_id),
-                    )
+                    logger.info("user_logged_out", user_id=str(user_id))
 
-                    # P1 FIX: Clear idempotency cache for this token to prevent
-                    # false token theft detection if a stale refresh request arrives
-                    # after logout. Without this, a network retry could see the
-                    # revoked token and incorrectly trigger theft detection.
+                    # Clear idempotency cache entry — without this, a stale
+                    # retry would hit the cache and receive the rotated
+                    # tokens despite the logout.
                     idempotency_key = f"{REFRESH_IDEMPOTENCY_PREFIX}{token_hash}"
                     await state_store.delete(idempotency_key)
 
-            # UoW commits automatically on successful exit
+                    # Write a logout tombstone keyed by this token's hash so
+                    # ``refresh_tokens()`` can distinguish a logout-revoked
+                    # token from a rotation-revoked-and-replayed token (i.e.
+                    # suspected theft). TTL bounded by the refresh token's
+                    # natural lifetime — past that point the JWT is moot.
+                    tombstone_key = f"{LOGOUT_TOMBSTONE_PREFIX}{token_hash}"
+                    try:
+                        await state_store.set(
+                            tombstone_key,
+                            {"reason": "logout"},
+                            ttl_seconds=self._config.refresh_token_expire_days
+                            * 86400,
+                        )
+                    except Exception:
+                        # Tombstone is best-effort — if the state store is
+                        # down, we fall back to the previous behaviour (a
+                        # stale refresh after logout may trip theft detection).
+                        logger.warning(
+                            "logout_tombstone_set_failed",
+                            user_id=str(user_id),
+                            exc_info=True,
+                        )
 
-        # Invalidate auth cache (ensures revoked tokens don't use stale cached data)
+        # Cache invalidation happens AFTER commit.
         if self._auth_cache:
-            await self._auth_cache.invalidate(user_id)
-            logger.debug("auth_cache_invalidated_on_logout", user_id=str(user_id))
+            try:
+                await self._auth_cache.invalidate(user_id)
+                logger.debug("auth_cache_invalidated_on_logout", user_id=str(user_id))
+            except Exception:
+                logger.warning("auth_cache_invalidate_failed_on_logout", user_id=str(user_id))
 
-        # Audit: Logout event
         audit_user_logout(
             user_id=user_id,
             everywhere=everywhere,
@@ -640,19 +663,7 @@ class AuthService:
         user_agent: str | None = None,
         ip_address: str | None = None,
     ) -> tuple[str, str]:
-        """
-        Create access and refresh tokens for user.
-
-        Args:
-            user: User entity
-            token_repo: Token repository (from UoW)
-            user_agent: Client user agent
-            ip_address: Client IP address
-
-        Returns:
-            Tuple of (access_token, refresh_token)
-        """
-        # Access token
+        """Create access and refresh tokens for user and persist the refresh hash."""
         access_token = create_access_token(
             data={"sub": str(user.id)},
             secret_key=self._secret_key,
@@ -660,7 +671,6 @@ class AuthService:
             expires_delta=timedelta(minutes=self._config.access_token_expire_minutes),
         )
 
-        # Refresh token
         refresh_token, token_hash = create_refresh_token(
             data={"sub": str(user.id)},
             secret_key=self._secret_key,
@@ -668,7 +678,6 @@ class AuthService:
             expires_delta=timedelta(days=self._config.refresh_token_expire_days),
         )
 
-        # Store refresh token hash
         expires_at = datetime.now(UTC) + timedelta(days=self._config.refresh_token_expire_days)
         await token_repo.create(
             user_id=user.id,
@@ -691,25 +700,7 @@ class AuthService:
         picture_url: str | None | object = UNSET,
         metadata: dict | None | object = UNSET,
     ) -> User:
-        """
-        Update user profile (display_name, picture_url, metadata).
-
-        Metadata uses partial merge semantics: new keys are merged into
-        existing metadata. Pass None to clear all metadata.
-
-        Args:
-            user_id: User UUID
-            display_name: New display name (1-100 chars)
-            picture_url: New picture URL (max 500 chars, or None to clear)
-            metadata: Metadata dict to merge, or None to clear
-
-        Returns:
-            Updated user entity
-
-        Raises:
-            UserNotFoundError: If user doesn't exist
-            MetadataValidationError: If metadata fails validation
-        """
+        """Update user profile (display_name, picture_url, metadata)."""
         if metadata is not UNSET and metadata is not None:
             self._validate_metadata(metadata)
 
@@ -724,24 +715,17 @@ class AuthService:
             if user is None:
                 raise UserNotFoundError()
 
-        # Invalidate auth cache after commit (user data changed)
+        # Cache invalidation after commit.
         if self._auth_cache:
-            await self._auth_cache.invalidate(user_id)
+            try:
+                await self._auth_cache.invalidate(user_id)
+            except Exception:
+                logger.warning("auth_cache_invalidate_failed_on_update", user_id=str(user_id))
 
         return user
 
     def _validate_metadata(self, metadata: dict) -> None:
-        """
-        Validate metadata meets constraints.
-
-        Args:
-            metadata: Metadata dict to validate
-
-        Raises:
-            MetadataValidationError: If validation fails
-        """
-        import json
-
+        """Validate metadata meets size/key/serializability constraints."""
         if not isinstance(metadata, dict):
             raise MetadataValidationError("Metadata must be a JSON object")
 
@@ -753,9 +737,7 @@ class AuthService:
         try:
             serialized = json.dumps(metadata)
         except (TypeError, ValueError) as e:
-            raise MetadataValidationError(
-                "Metadata contains non-serializable values"
-            ) from e
+            raise MetadataValidationError("Metadata contains non-serializable values") from e
 
         if len(serialized.encode()) > USER_METADATA_MAX_SIZE_BYTES:
             raise MetadataValidationError(
@@ -766,9 +748,6 @@ class AuthService:
     # PASSWORD MANAGEMENT
     # =========================================================================
 
-    # Minimum password length for security
-    MIN_PASSWORD_LENGTH = 8
-
     async def set_user_password(
         self,
         user_id: UUID,
@@ -776,36 +755,10 @@ class AuthService:
         *,
         require_admin_role: bool = True,
     ) -> bool:
-        """
-        Set password for a user (for admin panel access).
-
-        SECURITY NOTES:
-        - Validates password meets minimum requirements
-        - Hashes password using bcrypt before storage
-        - Uses database-level locking to prevent race conditions
-        - Never logs or stores plain passwords
-        - By default, only allows setting password for admin users
-
-        Args:
-            user_id: User UUID
-            password: Plain text password (will be hashed)
-            require_admin_role: If True, only set password for users with 'admin' role
-
-        Returns:
-            True if password was set successfully
-
-        Raises:
-            UserNotFoundError: If user does not exist
-            UserInactiveError: If user is inactive
-            PasswordValidationError: If password doesn't meet requirements
-            AuthorizationError: If require_admin_role=True and user is not admin
-        """
-        # Validate password strength (don't log the actual password!)
+        """Set password for a user (typically for admin panel access)."""
         self._validate_password(password)
 
         async with self._create_uow() as uow:
-            # Get user with FOR UPDATE lock to prevent race conditions
-            # This ensures user isn't deactivated between this check and password set
             user = await uow.users.get_by_id(user_id, for_update=True)
 
             if user is None:
@@ -814,17 +767,22 @@ class AuthService:
             if not user.is_active:
                 raise UserInactiveError()
 
-            # Security: Only allow password for admin users by default
-            if require_admin_role and user.role_code != "admin":
-                raise PasswordValidationError(
-                    "Password can only be set for users with admin role"
-                )
+            # Distinguish between "no role loaded" (data integrity) and "wrong
+            # role" (legitimate denial). Without this split, both surface as
+            # the same misleading "not admin" error.
+            if require_admin_role:
+                if user.role_code is None:
+                    logger.warning(
+                        "set_password_role_not_loaded",
+                        user_id=str(user_id),
+                    )
+                    raise PasswordValidationError("User role could not be verified")
+                if user.role_code != "admin":
+                    raise PasswordValidationError(
+                        "Password can only be set for users with admin role"
+                    )
 
-            # Hash password using bcrypt (via passlib)
-            # SECURITY: Password is hashed here, never stored in plain text
             hashed = hash_password(password)
-
-            # Set password hash with race condition protection
             success = await uow.users.set_password_hash(user_id, hashed)
 
             if success:
@@ -834,7 +792,6 @@ class AuthService:
                     role=user.role_code,
                 )
 
-            # UoW commits automatically on successful exit
             return success
 
     async def verify_user_password(
@@ -845,53 +802,28 @@ class AuthService:
         """
         Verify a user's password.
 
-        SECURITY NOTES:
-        - Uses constant-time comparison to prevent timing attacks
-        - Returns False for users without passwords (OAuth-only)
-        - Never logs password attempts
-
-        Args:
-            user_id: User UUID
-            password: Plain text password to verify
-
-        Returns:
-            True if password is correct, False otherwise
-
-        Raises:
-            UserNotFoundError: If user does not exist
+        For users without a stored hash (OAuth-only), we run bcrypt against a
+        constant padding hash anyway, so the timing profile of "wrong password"
+        and "OAuth-only user" is indistinguishable.
         """
         async with self._create_uow() as uow:
-            # Get password hash from repository (no layer violation)
             password_hash = await uow.users.get_password_hash(user_id)
 
             if password_hash is None:
-                # Either user not found OR user has no password (OAuth-only)
-                # Check if user exists to provide appropriate error
+                # Pad with bcrypt against a dummy hash to keep timing constant.
+                verify_password(password, _timing_padding_hash())
                 user = await uow.users.get_by_id(user_id)
                 if user is None:
                     raise UserNotFoundError()
-                # User exists but has no password (OAuth-only)
                 return False
 
-            # Verify using bcrypt (constant-time comparison)
             return verify_password(password, password_hash)
 
     async def clear_user_password(
         self,
         user_id: UUID,
     ) -> bool:
-        """
-        Remove password from user (revert to OAuth-only).
-
-        Args:
-            user_id: User UUID
-
-        Returns:
-            True if password was cleared
-
-        Raises:
-            UserNotFoundError: If user does not exist
-        """
+        """Remove password from user (revert to OAuth-only)."""
         async with self._create_uow() as uow:
             user = await uow.users.get_by_id(user_id)
 
@@ -901,65 +833,32 @@ class AuthService:
             success = await uow.users.clear_password_hash(user_id)
 
             if success:
-                logger.info(
-                    "user_password_cleared",
-                    user_id=str(user_id),
-                )
+                logger.info("user_password_cleared", user_id=str(user_id))
 
             return success
 
     def _validate_password(self, password: str) -> None:
-        """
-        Validate password meets security requirements.
-
-        Current requirements:
-        - Minimum 8 characters
-        - At least one uppercase letter
-        - At least one digit
-        - At least one special character
-
-        Args:
-            password: Plain text password to validate
-
-        Raises:
-            PasswordValidationError: If password doesn't meet requirements
-        """
-        import re
-
-        if len(password) < self.MIN_PASSWORD_LENGTH:
+        """Validate password meets minimum complexity requirements."""
+        if len(password) < MIN_PASSWORD_LENGTH:
             raise PasswordValidationError(
-                f"Password must be at least {self.MIN_PASSWORD_LENGTH} characters"
+                f"Password must be at least {MIN_PASSWORD_LENGTH} characters"
             )
 
-        if not re.search(r"[A-Z]", password):
-            raise PasswordValidationError(
-                "Password must contain at least one uppercase letter"
-            )
+        if not _PASSWORD_UPPER_RE.search(password):
+            raise PasswordValidationError("Password must contain at least one uppercase letter")
 
-        if not re.search(r"\d", password):
-            raise PasswordValidationError(
-                "Password must contain at least one digit"
-            )
+        if not _PASSWORD_DIGIT_RE.search(password):
+            raise PasswordValidationError("Password must contain at least one digit")
 
-        if not re.search(r"[!@#$%^&*(),.?\":{}|<>_\-+=\[\]\\\/;'`~]", password):
-            raise PasswordValidationError(
-                "Password must contain at least one special character"
-            )
+        if not _PASSWORD_SPECIAL_RE.search(password):
+            raise PasswordValidationError("Password must contain at least one special character")
 
     # =========================================================================
     # CACHE MANAGEMENT
     # =========================================================================
 
     async def invalidate_auth_cache(self, user_id: UUID) -> None:
-        """
-        Invalidate auth cache for a user.
-
-        Call this method after operations that change user data that affects
-        authentication (e.g., role changes, user deactivation, permission updates).
-
-        Args:
-            user_id: User UUID to invalidate from cache
-        """
+        """Invalidate auth cache for a user."""
         if self._auth_cache:
             await self._auth_cache.invalidate(user_id)
             logger.debug("auth_cache_invalidated_by_consumer", user_id=str(user_id))

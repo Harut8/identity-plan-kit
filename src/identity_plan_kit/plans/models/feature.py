@@ -3,11 +3,10 @@
 from sqlalchemy import String
 from sqlalchemy.orm import Mapped, mapped_column
 
-from identity_plan_kit.shared.database import Base
-from identity_plan_kit.shared.models import UUIDPrimaryKeyMixin
+from identity_plan_kit.shared.models import BaseModel
 
 
-class FeatureModel(Base, UUIDPrimaryKeyMixin):
+class FeatureModel(BaseModel):
     """
     Feature database model.
 

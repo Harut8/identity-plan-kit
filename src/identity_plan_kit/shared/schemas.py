@@ -5,7 +5,6 @@ from typing import Any, Generic, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field
 
-
 T = TypeVar("T")
 
 
@@ -54,10 +53,6 @@ class TimestampSchemaMixin(BaseModel):
 
     created_at: datetime
     updated_at: datetime
-
-
-# Backward compatibility alias (deprecated - use TimestampSchemaMixin)
-TimestampMixin = TimestampSchemaMixin
 
 
 class ResponseWithTimestamps(BaseResponse, TimestampSchemaMixin):

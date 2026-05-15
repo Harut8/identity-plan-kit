@@ -4,12 +4,18 @@ Tracks failed authentication attempts and temporarily locks accounts
 after too many failures to prevent brute-force attacks.
 """
 
+import asyncio
 import hashlib
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
-from identity_plan_kit.shared.audit import audit_account_locked, audit_failed_login_attempt
+from identity_plan_kit.shared.audit import (
+    audit_account_locked,
+    audit_failed_login_attempt,
+    mask_email,
+)
+from identity_plan_kit.shared.exceptions import BaseError
 from identity_plan_kit.shared.logging import get_logger
 
 if TYPE_CHECKING:
@@ -17,9 +23,24 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
+# Maximum length of attacker-influenced reason strings stored/logged.
+_MAX_REASON_LENGTH = 64
 
-class AccountLockedError(Exception):
+
+def _sanitize_reason(reason: str) -> str:
+    """Strip CRLF and cap length on the lockout reason field."""
+    cleaned = reason.replace("\r", " ").replace("\n", " ").strip()
+    if len(cleaned) > _MAX_REASON_LENGTH:
+        cleaned = cleaned[:_MAX_REASON_LENGTH]
+    return cleaned or "unknown"
+
+
+class AccountLockedError(BaseError):
     """Raised when an account is locked due to too many failed attempts."""
+
+    code = "ACCOUNT_LOCKED"
+    message = "Account temporarily locked due to too many failed attempts"
+    status_code = 423
 
     def __init__(
         self,
@@ -32,8 +53,15 @@ class AccountLockedError(Exception):
         self.failed_attempts = failed_attempts
         self.retry_after_seconds = max(0, int((unlock_at - datetime.now(UTC)).total_seconds()))
         super().__init__(
-            f"Account locked until {unlock_at.isoformat()}. "
-            f"Retry after {self.retry_after_seconds} seconds."
+            message=(
+                f"Account locked until {unlock_at.isoformat()}. "
+                f"Retry after {self.retry_after_seconds} seconds."
+            ),
+            details={
+                "unlock_at": unlock_at.isoformat(),
+                "retry_after_seconds": self.retry_after_seconds,
+                "failed_attempts": failed_attempts,
+            },
         )
 
 
@@ -44,12 +72,12 @@ class LockoutConfig:
     # Number of failed attempts before lockout
     max_attempts: int = 5
 
-    # Duration of lockout in minutes
-    lockout_duration_minutes: int = 15
+    # Duration of lockout in seconds (default 15 minutes)
+    lockout_duration_seconds: int = 900
 
-    # Time window for counting attempts (in minutes)
+    # Time window in seconds for counting attempts (default 15 minutes)
     # Failed attempts older than this are not counted
-    attempt_window_minutes: int = 15
+    attempt_window_seconds: int = 900
 
     # Whether to track by IP in addition to identifier
     track_by_ip: bool = True
@@ -95,6 +123,10 @@ class LockoutManager:
         """
         self._store = state_store
         self._config = config or LockoutConfig()
+        # Serialize record_failure across coroutines on the same instance to make
+        # the read-modify-write sequence atomic (the underlying StateStore.set is
+        # unconditional, so without this lock concurrent attempts can be lost).
+        self._record_lock = asyncio.Lock()
 
     def _hash_identifier(self, identifier: str) -> str:
         """Hash identifier to prevent email enumeration via key inspection."""
@@ -112,7 +144,10 @@ class LockoutManager:
         hashed_id = self._hash_identifier(identifier)
         base_key = f"{self._config.key_prefix}{hashed_id}"
         if ip_address and self._config.track_by_ip:
-            return f"{base_key}:{ip_address}"
+            # Hash the IP so attacker-supplied header values cannot mint unbounded
+            # unique counter keys or bypass per-IP tracking.
+            hashed_ip = self._hash_ip(ip_address)
+            return f"{base_key}:{hashed_ip}"
         return base_key
 
     def _make_lockout_key(self, identifier: str) -> str:
@@ -166,11 +201,6 @@ class LockoutManager:
         """
         Record a failed authentication attempt.
 
-        Note: This operation uses optimistic concurrency. In high-concurrency
-        scenarios, the count may be slightly off due to race conditions between
-        get and set, but this is acceptable for rate limiting purposes as it
-        errs on the side of caution (may lock out slightly early).
-
         Args:
             identifier: Email or user identifier
             ip_address: Client IP address
@@ -178,67 +208,69 @@ class LockoutManager:
             user_agent: Client user agent
 
         Returns:
-            Current failure count
+            Current failure count for non-lockout-triggering attempts.
+            On the attempt that crosses ``max_attempts``, this method raises
+            ``AccountLockedError`` instead of returning, so callers must wrap
+            the call in a try/except to recover the count on that boundary.
 
         Raises:
             AccountLockedError: If this failure triggers a lockout
         """
         key = self._make_key(identifier, ip_address)
         now = datetime.now(UTC)
-        ttl_seconds = self._config.attempt_window_minutes * 60
+        ttl_seconds = self._config.attempt_window_seconds
+        safe_reason = _sanitize_reason(reason)
 
-        # Retry loop to handle race conditions
-        max_retries = 3
-        for attempt in range(max_retries):
-            # Get current failure state
+        # Always also track an email-only counter so an attacker rotating IPs
+        # cannot stay below the per-(email, ip) threshold indefinitely. We
+        # bump both, then take the higher one as the effective attempt count.
+        identifier_only_key = self._make_key(identifier)
+
+        async with self._record_lock:
             failure_data = await self._store.get(key) or {
                 "attempts": 0,
                 "first_attempt": now.isoformat(),
-                "version": 0,  # Optimistic concurrency control
             }
 
-            # Extract version for optimistic locking
-            version = failure_data.get("version", 0)
-
-            # Increment attempts
             new_attempts = failure_data.get("attempts", 0) + 1
             new_data = {
                 "attempts": new_attempts,
                 "first_attempt": failure_data.get("first_attempt", now.isoformat()),
                 "last_attempt": now.isoformat(),
-                "last_reason": reason,
-                "version": version + 1,
+                "last_reason": safe_reason,
             }
 
-            # Store with TTL
             await self._store.set(key, new_data, ttl_seconds=ttl_seconds)
-
-            # Verify the write (simple check - read back)
-            verify_data = await self._store.get(key)
-            if verify_data and verify_data.get("version") == version + 1:
-                # Write succeeded
-                current_attempts = new_attempts
-                break
-            elif attempt < max_retries - 1:
-                # Potential conflict, retry
-                logger.debug(
-                    "lockout_record_failure_retry",
-                    identifier_hash=self._hash_identifier(identifier),
-                    attempt=attempt + 1,
-                )
-                continue
-            else:
-                # Use the value we attempted to write
-                current_attempts = new_attempts
-        else:
             current_attempts = new_attempts
+
+            # Bump email-only counter when an IP is in play. Skipped when
+            # ip_address is None (key already equals identifier_only_key).
+            if ip_address and self._config.track_by_ip:
+                id_only_data = await self._store.get(identifier_only_key) or {
+                    "attempts": 0,
+                    "first_attempt": now.isoformat(),
+                }
+                id_only_attempts = id_only_data.get("attempts", 0) + 1
+                await self._store.set(
+                    identifier_only_key,
+                    {
+                        "attempts": id_only_attempts,
+                        "first_attempt": id_only_data.get(
+                            "first_attempt", now.isoformat()
+                        ),
+                        "last_attempt": now.isoformat(),
+                        "last_reason": safe_reason,
+                    },
+                    ttl_seconds=ttl_seconds,
+                )
+                current_attempts = max(current_attempts, id_only_attempts)
 
         # Log the failed attempt
         audit_failed_login_attempt(
             email=identifier,
             ip_address=ip_address,
             user_agent=user_agent,
-            reason=reason,
+            reason=safe_reason,
             attempt_count=current_attempts,
         )
 
@@ -249,7 +281,7 @@ class LockoutManager:
             ip_hash=self._hash_ip(ip_address),
             attempt_count=current_attempts,
             max_attempts=self._config.max_attempts,
-            reason=reason,
+            reason=safe_reason,
         )
 
         # Check if we need to trigger lockout
@@ -265,7 +297,7 @@ class LockoutManager:
         attempts: int,
     ) -> None:
         """Trigger account lockout."""
-        unlock_at = datetime.now(UTC) + timedelta(minutes=self._config.lockout_duration_minutes)
+        unlock_at = datetime.now(UTC) + timedelta(seconds=self._config.lockout_duration_seconds)
 
         lockout_key = self._make_lockout_key(identifier)
         # Hash IP address for PII compliance
@@ -277,19 +309,19 @@ class LockoutManager:
             "trigger_ip_hash": trigger_ip_hash,
         }
 
-        # Store lockout with TTL
+        # Store lockout with TTL (extra 60s buffer to outlive the unlock instant)
         await self._store.set(
             lockout_key,
             lockout_data,
-            ttl_seconds=self._config.lockout_duration_minutes * 60 + 60,  # Extra minute buffer
+            ttl_seconds=self._config.lockout_duration_seconds + 60,
         )
 
-        # Log security event
+        # Mask the email so plaintext PII does not enter the audit log.
         audit_account_locked(
-            email=identifier,
+            email=mask_email(identifier),
             ip_address=ip_address,
             failed_attempts=attempts,
-            lock_duration_minutes=self._config.lockout_duration_minutes,
+            lock_duration_seconds=self._config.lockout_duration_seconds,
         )
 
         # Log hashed identifiers to avoid PII exposure in logs
@@ -321,6 +353,11 @@ class LockoutManager:
         """
         key = self._make_key(identifier, ip_address)
         await self._store.delete(key)
+
+        # Also clear the email-only counter so a successful login from one IP
+        # forgives prior failures recorded under different IPs.
+        if ip_address and self._config.track_by_ip:
+            await self._store.delete(self._make_key(identifier))
 
         # Also clear any lockout (successful auth lifts lockout)
         lockout_key = self._make_lockout_key(identifier)

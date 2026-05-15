@@ -21,6 +21,7 @@ from wtforms import validators
 from identity_plan_kit.auth.models.refresh_token import RefreshTokenModel
 from identity_plan_kit.auth.models.user import UserModel
 from identity_plan_kit.auth.models.user_provider import UserProviderModel
+from identity_plan_kit.config import Environment
 from identity_plan_kit.plans.models.feature import FeatureModel
 from identity_plan_kit.plans.models.feature_usage import FeatureUsageModel
 from identity_plan_kit.plans.models.plan import PlanModel
@@ -30,6 +31,7 @@ from identity_plan_kit.plans.models.user_plan import UserPlanModel
 from identity_plan_kit.rbac.models.permission import PermissionModel
 from identity_plan_kit.rbac.models.role import RoleModel
 from identity_plan_kit.rbac.models.role_permission import RolePermissionModel
+from identity_plan_kit.shared.exceptions import BaseError, ValidationError
 from identity_plan_kit.shared.logging import get_logger
 
 logger = get_logger(__name__)
@@ -85,8 +87,18 @@ def _parse_integrity_error(exc: IntegrityError) -> str:
     return "A database constraint was violated. Please check your input and try again."
 
 
-class AdminValidationError(Exception):
-    """Custom validation error for admin operations."""
+class AdminValidationError(ValidationError):
+    """Validation error raised by admin operations."""
+
+    code = "ADMIN_VALIDATION_ERROR"
+
+
+class AdminSetupError(BaseError):
+    """Raised when admin panel setup is misconfigured (e.g., no auth in production)."""
+
+    code = "ADMIN_SETUP_ERROR"
+    message = "Admin panel setup is misconfigured"
+    status_code = 500
 
 
 class BaseAdminView(ModelView):
@@ -109,21 +121,16 @@ class BaseAdminView(ModelView):
     """
 
     def _get_auth_backend(self, request: Request) -> Any | None:
-        """Get the authentication backend from request."""
-        # SQLAdmin mounts as a sub-application, so request.app is the Admin's app,
-        # not the FastAPI app. We need to get the auth backend from the Admin instance.
-        # The Admin stores authentication_backend as an attribute.
-        if hasattr(request, "app"):
-            # Try to get from Admin's authentication_backend (preferred)
-            admin_auth = getattr(request.app, "authentication_backend", None)
-            if admin_auth:
-                return admin_auth
-            # Fallback: try app.state (for backwards compatibility)
-            if hasattr(request.app, "state"):
-                admin_auth = getattr(request.app.state, "_admin_auth_backend", None)
-                if admin_auth:
-                    return admin_auth
-        return None
+        """Get the authentication backend from the SQLAdmin sub-app on the request."""
+        # SQLAdmin mounts as a sub-application, so request.app is the Admin's
+        # internal Starlette app. setup_admin stores the backend on its state.
+        app = getattr(request, "app", None)
+        if app is None:
+            return None
+        backend = getattr(app, "authentication_backend", None)
+        if backend is not None:
+            return backend
+        return getattr(getattr(app, "state", None), "_admin_auth_backend", None)
 
     def _is_superadmin(self, request: Request) -> bool:
         """Check if current user is superadmin."""
@@ -146,38 +153,14 @@ class BaseAdminView(ModelView):
 
     def is_accessible(self, request: Request) -> bool:
         """
-        Check if user can access this view based on role and action.
+        Check if user can access this view (list/details).
 
-        - Superadmin: Full access (list, details, create, edit, delete)
-        - Admin: View-only access (list, details only)
+        Requires an authenticated session. Both superadmin and admin can view;
+        write actions are gated by insert_model/update_model/delete_model
+        which call _is_superadmin directly. Templates additionally hide write
+        buttons via is_superadmin_user(request).
         """
-        # Get the current path to determine the action
-        path = request.url.path
-
-        # Check if this is a modifying action (edit, create, delete)
-        is_modifying_action = any(
-            action in path for action in ["/edit/", "/create", "/delete"]
-        )
-
-        logger.debug(
-            "is_accessible_check",
-            path=path,
-            is_modifying_action=is_modifying_action,
-            is_superadmin=self._is_superadmin(request),
-        )
-
-        if is_modifying_action:
-            # Only superadmin can access modifying actions
-            result = self._is_superadmin(request)
-            logger.info(
-                "is_accessible_modifying_action",
-                path=path,
-                allowed=result,
-            )
-            return result
-
-        # Allow all authenticated admins to view list and details
-        return True
+        return bool(request.session.get("admin_authenticated"))
 
     async def on_model_change(
         self, data: dict[str, Any], model: Any, is_created: bool, request: Request
@@ -679,7 +662,9 @@ class PlanLimitAdmin(BaseAdminView, model=PlanLimitModel):
     }
 
     column_formatters = {
-        PlanLimitModel.feature_limit: lambda m, a: "Unlimited" if m.feature_limit == -1 else str(m.feature_limit),
+        PlanLimitModel.feature_limit: lambda m, a: "Unlimited"
+        if m.feature_limit == -1
+        else str(m.feature_limit),
     }
 
 
@@ -918,21 +903,27 @@ def setup_admin(
         # Without authentication (development only):
         admin = setup_admin(app, kit.db_manager.engine)
     """
-    # SECURITY: Require authentication backend in production
+    # SECURITY: Require authentication backend by default; fail-closed unless the
+    # environment is explicitly set to development.
     if authentication_backend is None:
-        environment = os.getenv("IPK_ENVIRONMENT", "production")
+        env_raw = os.getenv("IPK_ENVIRONMENT", Environment.PRODUCTION.value)
+        try:
+            environment = Environment(env_raw.strip().lower())
+        except ValueError:
+            environment = Environment.PRODUCTION
         warning_msg = (
             "Admin panel is being set up WITHOUT authentication. "
             "This exposes sensitive user data, tokens, and configuration. "
-            "Always provide an authentication_backend in production."
+            "Always provide an authentication_backend outside development."
         )
-        if environment == "production":
+        if environment != Environment.DEVELOPMENT:
             logger.critical(
-                "admin_no_authentication_production",
-                message="Refusing to start admin panel without authentication in production",
+                "admin_no_authentication_blocked",
+                message="Refusing to start admin panel without authentication outside development",
                 base_url=base_url,
+                environment=environment.value,
             )
-            raise ValueError(
+            raise AdminSetupError(
                 f"SECURITY ERROR: {warning_msg} "
                 "Set IPK_ENVIRONMENT=development to bypass this check (not recommended)."
             )
@@ -941,11 +932,6 @@ def setup_admin(
             message=warning_msg,
             base_url=base_url,
         )
-
-    # Store auth backend in app state for permission checking in views
-    # Note: We'll also store it on the Admin's internal Starlette app after creation
-    if authentication_backend is not None:
-        app.state._admin_auth_backend = authentication_backend
 
     # Use bundled templates for role-based permission UI if no custom templates_dir provided.
     # These templates check is_superadmin_user(request) to hide edit/delete buttons for non-superadmin.

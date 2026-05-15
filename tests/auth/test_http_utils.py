@@ -48,7 +48,13 @@ class TestGetClientIP:
         assert ip == "203.0.113.50"
 
     def test_x_forwarded_for_chain(self):
-        """Test X-Forwarded-For with multiple IPs (proxy chain)."""
+        """Test X-Forwarded-For with multiple IPs (proxy chain).
+
+        With trust_proxy=True we trust the rightmost entry — that's the IP the
+        nearest trusted proxy appended, which the client cannot spoof. Taking
+        the leftmost entry would let any client forge their apparent IP and
+        bypass per-IP rate limiting.
+        """
         request = self._create_mock_request(
             headers={"X-Forwarded-For": "203.0.113.50, 70.41.3.18, 150.172.238.178"},
             client_host="10.0.0.1",
@@ -56,8 +62,7 @@ class TestGetClientIP:
 
         ip = get_client_ip(request, trust_proxy=True)
 
-        # Should return the first (original client) IP
-        assert ip == "203.0.113.50"
+        assert ip == "150.172.238.178"
 
     def test_x_real_ip(self):
         """Test X-Real-IP header (nginx)."""
@@ -117,7 +122,11 @@ class TestGetClientIP:
         assert ip is None
 
     def test_whitespace_handling(self):
-        """Test that whitespace in headers is handled correctly."""
+        """Test that whitespace in headers is handled correctly.
+
+        With the rightmost-trusted-IP rule, the proxy-appended entry
+        ("10.0.0.1") is what we return, with surrounding whitespace stripped.
+        """
         request = self._create_mock_request(
             headers={"X-Forwarded-For": "  203.0.113.50  ,  10.0.0.1  "},
             client_host="10.0.0.1",
@@ -125,7 +134,7 @@ class TestGetClientIP:
 
         ip = get_client_ip(request, trust_proxy=True)
 
-        assert ip == "203.0.113.50"
+        assert ip == "10.0.0.1"
 
 
 class TestGetUserAgent:

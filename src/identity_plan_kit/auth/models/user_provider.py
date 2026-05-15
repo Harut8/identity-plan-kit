@@ -1,15 +1,20 @@
 """UserProvider SQLAlchemy model."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
 from uuid import UUID
 
 from sqlalchemy import ForeignKey, Index, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from identity_plan_kit.shared.database import Base
-from identity_plan_kit.shared.models import UUIDPrimaryKeyMixin
+from identity_plan_kit.shared.models import BaseModel
+
+if TYPE_CHECKING:
+    from identity_plan_kit.auth.models.user import UserModel
 
 
-class UserProviderModel(Base, UUIDPrimaryKeyMixin):
+class UserProviderModel(BaseModel):
     """
     OAuth provider link model.
 
@@ -17,10 +22,7 @@ class UserProviderModel(Base, UUIDPrimaryKeyMixin):
     """
 
     __tablename__ = "user_providers"
-    __table_args__ = (
-        # Unique composite index for provider + external user id
-        Index("ix_user_providers_unique", "code", "external_user_id", unique=True),
-    )
+    __table_args__ = (Index("ix_user_providers_unique", "code", "external_user_id", unique=True),)
 
     user_id: Mapped[UUID] = mapped_column(
         ForeignKey("users.id", ondelete="CASCADE"),
@@ -30,8 +32,6 @@ class UserProviderModel(Base, UUIDPrimaryKeyMixin):
     code: Mapped[str] = mapped_column(
         String(255),
         nullable=False,
-        # CHECK constraint: code IN ('google', ...)
-        # Added via migration or raw SQL
     )
     external_user_id: Mapped[str] = mapped_column(
         Text,
@@ -39,15 +39,10 @@ class UserProviderModel(Base, UUIDPrimaryKeyMixin):
         index=True,
     )
 
-    # Relationships
-    user: Mapped["UserModel"] = relationship(
+    user: Mapped[UserModel] = relationship(
         "UserModel",
         back_populates="providers",
     )
 
     def __repr__(self) -> str:
         return f"<UserProvider {self.code}:{self.external_user_id}>"
-
-
-# Import for type hints
-from identity_plan_kit.auth.models.user import UserModel  # noqa: E402

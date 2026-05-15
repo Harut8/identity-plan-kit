@@ -8,15 +8,14 @@ from uuid import UUID
 from sqlalchemy import BigInteger, ForeignKey, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from identity_plan_kit.shared.database import Base
-from identity_plan_kit.shared.models import UUIDPrimaryKeyMixin
+from identity_plan_kit.shared.models import BaseModel
 
 if TYPE_CHECKING:
     from identity_plan_kit.plans.models.feature import FeatureModel
     from identity_plan_kit.plans.models.plan import PlanModel
 
 
-class PlanLimitModel(Base, UUIDPrimaryKeyMixin):
+class PlanLimitModel(BaseModel):
     """
     Plan limit database model.
 
@@ -48,11 +47,11 @@ class PlanLimitModel(Base, UUIDPrimaryKeyMixin):
     )
 
     # Relationships
-    plan: Mapped["PlanModel"] = relationship(
+    plan: Mapped[PlanModel] = relationship(
         "PlanModel",
         back_populates="limits",
     )
-    feature: Mapped["FeatureModel"] = relationship(
+    feature: Mapped[FeatureModel] = relationship(
         "FeatureModel",
         lazy="selectin",
     )

@@ -1,10 +1,10 @@
 """Plan repository for data access."""
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -26,6 +26,7 @@ from identity_plan_kit.plans.models.plan_limit import PlanLimitModel
 from identity_plan_kit.plans.models.plan_permission import PlanPermissionModel
 from identity_plan_kit.plans.models.user_plan import UserPlanModel
 from identity_plan_kit.shared.logging import get_logger
+from identity_plan_kit.shared.repository import BaseRepository
 from identity_plan_kit.shared.uuid7 import uuid7
 
 logger = get_logger(__name__)
@@ -35,11 +36,14 @@ logger = get_logger(__name__)
 LIFETIME_PLAN_YEARS = 100
 
 
-class PlanRepository:
+class PlanRepository(BaseRepository[PlanModel, Plan]):
     """Repository for plan data access."""
 
+    _model_class = PlanModel
+    _entity_class = Plan
+
     def __init__(self, session: AsyncSession) -> None:
-        self._session = session
+        super().__init__(session)
 
     async def get_all_plans(self) -> list[Plan]:
         """
@@ -130,10 +134,43 @@ class PlanRepository:
 
         return self._plan_to_entity(model)
 
+    async def acquire_user_plan_assignment_lock(self, user_id: UUID) -> None:
+        """
+        Serialise concurrent ``assign_plan`` calls for the same user.
+
+        Acquires a transaction-level PostgreSQL advisory lock keyed by
+        ``user_id``. The lock auto-releases on commit/rollback. Concurrent
+        assigns for the *same* user block here; assigns for *different*
+        users proceed in parallel.
+
+        Why: ``SELECT FOR UPDATE ORDER BY ends_at DESC LIMIT 1`` does not
+        fully serialise under READ COMMITTED — when no active plan exists,
+        every concurrent transaction sees "no row to lock" and races to
+        INSERT a new plan, producing duplicate active rows. A unique partial
+        index on ``user_id`` filtered by ``ends_at >= CURRENT_DATE`` would
+        be the schema-level fix, but PostgreSQL forbids non-IMMUTABLE
+        functions like ``CURRENT_DATE`` in index predicates. Advisory locks
+        sidestep the IMMUTABLE restriction and give us per-user mutual
+        exclusion without needing a maintenance column.
+
+        SQLite is used in unit tests and lacks ``pg_advisory_xact_lock`` —
+        the call is skipped there; concurrency tests run against Postgres.
+        """
+        if self._session.bind is None or self._session.bind.dialect.name != "postgresql":
+            return
+        await self._session.execute(
+            text(
+                "SELECT pg_advisory_xact_lock("
+                "hashtext('ipk:user_plan_assign:' || :user_id))"
+            ),
+            {"user_id": str(user_id)},
+        )
+
     async def get_user_active_plan(
         self,
         user_id: UUID,
         for_update: bool = False,
+        include_cancelled: bool = False,
     ) -> UserPlan | None:
         """
         Get user's active plan.
@@ -142,19 +179,29 @@ class PlanRepository:
             user_id: User UUID
             for_update: If True, lock the row for update (prevents race conditions
                 in read-modify-write operations like custom limits merge)
+            include_cancelled: If True, also return plans whose ``is_cancelled``
+                flag is set but whose ``ends_at`` is still in the future
+                (scheduled cancellation, plan still within its paid window).
+                Default False — quota / feature-access callers must treat
+                cancelled plans as inactive. Cancellation/immediate-expiry
+                paths set this to True so they can act on the row.
 
         Returns:
             UserPlan entity or None
         """
-        today = date.today()
+        today = datetime.now(UTC).date()
+        conditions = [
+            UserPlanModel.user_id == user_id,
+            UserPlanModel.started_at <= today,
+            UserPlanModel.ends_at >= today,
+        ]
+        if not include_cancelled:
+            conditions.append(UserPlanModel.is_cancelled.is_(False))
+
         stmt = (
             select(UserPlanModel)
             .options(selectinload(UserPlanModel.plan))
-            .where(
-                UserPlanModel.user_id == user_id,
-                UserPlanModel.started_at <= today,
-                UserPlanModel.ends_at >= today,
-            )
+            .where(*conditions)
             .order_by(UserPlanModel.ends_at.desc())
             .limit(1)
         )
@@ -186,7 +233,7 @@ class PlanRepository:
         Returns:
             Tuple of (UserPlan, Plan) or None if no active plan
         """
-        today = date.today()
+        today = datetime.now(UTC).date()
         stmt = (
             select(UserPlanModel)
             .options(
@@ -201,6 +248,7 @@ class PlanRepository:
                 UserPlanModel.user_id == user_id,
                 UserPlanModel.started_at <= today,
                 UserPlanModel.ends_at >= today,
+                UserPlanModel.is_cancelled.is_(False),
             )
             .order_by(UserPlanModel.ends_at.desc())
             .limit(1)
@@ -266,6 +314,10 @@ class PlanRepository:
             return None
 
         return Feature(id=model.id, code=model.code, name=model.name)
+
+    def _to_entity(self, model: PlanModel, extra_fields: dict[str, Any] | None = None) -> Plan:
+        """Override BaseRepository hook so generic callers get a fully-built Plan."""
+        return self._plan_to_entity(model)
 
     def _plan_to_entity(self, model: PlanModel) -> Plan:
         """
@@ -386,9 +438,13 @@ class PlanRepository:
             PlanNotFoundError: If plan_id doesn't exist
             PlanAssignmentError: For other database constraint violations
         """
-        today = date.today()
-        # Default to "lifetime" plan if no end date specified
-        default_ends_at = date(today.year + LIFETIME_PLAN_YEARS, today.month, today.day)
+        today = datetime.now(UTC).date()
+        # Default to "lifetime" plan if no end date specified.
+        # Clamp Feb 29 to Feb 28 in non-leap target years to avoid ValueError.
+        try:
+            default_ends_at = date(today.year + LIFETIME_PLAN_YEARS, today.month, today.day)
+        except ValueError:
+            default_ends_at = date(today.year + LIFETIME_PLAN_YEARS, today.month, today.day - 1)
         model = UserPlanModel(
             id=uuid7(),
             user_id=user_id,
@@ -408,9 +464,10 @@ class PlanRepository:
             # Savepoint already rolled back automatically - no manual rollback needed
             error_msg = str(e.orig) if e.orig else str(e)
 
-            # Check for specific foreign key violations - raise technical exception
-            # Service layer will translate to appropriate business exception
-            if "user_plans_user_id_fkey" in error_msg or "users" in error_msg.lower():
+            # Classify foreign key violations strictly by FK constraint name.
+            # Substring matches on "users"/"plans" misclassify any unrelated
+            # constraint whose error text happens to contain those words.
+            if "user_plans_user_id_fkey" in error_msg:
                 logger.warning(
                     "user_plan_creation_fk_violation_user",
                     user_id=str(user_id),
@@ -418,7 +475,7 @@ class PlanRepository:
                 )
                 raise ForeignKeyViolationError("user_id", error_msg) from e
 
-            if "user_plans_plan_id_fkey" in error_msg or "plans" in error_msg.lower():
+            if "user_plans_plan_id_fkey" in error_msg:
                 logger.warning(
                     "user_plan_creation_fk_violation_plan",
                     user_id=str(user_id),
@@ -426,8 +483,9 @@ class PlanRepository:
                 )
                 raise ForeignKeyViolationError("plan_id", error_msg) from e
 
-            # Generic constraint violation - still raise as business exception
-            # (non-FK constraints are business rule violations)
+            # Generic constraint violation - log details internally, surface
+            # a generic message so we don't leak internal schema/constraint
+            # names to API consumers (CWE-209).
             logger.error(
                 "user_plan_creation_failed",
                 user_id=str(user_id),
@@ -435,13 +493,21 @@ class PlanRepository:
                 error=error_msg,
             )
             raise PlanAssignmentError(
-                message=f"Failed to assign plan: {error_msg}",
+                message="Failed to assign plan due to a database constraint violation",
                 user_id=str(user_id),
                 plan_id=str(plan_id),
             ) from e
 
-        # Reload with relationships
-        await self._session.refresh(model, ["plan"])
+        # Reload with relationships. ``session.refresh(model, ["plan"])`` is
+        # a no-op under ``lazy="noload"`` (the strategy refuses to load), so
+        # we re-fetch with explicit ``selectinload``.
+        stmt = (
+            select(UserPlanModel)
+            .options(selectinload(UserPlanModel.plan))
+            .where(UserPlanModel.id == model.id)
+        )
+        result = await self._session.execute(stmt)
+        reloaded = result.scalar_one()
 
         logger.info(
             "user_plan_created",
@@ -449,7 +515,7 @@ class PlanRepository:
             plan_id=str(plan_id),
         )
 
-        return self._user_plan_to_entity(model)
+        return self._user_plan_to_entity(reloaded)
 
     async def get_user_plan_by_id(self, user_plan_id: UUID) -> UserPlan | None:
         """
@@ -541,33 +607,57 @@ class PlanRepository:
         Returns:
             True if a plan was cancelled, False if no active plan found
         """
-        # Use FOR UPDATE lock to prevent TOCTOU race condition in concurrent cancellations
-        user_plan = await self.get_user_active_plan(user_id, for_update=True)
-        if user_plan is None:
+        # Use FOR UPDATE lock to prevent TOCTOU race condition in concurrent
+        # cancellations. include_cancelled=True so a scheduled cancellation
+        # can be converted to immediate cancellation when the caller passes
+        # immediate=True on an already-scheduled-cancel plan.
+        #
+        # We need the model (not just the entity) to inspect is_cancelled
+        # without re-querying — but get_user_active_plan returns the entity.
+        # Use a direct query for the lock and inspect the model fields.
+        today = datetime.now(UTC).date()
+        stmt_select = (
+            select(UserPlanModel)
+            .where(
+                UserPlanModel.user_id == user_id,
+                UserPlanModel.started_at <= today,
+                UserPlanModel.ends_at >= today,
+            )
+            .order_by(UserPlanModel.ends_at.desc())
+            .limit(1)
+            .with_for_update()
+        )
+        result = await self._session.execute(stmt_select)
+        model = result.scalar_one_or_none()
+        if model is None:
             return False
 
-        now = datetime.now(timezone.utc)
-        values: dict[str, Any] = {
-            "is_cancelled": True,
-            "cancelled_at": now,
-        }
+        # No-op fast path: re-cancelling an already-cancelled (scheduled) plan
+        # with immediate=False would overwrite cancelled_at, corrupting the
+        # billing audit trail. Return False so the service-layer caller knows
+        # nothing happened — matches the contract for "no active plan".
+        if model.is_cancelled and not immediate:
+            return False
 
+        now = datetime.now(UTC)
+        values: dict[str, Any] = {}
+        if not model.is_cancelled:
+            # First cancellation — set the flag and stamp the timestamp.
+            values["is_cancelled"] = True
+            values["cancelled_at"] = now
+        # Preserve the original cancelled_at when upgrading a scheduled
+        # cancellation to immediate; only change ends_at.
         if immediate:
-            # Set ends_at to yesterday to immediately deactivate
-            values["ends_at"] = date.today() - timedelta(days=1)
+            values["ends_at"] = today - timedelta(days=1)
 
-        stmt = (
-            update(UserPlanModel)
-            .where(UserPlanModel.id == user_plan.id)
-            .values(**values)
-        )
+        stmt = update(UserPlanModel).where(UserPlanModel.id == model.id).values(**values)
         await self._session.execute(stmt)
         await self._session.flush()
 
         logger.info(
             "user_plan_cancelled",
             user_id=str(user_id),
-            user_plan_id=str(user_plan.id),
+            user_plan_id=str(model.id),
             immediate=immediate,
         )
 
@@ -586,7 +676,7 @@ class PlanRepository:
         Returns:
             True if plan was expired, False if not found
         """
-        yesterday = date.today() - timedelta(days=1)
+        yesterday = datetime.now(UTC).date() - timedelta(days=1)
         stmt = (
             update(UserPlanModel)
             .where(UserPlanModel.id == user_plan_id)

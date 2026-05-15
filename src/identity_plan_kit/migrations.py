@@ -142,18 +142,18 @@ def import_all_models() -> list[type]:
         ```
     """
     # Import all model modules to register them with Base.metadata
+    from identity_plan_kit.auth.models.refresh_token import RefreshTokenModel
     from identity_plan_kit.auth.models.user import UserModel
     from identity_plan_kit.auth.models.user_provider import UserProviderModel
-    from identity_plan_kit.auth.models.refresh_token import RefreshTokenModel
-    from identity_plan_kit.rbac.models.role import RoleModel
-    from identity_plan_kit.rbac.models.permission import PermissionModel
-    from identity_plan_kit.rbac.models.role_permission import RolePermissionModel
-    from identity_plan_kit.plans.models.plan import PlanModel
     from identity_plan_kit.plans.models.feature import FeatureModel
+    from identity_plan_kit.plans.models.feature_usage import FeatureUsageModel
+    from identity_plan_kit.plans.models.plan import PlanModel
     from identity_plan_kit.plans.models.plan_limit import PlanLimitModel
     from identity_plan_kit.plans.models.plan_permission import PlanPermissionModel
     from identity_plan_kit.plans.models.user_plan import UserPlanModel
-    from identity_plan_kit.plans.models.feature_usage import FeatureUsageModel
+    from identity_plan_kit.rbac.models.permission import PermissionModel
+    from identity_plan_kit.rbac.models.role import RoleModel
+    from identity_plan_kit.rbac.models.role_permission import RolePermissionModel
 
     return [
         # Auth models
@@ -174,7 +174,7 @@ def import_all_models() -> list[type]:
     ]
 
 
-def get_ipk_metadata() -> "MetaData":
+def get_ipk_metadata() -> MetaData:
     """
     Get IPK's SQLAlchemy metadata with all models registered.
 
@@ -198,10 +198,11 @@ def get_ipk_metadata() -> "MetaData":
 
     # Return the Base metadata
     from identity_plan_kit.shared.database import Base
+
     return Base.metadata
 
 
-def configure_alembic_for_ipk() -> "MetaData":
+def configure_alembic_for_ipk() -> MetaData:
     """
     Configure Alembic to include all IPK models.
 
@@ -235,11 +236,11 @@ def configure_alembic_for_ipk() -> "MetaData":
 # Re-export commonly used items for convenience
 from identity_plan_kit.shared.database import Base
 from identity_plan_kit.shared.models import (
-    BaseModel,
     BaseIntModel,
+    BaseModel,
+    IntPrimaryKeyMixin,
     TimestampMixin,
     UUIDPrimaryKeyMixin,
-    IntPrimaryKeyMixin,
 )
 
 __all__ = [

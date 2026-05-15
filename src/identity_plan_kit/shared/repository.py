@@ -113,7 +113,9 @@ class BaseRepository(Generic[M, E]):
             # NameError: if type hints reference undefined names
             return set()
 
-    def _extract_model_fields(self, model: M, extra_fields: dict[str, Any] | None = None) -> dict[str, Any]:
+    def _extract_model_fields(
+        self, model: M, extra_fields: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
         """
         Extract fields from a model for entity creation.
 

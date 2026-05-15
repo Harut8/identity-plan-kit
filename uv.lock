@@ -1032,7 +1032,7 @@ wheels = [
 
 [[package]]
 name = "identity-plan-kit"
-version = "0.3.15"
+version = "0.3.16"
 source = { editable = "." }
 dependencies = [
     { name = "alembic" },

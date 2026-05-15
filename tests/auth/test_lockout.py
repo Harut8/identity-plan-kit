@@ -36,8 +36,8 @@ class TestLockoutManager:
         """Create lockout config with low thresholds for testing."""
         return LockoutConfig(
             max_attempts=3,
-            lockout_duration_minutes=5,
-            attempt_window_minutes=10,
+            lockout_duration_seconds=300,
+            attempt_window_seconds=600,
             track_by_ip=True,
         )
 
@@ -105,7 +105,7 @@ class TestFailureTracking(TestLockoutManager):
         """With track_by_ip=False, only identifier is tracked."""
         config = LockoutConfig(
             max_attempts=5,
-            lockout_duration_minutes=5,
+            lockout_duration_seconds=300,
             track_by_ip=False,
         )
         manager = LockoutManager(store, config)
@@ -321,8 +321,8 @@ class TestDefaultConfig:
         config = LockoutConfig()
 
         assert config.max_attempts == 5
-        assert config.lockout_duration_minutes == 15
-        assert config.attempt_window_minutes == 15
+        assert config.lockout_duration_seconds == 900
+        assert config.attempt_window_seconds == 900
         assert config.track_by_ip is True
 
     async def test_manager_with_default_config(self):
