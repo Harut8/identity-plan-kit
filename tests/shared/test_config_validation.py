@@ -359,6 +359,48 @@ class TestConfigFromEnv:
 
             assert config.google_client_id == "env-client-id"
 
+    def test_from_env_custom_prefix_decodes_list_field(self):
+        """List-typed fields are JSON-decoded with a custom prefix.
+
+        Regression: pydantic-settings JSON-decodes env strings for
+        collection-typed fields under the default IPK_ prefix, but from_env
+        passed the raw string straight to model validation, which raised
+        ValidationError. Both prefixes must behave identically.
+        """
+        env_vars = {
+            "MYAPP_DATABASE_URL": "postgresql+asyncpg://env:pass@localhost/db",
+            "MYAPP_SECRET_KEY": "a" * 32,
+            "MYAPP_GOOGLE_CLIENT_ID": "env-client-id",
+            "MYAPP_GOOGLE_CLIENT_SECRET": "env-secret",
+            "MYAPP_GOOGLE_REDIRECT_URI": "https://env.example.com/callback",
+            "MYAPP_OAUTH_ALLOWED_REDIRECT_URLS": '["https://x", "https://y/app"]',
+        }
+
+        with patch.dict(os.environ, env_vars, clear=False):
+            config = IdentityPlanKitConfig.from_env(prefix="MYAPP_")
+
+            assert config.oauth_allowed_redirect_urls == [
+                "https://x",
+                "https://y/app",
+            ]
+
+    def test_from_env_custom_prefix_invalid_json_list_raises(self):
+        """Invalid JSON for a list field surfaces pydantic's normal error."""
+        env_vars = {
+            "MYAPP_DATABASE_URL": "postgresql+asyncpg://env:pass@localhost/db",
+            "MYAPP_SECRET_KEY": "a" * 32,
+            "MYAPP_GOOGLE_CLIENT_ID": "env-client-id",
+            "MYAPP_GOOGLE_CLIENT_SECRET": "env-secret",
+            "MYAPP_GOOGLE_REDIRECT_URI": "https://env.example.com/callback",
+            "MYAPP_OAUTH_ALLOWED_REDIRECT_URLS": "not-json",
+        }
+
+        with (
+            patch.dict(os.environ, env_vars, clear=False),
+            pytest.raises(ValidationError),
+        ):
+            IdentityPlanKitConfig.from_env(prefix="MYAPP_")
+
 
 class TestConfigFromSettings:
     """Test config initialization from other settings object."""

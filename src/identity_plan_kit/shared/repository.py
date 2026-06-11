@@ -18,17 +18,31 @@ Usage:
 from __future__ import annotations
 
 import dataclasses
-from typing import Any, Generic, TypeVar, get_type_hints
+from typing import TYPE_CHECKING, Any, Generic, TypeVar, cast, get_type_hints
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from identity_plan_kit.shared.logging import get_logger
+
+if TYPE_CHECKING:
+    from sqlalchemy.engine import CursorResult, Result
 
 logger = get_logger(__name__)
 
 # Type variables for generic repository
 M = TypeVar("M")  # Model type (SQLAlchemy model)
 E = TypeVar("E")  # Entity type (domain entity dataclass)
+
+
+def affected_rows(result: Result[Any]) -> int:
+    """
+    Return the affected-row count of a DML statement result.
+
+    ``session.execute()`` is typed as returning ``Result``, but executing
+    UPDATE/DELETE statements always yields a ``CursorResult`` at runtime,
+    which carries ``rowcount``.
+    """
+    return cast("CursorResult[Any]", result).rowcount
 
 
 class BaseRepository(Generic[M, E]):
@@ -256,9 +270,8 @@ class ExtendedFieldsMixin:
             return False
 
         # Check for SQLAlchemy column or relationship
-        if hasattr(model_class, "__table__"):
-            if field_name in model_class.__table__.columns:
-                return True
+        if hasattr(model_class, "__table__") and field_name in model_class.__table__.columns:
+            return True
 
         # Check for property or other attribute
         return hasattr(model_class, field_name)

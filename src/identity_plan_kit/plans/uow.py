@@ -21,6 +21,12 @@ class PlansUnitOfWork(BaseUnitOfWork):
             # Commits automatically on successful exit
         ```
 
+    Read-only transaction (no commit, releases locks via rollback):
+        ```python
+        async with PlansUnitOfWork(session_factory, auto_commit=False) as uow:
+            user_plan = await uow.plans.get_user_active_plan(user_id)
+        ```
+
     Usage with external session:
         ```python
         async with PlansUnitOfWork(session_factory, session=your_session) as uow:
@@ -36,10 +42,9 @@ class PlansUnitOfWork(BaseUnitOfWork):
         self,
         session_factory: async_sessionmaker[AsyncSession],
         session: AsyncSession | None = None,
+        auto_commit: bool = True,
     ) -> None:
-        super().__init__(session_factory, session=session)
-        self.plans: PlanRepository
-        self.usage: UsageRepository
+        super().__init__(session_factory, session=session, auto_commit=auto_commit)
 
     def _init_repositories(self) -> None:
         """Initialize plan repositories."""

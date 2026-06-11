@@ -31,6 +31,8 @@ __all__ = [
     # Exceptions
     "FeatureNotAvailableError",
     "FeatureNotFoundError",
+    # Dependencies
+    "FeatureUsage",
     "InvalidCustomLimitsError",
     "InvalidPlanDatesError",
     "Plan",
@@ -50,8 +52,6 @@ __all__ = [
     "UsageRepository",
     "UserPlan",
     "UserPlanNotFoundError",
-    # Dependencies
-    "FeatureUsage",
     "feature_usage",
     "requires_feature",
     "requires_plan",

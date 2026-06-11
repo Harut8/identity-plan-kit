@@ -63,25 +63,25 @@ __all__ = [
     # Authentication
     "AdminAuthBackend",
     "AdminRole",
+    "AdminValidationError",
     # Base classes
     "BaseAdminView",
-    "AdminValidationError",
-    # Auth views
-    "UserAdmin",
-    "UserProviderAdmin",
+    "FeatureAdmin",
+    "FeatureUsageAdmin",
+    "PermissionAdmin",
+    # Plan views
+    "PlanAdmin",
+    "PlanLimitAdmin",
+    "PlanPermissionAdmin",
     "RefreshTokenAdmin",
     # RBAC views
     "RoleAdmin",
-    "PermissionAdmin",
     "RolePermissionAdmin",
-    # Plan views
-    "PlanAdmin",
-    "FeatureAdmin",
-    "PlanLimitAdmin",
-    "PlanPermissionAdmin",
+    # Auth views
+    "UserAdmin",
     "UserPlanAdmin",
-    "FeatureUsageAdmin",
+    "UserProviderAdmin",
+    "get_all_admin_views",
     # Setup helpers
     "setup_admin",
-    "get_all_admin_views",
 ]

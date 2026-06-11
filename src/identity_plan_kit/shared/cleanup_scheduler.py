@@ -153,53 +153,27 @@ class CleanupScheduler:
             return
 
         try:
-            # Check if task raised an exception
+            # Check if task raised an exception. _run_loop catches all
+            # Exceptions internally (and stops itself after
+            # max_consecutive_failures), so this only fires if the loop
+            # dies in an unexpected way — mark the scheduler as stopped so
+            # get_status()/is_running stay accurate.
             exc = task.exception()
             if exc is not None:
-                logger.error(
+                logger.critical(
                     "cleanup_scheduler_task_failed",
                     error=str(exc),
                     error_type=type(exc).__name__,
+                    message="Cleanup scheduler task died unexpectedly. Manual intervention required.",
                 )
-                # Attempt to restart the task
-                self._attempt_restart()
+                with self._lock:
+                    self._running = False
         except asyncio.CancelledError:
             # Task was cancelled, which is expected during stop()
             logger.debug("cleanup_scheduler_task_cancelled")
         except asyncio.InvalidStateError:
             # Task hasn't completed yet (shouldn't happen in done callback)
             pass
-
-    def _attempt_restart(self) -> None:
-        """Attempt to restart the cleanup task after failure."""
-        max_failures = self._config.max_consecutive_failures
-        with self._lock:
-            if not self._running:
-                return
-
-            self._consecutive_failures += 1
-
-            if self._consecutive_failures >= max_failures:
-                logger.critical(
-                    "cleanup_scheduler_max_failures_reached",
-                    consecutive_failures=self._consecutive_failures,
-                    message="Cleanup scheduler stopped due to repeated failures. Manual intervention required.",
-                )
-                self._running = False
-                return
-
-            logger.warning(
-                "cleanup_scheduler_restarting",
-                consecutive_failures=self._consecutive_failures,
-                max_failures=max_failures,
-            )
-
-        # Same as start(): create_task outside the lock to avoid threading
-        # deadlock with the done-callback that reacquires the lock.
-        task = asyncio.create_task(self._run_loop())
-        task.add_done_callback(self._handle_task_done)
-        with self._lock:
-            self._task = task
 
     def stop(self) -> None:
         """Stop the cleanup scheduler."""
@@ -245,10 +219,24 @@ class CleanupScheduler:
             except asyncio.CancelledError:
                 break
             except Exception as e:
+                self._consecutive_failures += 1
                 logger.exception(
                     "cleanup_scheduler_error",
                     error=str(e),
+                    consecutive_failures=self._consecutive_failures,
                 )
+                if self._consecutive_failures >= self._config.max_consecutive_failures:
+                    logger.critical(
+                        "cleanup_scheduler_max_failures_reached",
+                        consecutive_failures=self._consecutive_failures,
+                        message=(
+                            "Cleanup scheduler stopped due to repeated failures. "
+                            "Manual intervention required."
+                        ),
+                    )
+                    with self._lock:
+                        self._running = False
+                    break
                 # Continue running despite errors
                 await asyncio.sleep(self._config.error_backoff_seconds)
 

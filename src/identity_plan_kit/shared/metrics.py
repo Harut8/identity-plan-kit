@@ -30,11 +30,10 @@ from identity_plan_kit.shared.logging import get_logger
 if TYPE_CHECKING:
     from fastapi import APIRouter
 
-logger = get_logger(__name__)
-
-# Check if prometheus_client is available
-_prometheus_available = False
-try:
+    # At type-checking time prometheus_client is always resolvable (it is an
+    # extra dependency); importing it here keeps the names bound for the type
+    # checker so usages aren't flagged as possibly-unbound. The runtime import
+    # below gracefully degrades when the package is not installed.
     from prometheus_client import (
         CONTENT_TYPE_LATEST,
         CollectorRegistry,
@@ -45,9 +44,25 @@ try:
     )
 
     _prometheus_available = True
-except ImportError:
-    # prometheus-client not installed
-    pass
+else:
+    # Check if prometheus_client is available at runtime
+    _prometheus_available = False
+    try:
+        from prometheus_client import (
+            CONTENT_TYPE_LATEST,
+            CollectorRegistry,
+            Counter,
+            Gauge,
+            Histogram,
+            generate_latest,
+        )
+
+        _prometheus_available = True
+    except ImportError:
+        # prometheus-client not installed
+        pass
+
+logger = get_logger(__name__)
 
 
 class MetricsManager:
@@ -324,8 +339,8 @@ class MetricsManager:
             FastAPI router with metrics endpoint
         """
         # Import here to avoid requiring fastapi as mandatory dependency
-        from fastapi import APIRouter  # noqa: PLC0415
-        from fastapi.responses import Response as FastAPIResponse  # noqa: PLC0415
+        from fastapi import APIRouter
+        from fastapi.responses import Response as FastAPIResponse
 
         router = APIRouter(tags=["metrics"])
 

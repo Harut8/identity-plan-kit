@@ -37,7 +37,7 @@ from identity_plan_kit.shared.exceptions import (
     DatabaseConnectionError,
     DatabaseStartupTimeoutError,
 )
-from identity_plan_kit.shared.logging import get_logger
+from identity_plan_kit.shared.logging import as_stdlib_logger, get_logger
 
 logger = get_logger(__name__)
 
@@ -118,15 +118,20 @@ class DatabaseManager:
     ) -> None:
         """Verify database connection with retry logic."""
 
+        # Capture the narrowed engine: init() creates it before calling us,
+        # and the closure would not preserve a None-narrowing on self._engine.
+        engine = self._engine
+        assert engine is not None
+
         @retry(
             retry=retry_if_exception_type(RETRYABLE_EXCEPTIONS),
             stop=stop_after_attempt(max_attempts),
             wait=wait_exponential(multiplier=1, min=1, max=max_wait),
-            before_sleep=before_sleep_log(logger, log_level=20),  # INFO
+            before_sleep=before_sleep_log(as_stdlib_logger(logger), log_level=20),  # INFO
             reraise=True,
         )
         async def _verify() -> None:
-            async with self._engine.begin() as conn:  # type: ignore[union-attr]
+            async with engine.begin() as conn:
                 await conn.execute(text("SELECT 1"))
             logger.debug("database_connection_verified")
 
@@ -304,7 +309,7 @@ class DatabaseManager:
             ComponentHealth with database status
         """
         # Import here to avoid circular imports
-        from identity_plan_kit.shared.health import ComponentHealth, HealthStatus  # noqa: PLC0415
+        from identity_plan_kit.shared.health import ComponentHealth, HealthStatus
 
         start = datetime.now(UTC)
         try:

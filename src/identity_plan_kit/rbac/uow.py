@@ -43,7 +43,6 @@ class RBACUnitOfWork(BaseUnitOfWork):
         auto_commit: bool = True,
     ) -> None:
         super().__init__(session_factory, session=session, auto_commit=auto_commit)
-        self.rbac: RBACRepository
 
     def _init_repositories(self) -> None:
         """Initialize RBAC repositories."""

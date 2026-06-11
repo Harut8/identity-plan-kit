@@ -672,7 +672,7 @@ uv pip install -e ".[dev]"
 pytest
 
 # Type checking
-mypy src
+ty check src
 
 # Linting
 ruff check src

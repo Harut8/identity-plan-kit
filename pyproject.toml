@@ -53,7 +53,7 @@ dev = [
     "pytest-cov>=6.0.0",
     "httpx>=0.28.0",
     "ruff>=0.8.0",
-    "mypy>=1.13.0",
+    "ty>=0.0.47",
     "pre-commit>=4.0.0",
     "bump-my-version>=0.26.0",
     "testcontainers[postgres]>=4.0.0",
@@ -129,20 +129,28 @@ ignore = [
     "S101",   # use of assert (ok in tests)
     "TRY003", # avoid long messages in exception strings
     "PLR0913", # too many arguments
+    "PLC0415", # import-outside-top-level: lazy imports are used deliberately to break circular dependencies
+    "ANN401", # Any: required in generic retry wrappers and framework (SQLAdmin) override signatures
+    "PLR0911", # too many return statements (complexity heuristic; refactor would be speculative)
+    "PLR0915", # too many statements (complexity heuristic; refactor would be speculative)
 ]
+
+[tool.ruff.lint.per-file-ignores]
+# SQLAdmin ModelView config attributes (column_list, form_columns, ...) are
+# framework-read class-level config; ARG005 lambdas match SQLAdmin's formatter signature.
+"src/identity_plan_kit/admin/views.py" = ["RUF012", "ARG005"]
+# Re-exports are intentionally placed after function definitions to control import order.
+"src/identity_plan_kit/migrations.py" = ["E402"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["identity_plan_kit"]
 
-[tool.mypy]
-python_version = "3.11"
-strict = true
-warn_return_any = true
-warn_unused_ignores = true
-disallow_untyped_defs = true
-check_untyped_defs = true
-no_implicit_optional = true
-plugins = ["pydantic.mypy"]
+[tool.ty.environment]
+python-version = "3.11"
+root = ["src"]
+
+[tool.ty.src]
+include = ["src"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

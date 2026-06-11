@@ -6,15 +6,14 @@ from uuid import UUID
 from sqlalchemy import ForeignKey, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from identity_plan_kit.shared.database import Base
-from identity_plan_kit.shared.models import UUIDPrimaryKeyMixin
+from identity_plan_kit.shared.models import BaseModel
 
 if TYPE_CHECKING:
     from identity_plan_kit.rbac.models.permission import PermissionModel
     from identity_plan_kit.rbac.models.role import RoleModel
 
 
-class RolePermissionModel(Base, UUIDPrimaryKeyMixin):
+class RolePermissionModel(BaseModel):
     """
     Role-Permission junction table.
 

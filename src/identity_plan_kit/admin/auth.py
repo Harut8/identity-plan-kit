@@ -26,6 +26,7 @@ Usage:
 
 from __future__ import annotations
 
+import contextlib
 import secrets
 from enum import Enum
 from typing import TYPE_CHECKING
@@ -180,15 +181,13 @@ class AdminAuthBackend(AuthenticationBackend):
             "admin_login_failed",
             email=mask_email(email_str),
         )
-        try:
+        # The failure that just tripped lockout — surface as failed login.
+        with contextlib.suppress(AccountLockedError):
             await lockout.record_failure(
                 email_str,
                 ip_address,
                 reason="admin_login_failed",
             )
-        except AccountLockedError:
-            # The failure that just tripped lockout — surface as failed login.
-            pass
         return False
 
     async def logout(self, request: Request) -> bool:
@@ -291,7 +290,7 @@ class AdminAuthBackend(AuthenticationBackend):
                 return verify_password(password, user.password_hash)
 
         except Exception as e:
-            logger.error(
+            logger.exception(
                 "admin_auth_error",
                 error=str(e),
                 email=mask_email(email),

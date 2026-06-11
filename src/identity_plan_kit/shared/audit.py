@@ -20,6 +20,10 @@ audit_logger = get_logger("identity_plan_kit.audit")
 # Threshold for escalating failed login attempts to WARNING severity
 FAILED_LOGIN_WARNING_THRESHOLD = 3
 
+# Expected number of parts when splitting an email on "@" (local + domain)
+# or a domain on its final "." (domain name + TLD).
+_EXPECTED_EMAIL_SPLIT_PARTS = 2
+
 # SECURITY FIX: Control email masking in audit logs via environment variable
 # Default to True for privacy protection
 MASK_PII_IN_AUDIT_LOGS = os.getenv("IPK_MASK_PII_IN_AUDIT_LOGS", "true").lower() in (
@@ -70,10 +74,10 @@ def mask_email(email: str | None) -> str | None:
 
     if "@" in email:
         parts = email.rsplit("@", 1)
-        if len(parts) == 2:
+        if len(parts) == _EXPECTED_EMAIL_SPLIT_PARTS:
             local, domain = parts
             domain_parts = domain.rsplit(".", 1)
-            if len(domain_parts) == 2 and local and domain_parts[0]:
+            if len(domain_parts) == _EXPECTED_EMAIL_SPLIT_PARTS and local and domain_parts[0]:
                 domain_name, tld = domain_parts
                 masked_local = local[0] + "***"
                 masked_domain = domain_name[0] + "***"

@@ -86,7 +86,7 @@ class IntPrimaryKeyMixin:
     @declared_attr
     def id(cls) -> Mapped[int]:
         # Import here to avoid potential circular imports at class definition time
-        from sqlalchemy import BigInteger  # noqa: PLC0415
+        from sqlalchemy import BigInteger
 
         return mapped_column(BigInteger, primary_key=True, autoincrement=True)
 

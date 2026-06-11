@@ -1,6 +1,8 @@
 """Centralized exception handlers for FastAPI."""
 
 import re
+from collections.abc import Awaitable, Callable
+from typing import TYPE_CHECKING, Any, cast
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import HTTPException, RequestValidationError
@@ -38,6 +40,9 @@ from identity_plan_kit.shared.exceptions import (
     BaseError,
 )
 from identity_plan_kit.shared.logging import get_logger
+
+if TYPE_CHECKING:
+    from starlette.types import ExceptionHandler
 
 logger = get_logger(__name__)
 
@@ -186,24 +191,57 @@ async def auth_error_handler(request: Request, exc: AuthError) -> JSONResponse:
     )
 
 
+def _clear_auth_cookies_on_failed_refresh(request: Request, response: JSONResponse) -> None:
+    """
+    Clear auth cookies when a refresh-token exchange fails.
+
+    The refresh handler used to catch token/user errors, clear the cookies and
+    re-raise HTTPException. The catch blocks are gone (handlers let domain
+    exceptions propagate to the canonical handlers — error-handling.md), so
+    the cookie clearing lives here instead. It applies ONLY when the failing
+    request hit the auth refresh endpoint, preserving the previous behavior:
+    an expired access token on any other route must NOT wipe the refresh
+    cookie, and a failed OAuth callback must not log out an existing session.
+    """
+    kit = getattr(request.app.state, "identity_plan_kit", None)
+    config = getattr(kit, "config", None) if kit is not None else None
+    if config is None:
+        return
+
+    refresh_path = f"{config.api_prefix}{config.auth_prefix}/refresh"
+    if request.url.path != refresh_path:
+        return
+
+    # Import here to avoid a handlers <-> exception_handlers import cycle.
+    from identity_plan_kit.auth.handlers.oauth_routes import (
+        _clear_auth_cookies,
+    )
+
+    _clear_auth_cookies(response, config)
+
+
 async def token_expired_handler(request: Request, exc: TokenExpiredError) -> JSONResponse:
     """Handle expired token errors."""
-    return create_error_response(
+    response = create_error_response(
         request=request,
         status_code=401,
         code=exc.code,
         message="Your session has expired. Please log in again.",
     )
+    _clear_auth_cookies_on_failed_refresh(request, response)
+    return response
 
 
 async def token_invalid_handler(request: Request, exc: TokenInvalidError) -> JSONResponse:
     """Handle invalid token errors."""
-    return create_error_response(
+    response = create_error_response(
         request=request,
         status_code=401,
         code=exc.code,
         message="Invalid authentication token.",
     )
+    _clear_auth_cookies_on_failed_refresh(request, response)
+    return response
 
 
 async def refresh_token_missing_handler(
@@ -261,12 +299,16 @@ async def oauth_error_handler(request: Request, exc: OAuthError) -> JSONResponse
 
 async def user_inactive_handler(request: Request, exc: UserInactiveError) -> JSONResponse:
     """Handle inactive user errors."""
-    return create_error_response(
+    response = create_error_response(
         request=request,
         status_code=403,
         code=exc.code,
         message="Your account has been deactivated.",
     )
+    # On the refresh endpoint an inactive user also loses their cookies
+    # (matches the previous in-handler behavior).
+    _clear_auth_cookies_on_failed_refresh(request, response)
+    return response
 
 
 async def user_not_found_handler(request: Request, exc: UserNotFoundError) -> JSONResponse:
@@ -450,13 +492,19 @@ async def http_exception_handler(request: Request, exc: HTTPException) -> JSONRe
         message = exc.detail.get("message", str(exc.detail))
         details = {k: v for k, v in exc.detail.items() if k != "message"}
 
-    return create_error_response(
+    response = create_error_response(
         request=request,
         status_code=exc.status_code,
         code=error_code,
         message=message,
         details=details if details else None,
     )
+    # Preserve headers set on the HTTPException (e.g. WWW-Authenticate on
+    # 401 per RFC 7235, Retry-After on 429) — building a fresh JSONResponse
+    # would otherwise drop them.
+    if exc.headers:
+        response.headers.update(exc.headers)
+    return response
 
 
 async def validation_exception_handler(
@@ -563,6 +611,21 @@ async def generic_exception_handler(request: Request, exc: Exception) -> JSONRes
     )
 
 
+def _add_handler(
+    app: FastAPI,
+    exc_class: type[Exception],
+    handler: Callable[[Request, Any], Awaitable[JSONResponse]],
+) -> None:
+    """
+    Register an exception handler that takes a specific exception subclass.
+
+    Starlette types handlers as taking the base ``Exception`` (so handlers
+    annotated with a subclass fail contravariance), but it dispatches by
+    exception type: each handler only ever receives its registered class.
+    """
+    app.add_exception_handler(exc_class, cast("ExceptionHandler", handler))
+
+
 def register_exception_handlers(
     app: FastAPI,
     error_formatter: ErrorFormatter | None = None,
@@ -594,34 +657,34 @@ def register_exception_handlers(
     if error_formatter is not None:
         set_error_formatter(error_formatter)
     # Auth errors
-    app.add_exception_handler(TokenExpiredError, token_expired_handler)
-    app.add_exception_handler(TokenInvalidError, token_invalid_handler)
-    app.add_exception_handler(RefreshTokenMissingError, refresh_token_missing_handler)
-    app.add_exception_handler(RefreshTokenInvalidError, refresh_token_invalid_handler)
-    app.add_exception_handler(RefreshTokenExpiredError, refresh_token_expired_handler)
-    app.add_exception_handler(OAuthError, oauth_error_handler)
-    app.add_exception_handler(UserInactiveError, user_inactive_handler)
-    app.add_exception_handler(UserNotFoundError, user_not_found_handler)
-    app.add_exception_handler(AuthError, auth_error_handler)
+    _add_handler(app, TokenExpiredError, token_expired_handler)
+    _add_handler(app, TokenInvalidError, token_invalid_handler)
+    _add_handler(app, RefreshTokenMissingError, refresh_token_missing_handler)
+    _add_handler(app, RefreshTokenInvalidError, refresh_token_invalid_handler)
+    _add_handler(app, RefreshTokenExpiredError, refresh_token_expired_handler)
+    _add_handler(app, OAuthError, oauth_error_handler)
+    _add_handler(app, UserInactiveError, user_inactive_handler)
+    _add_handler(app, UserNotFoundError, user_not_found_handler)
+    _add_handler(app, AuthError, auth_error_handler)
 
     # RBAC errors
-    app.add_exception_handler(PermissionDeniedError, permission_denied_handler)
-    app.add_exception_handler(RoleNotFoundError, role_not_found_handler)
+    _add_handler(app, PermissionDeniedError, permission_denied_handler)
+    _add_handler(app, RoleNotFoundError, role_not_found_handler)
 
     # Plan errors
-    app.add_exception_handler(QuotaExceededError, quota_exceeded_handler)
-    app.add_exception_handler(PlanExpiredError, plan_expired_handler)
-    app.add_exception_handler(FeatureNotAvailableError, feature_not_available_handler)
-    app.add_exception_handler(UserPlanNotFoundError, user_plan_not_found_handler)
-    app.add_exception_handler(PlanNotFoundError, plan_not_found_handler)
-    app.add_exception_handler(PlanAuthorizationError, plan_authorization_error_handler)
+    _add_handler(app, QuotaExceededError, quota_exceeded_handler)
+    _add_handler(app, PlanExpiredError, plan_expired_handler)
+    _add_handler(app, FeatureNotAvailableError, feature_not_available_handler)
+    _add_handler(app, UserPlanNotFoundError, user_plan_not_found_handler)
+    _add_handler(app, PlanNotFoundError, plan_not_found_handler)
+    _add_handler(app, PlanAuthorizationError, plan_authorization_error_handler)
 
     # Base error (catch-all for domain errors)
-    app.add_exception_handler(BaseError, base_error_handler)
+    _add_handler(app, BaseError, base_error_handler)
 
     # FastAPI built-in exceptions
-    app.add_exception_handler(HTTPException, http_exception_handler)
-    app.add_exception_handler(RequestValidationError, validation_exception_handler)
+    _add_handler(app, HTTPException, http_exception_handler)
+    _add_handler(app, RequestValidationError, validation_exception_handler)
 
     # Generic exception handler (must be last - catch-all)
     app.add_exception_handler(Exception, generic_exception_handler)

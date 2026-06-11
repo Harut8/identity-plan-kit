@@ -5,11 +5,12 @@ import json
 import random
 import time
 from abc import ABC, abstractmethod
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import Enum
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 from identity_plan_kit.plans.cache.exceptions import RedisRequiredError
 from identity_plan_kit.plans.cache.serializers import dict_to_plan, plan_to_dict
@@ -20,6 +21,7 @@ from identity_plan_kit.shared.constants import (
     REDIS_CIRCUIT_FAILURE_THRESHOLD,
     REDIS_CIRCUIT_HALF_OPEN_MAX_CALLS,
     REDIS_CIRCUIT_RECOVERY_TIMEOUT,
+    REDIS_CIRCUIT_SUCCESS_THRESHOLD,
     REDIS_RETRY_ATTEMPTS,
     REDIS_RETRY_BASE_DELAY,
     REDIS_SOCKET_CONNECT_TIMEOUT,
@@ -30,13 +32,20 @@ from identity_plan_kit.shared.logging import get_logger
 logger = get_logger(__name__)
 
 # Optional Redis support
-try:
+# At type-checking time, redis is always importable (it is a dev/extra
+# dependency); at runtime we gracefully degrade when it is not installed.
+if TYPE_CHECKING:
     import redis.asyncio as redis
 
-    REDIS_AVAILABLE = True
-except ImportError:
-    redis = None  # type: ignore[assignment]
-    REDIS_AVAILABLE = False
+    REDIS_AVAILABLE: bool = True
+else:
+    try:
+        import redis.asyncio as redis
+
+        REDIS_AVAILABLE = True
+    except ImportError:
+        redis = None
+        REDIS_AVAILABLE = False
 
 
 # Keys for Redis
@@ -94,7 +103,14 @@ class AbstractPlanCache(ABC):
         pass
 
     def get_fetch_timestamp(self) -> float:
-        """Get a monotonic timestamp for stale write prevention."""
+        """Get a timestamp for stale write prevention.
+
+        Defaults to ``time.monotonic()``, which is only comparable within a
+        single process (used by the in-memory backend). Redis-backed
+        implementations override this with wall-clock ``time.time()`` because
+        monotonic clocks have an arbitrary per-host epoch and cannot be
+        compared across hosts.
+        """
         return time.monotonic()
 
 
@@ -163,11 +179,15 @@ class InMemoryPlanCache(AbstractPlanCache):
         self._ttl = timedelta(seconds=ttl_seconds)
         self._ttl_seconds = ttl_seconds
         self._max_entries = max_entries
-        self._cache: dict[str, PlanCacheEntry] = {}
+        self._cache: OrderedDict[str, PlanCacheEntry] = OrderedDict()
         self._write_lock = asyncio.Lock()
         self._enabled = ttl_seconds > 0
         self._invalidated_at: dict[str, float] = {}
         self._global_invalidated_at: float = 0.0
+        # Stamp bumped whenever any single plan is invalidated — a single plan
+        # change makes the cached all-plans list stale, so set_all() must
+        # reject fetches that predate it.
+        self._all_plans_invalidated_at: float = 0.0
         self._all_plans_cache: AllPlansCacheEntry | None = None
 
     async def get(self, plan_code: str) -> Plan | None:
@@ -240,6 +260,11 @@ class InMemoryPlanCache(AbstractPlanCache):
                 fetched_at=fetched_at or time.monotonic(),
             )
             self._cache[plan_code] = entry
+            self._cache.move_to_end(plan_code)
+            # LRU eviction: drop oldest entries past the cap
+            while len(self._cache) > self._max_entries:
+                evicted_key, _ = self._cache.popitem(last=False)
+                self._invalidated_at.pop(evicted_key, None)
             return True
 
     async def get_all(self) -> list[Plan] | None:
@@ -268,12 +293,20 @@ class InMemoryPlanCache(AbstractPlanCache):
 
         # Check stale write atomically with lock
         async with self._write_lock:
-            if fetched_at is not None and fetched_at < self._global_invalidated_at:
-                logger.debug(
-                    "all_plans_cache_stale_write_rejected",
-                    reason="global_invalidation",
-                )
-                return False
+            if fetched_at is not None:
+                if fetched_at < self._global_invalidated_at:
+                    logger.debug(
+                        "all_plans_cache_stale_write_rejected",
+                        reason="global_invalidation",
+                    )
+                    return False
+
+                if fetched_at < self._all_plans_invalidated_at:
+                    logger.debug(
+                        "all_plans_cache_stale_write_rejected",
+                        reason="plan_invalidation",
+                    )
+                    return False
 
             self._all_plans_cache = AllPlansCacheEntry(
                 plans=plans,
@@ -291,7 +324,10 @@ class InMemoryPlanCache(AbstractPlanCache):
     async def invalidate(self, plan_code: str) -> None:
         """Invalidate cached plan by code."""
         async with self._write_lock:
-            self._invalidated_at[plan_code] = time.monotonic()
+            timestamp = time.monotonic()
+            self._invalidated_at[plan_code] = timestamp
+            # A single plan change invalidates the all-plans list too
+            self._all_plans_invalidated_at = timestamp
             self._cache.pop(plan_code, None)
             self._all_plans_cache = None
 
@@ -308,7 +344,9 @@ class InMemoryPlanCache(AbstractPlanCache):
     async def invalidate_all(self) -> None:
         """Invalidate all cached plans."""
         async with self._write_lock:
-            self._global_invalidated_at = time.monotonic()
+            timestamp = time.monotonic()
+            self._global_invalidated_at = timestamp
+            self._all_plans_invalidated_at = timestamp
             self._cache.clear()
             self._all_plans_cache = None
             self._invalidated_at.clear()
@@ -367,6 +405,7 @@ class RedisPlanCache(AbstractPlanCache):
     CIRCUIT_FAILURE_THRESHOLD = REDIS_CIRCUIT_FAILURE_THRESHOLD
     CIRCUIT_RECOVERY_TIMEOUT = REDIS_CIRCUIT_RECOVERY_TIMEOUT
     CIRCUIT_HALF_OPEN_MAX_CALLS = REDIS_CIRCUIT_HALF_OPEN_MAX_CALLS
+    CIRCUIT_SUCCESS_THRESHOLD = REDIS_CIRCUIT_SUCCESS_THRESHOLD
 
     # Lua script for atomic set with timestamp check (stale write prevention)
     LUA_SET_WITH_TIMESTAMP_CHECK = """
@@ -392,7 +431,7 @@ class RedisPlanCache(AbstractPlanCache):
         self,
         redis_url: str = "redis://localhost:6379/0",
         ttl_seconds: int = DEFAULT_CACHE_TTL_SECONDS,
-        key_prefix: str = "ipk:plan:",
+        key_prefix: str = "plans:plan:",
         socket_timeout: float = REDIS_SOCKET_TIMEOUT,
         socket_connect_timeout: float = REDIS_SOCKET_CONNECT_TIMEOUT,
     ) -> None:
@@ -417,7 +456,8 @@ class RedisPlanCache(AbstractPlanCache):
         self._socket_timeout = socket_timeout
         self._socket_connect_timeout = socket_connect_timeout
         self._enabled = ttl_seconds > 0
-        self._client: redis.Redis[bytes] | None = None
+        # Typed as Any: redis-py's async ResponseT union breaks ty/basedpyright.
+        self._client: Any | None = None
 
         # Circuit breaker state
         self._circuit_state = CacheCircuitState.CLOSED
@@ -426,6 +466,17 @@ class RedisPlanCache(AbstractPlanCache):
         self._circuit_opened_at: datetime | None = None
         self._circuit_half_open_calls = 0
         self._circuit_lock = asyncio.Lock()
+
+    def get_fetch_timestamp(self) -> float:
+        """Get a wall-clock timestamp for stale write prevention.
+
+        Uses ``time.time()`` (NTP-synced across hosts) instead of
+        ``time.monotonic()``: the timestamps stored by invalidate() /
+        invalidate_all() are compared in Redis against fetched_at values that
+        may originate from *other* processes/hosts, and monotonic clocks have
+        an arbitrary per-host epoch.
+        """
+        return time.time()
 
     def _make_key(self, plan_code: str) -> str:
         """Create cache key for plan."""
@@ -468,11 +519,17 @@ class RedisPlanCache(AbstractPlanCache):
         """Record successful operation."""
         async with self._circuit_lock:
             self._circuit_successes += 1
-            if self._circuit_state == CacheCircuitState.HALF_OPEN:
-                if self._circuit_successes >= 2:
-                    self._circuit_state = CacheCircuitState.CLOSED
-                    self._circuit_failures = 0
-                    logger.info("plan_cache_circuit_closed")
+            if self._circuit_state == CacheCircuitState.CLOSED:
+                # Reset failure count on success to prevent gradual circuit
+                # trips from intermittent failures accumulating over long uptimes.
+                self._circuit_failures = 0
+            elif (
+                self._circuit_state == CacheCircuitState.HALF_OPEN
+                and self._circuit_successes >= self.CIRCUIT_SUCCESS_THRESHOLD
+            ):
+                self._circuit_state = CacheCircuitState.CLOSED
+                self._circuit_failures = 0
+                logger.info("plan_cache_circuit_closed")
 
     async def _record_failure(self) -> None:
         """Record failed operation."""
@@ -504,14 +561,23 @@ class RedisPlanCache(AbstractPlanCache):
         for attempt in range(REDIS_RETRY_ATTEMPTS):
             try:
                 result = await func(*args, **kwargs)
-                await self._record_success()
-                return result
+            except redis.ResponseError as e:
+                # Protocol-level rejection (e.g. OOM at maxmemory/noeviction,
+                # WRONGTYPE, READONLY) — not transient, retrying cannot help.
+                # Record one failure and degrade gracefully to a cache miss.
+                await self._record_failure()
+                logger.warning(
+                    "plan_cache_response_error",
+                    operation=operation,
+                    error=str(e),
+                )
+                return None
             except (redis.ConnectionError, redis.TimeoutError, OSError) as e:
                 last_error = e
                 if attempt < REDIS_RETRY_ATTEMPTS - 1:
                     # Exponential backoff with jitter to prevent thundering herd
                     base_delay = REDIS_RETRY_BASE_DELAY * (2**attempt)
-                    jitter = random.uniform(0, REDIS_RETRY_BASE_DELAY)
+                    jitter = random.uniform(0, REDIS_RETRY_BASE_DELAY)  # noqa: S311 - non-crypto jitter for retry backoff
                     delay = base_delay + jitter
                     logger.warning(
                         "plan_cache_retry",
@@ -520,6 +586,9 @@ class RedisPlanCache(AbstractPlanCache):
                         delay=delay,
                     )
                     await asyncio.sleep(delay)
+            else:
+                await self._record_success()
+                return result
 
         # Record single failure after all retries exhausted
         await self._record_failure()
@@ -543,18 +612,13 @@ class RedisPlanCache(AbstractPlanCache):
         last_error: Exception | None = None
         for attempt in range(max_retries):
             try:
-                await self._client.ping()
-                logger.info(
-                    "redis_plan_cache_connected",
-                    url=self._redis_url.split("@")[-1],
-                )
-                return
+                await cast("Awaitable[bool]", self._client.ping())
             except (redis.ConnectionError, redis.TimeoutError, OSError) as e:
                 last_error = e
                 if attempt < max_retries - 1:
                     # Exponential backoff with jitter
                     backoff = base_delay * (2**attempt)
-                    jitter = random.uniform(0, base_delay)
+                    jitter = random.uniform(0, base_delay)  # noqa: S311 - non-crypto jitter for retry backoff
                     delay = backoff + jitter
                     logger.warning(
                         "redis_plan_cache_connection_retry",
@@ -564,6 +628,12 @@ class RedisPlanCache(AbstractPlanCache):
                         error=str(e),
                     )
                     await asyncio.sleep(delay)
+            else:
+                logger.info(
+                    "redis_plan_cache_connected",
+                    url=self._redis_url.split("@")[-1],
+                )
+                return
 
         await self._client.aclose()
         self._client = None
@@ -658,8 +728,6 @@ class RedisPlanCache(AbstractPlanCache):
         try:
             data = json.loads(value)
             plans = [dict_to_plan(p) for p in data]
-            logger.debug("all_plans_cache_hit", count=len(plans))
-            return plans
         except (json.JSONDecodeError, TypeError, KeyError) as e:
             logger.warning(
                 "all_plans_cache_json_decode_error",
@@ -667,17 +735,29 @@ class RedisPlanCache(AbstractPlanCache):
             )
             await self._execute_with_retry("delete", self._client.delete, key)
             return None
+        else:
+            logger.debug("all_plans_cache_hit", count=len(plans))
+            return plans
 
     async def set_all(
         self,
         plans: list[Plan],
         fetched_at: float | None = None,
     ) -> bool:
-        """Cache the complete list of all plans with retry and circuit breaker."""
+        """Cache the complete list of all plans with stale write prevention.
+
+        The all-plans list is written through the same Lua timestamp-check
+        script as individual plans: invalidate(plan_code) bumps the
+        invalidation stamp for ALL_PLANS_KEY (a single plan change makes the
+        list stale), so a cold-fill racing an invalidation is rejected.
+        """
         if not self._enabled or not self._client:
             return False
 
         key = self._make_key(ALL_PLANS_KEY)
+        global_inv_key = self._make_global_invalidation_key()
+        inv_key = self._make_invalidation_key(ALL_PLANS_KEY)
+
         try:
             value = json.dumps([plan_to_dict(p) for p in plans])
         except (TypeError, ValueError) as e:
@@ -688,12 +768,24 @@ class RedisPlanCache(AbstractPlanCache):
             return False
 
         result = await self._execute_with_retry(
-            "setex", self._client.setex, key, self._ttl_seconds, value
+            "eval",
+            self._client.eval,
+            self.LUA_SET_WITH_TIMESTAMP_CHECK,
+            3,  # number of keys
+            key,
+            global_inv_key,
+            inv_key,
+            value,
+            str(self._ttl_seconds),
+            str(fetched_at) if fetched_at is not None else "nil",
         )
         if result is None:
             return False
+        if result == 0:
+            logger.debug("all_plans_cache_stale_write_rejected")
+            return False
 
-        # Also cache individual plans
+        # Also cache individual plans (each guarded by its own per-key check)
         for plan in plans:
             await self.set(plan.code, plan, fetched_at=fetched_at)
 
@@ -705,13 +797,25 @@ class RedisPlanCache(AbstractPlanCache):
         if not self._client:
             return
 
-        # Store invalidation timestamp (2x TTL to outlive in-flight writes)
-        timestamp = time.monotonic()
+        # Store invalidation timestamps (2x TTL to outlive in-flight writes).
+        # Wall clock (time.time()) because fetched_at may come from another
+        # process/host; monotonic clocks are not comparable across hosts.
+        # A single plan change also makes the all-plans list stale, so the
+        # ALL_PLANS_KEY stamp is bumped too (guards set_all()).
+        timestamp = time.time()
         inv_key = self._make_invalidation_key(plan_code)
+        all_inv_key = self._make_invalidation_key(ALL_PLANS_KEY)
         await self._execute_with_retry(
             "setex",
             self._client.setex,
             inv_key,
+            self._ttl_seconds * 2,
+            str(timestamp),
+        )
+        await self._execute_with_retry(
+            "setex",
+            self._client.setex,
+            all_inv_key,
             self._ttl_seconds * 2,
             str(timestamp),
         )
@@ -729,8 +833,9 @@ class RedisPlanCache(AbstractPlanCache):
             return
 
         # Store global invalidation timestamp FIRST
-        # This ensures in-flight writes are rejected even if SCAN fails mid-way
-        timestamp = time.monotonic()
+        # This ensures in-flight writes are rejected even if SCAN fails mid-way.
+        # Wall clock (time.time()) — comparable across processes/hosts.
+        timestamp = time.time()
         global_inv_key = self._make_global_invalidation_key()
         await self._execute_with_retry(
             "setex",
@@ -798,7 +903,7 @@ class PlanCache(AbstractPlanCache):
         self,
         ttl_seconds: int = DEFAULT_CACHE_TTL_SECONDS,
         redis_url: str | None = None,
-        key_prefix: str = "ipk:plan:",
+        key_prefix: str = "plans:plan:",
         require_redis: bool = False,
     ) -> None:
         """
@@ -855,6 +960,14 @@ class PlanCache(AbstractPlanCache):
         """Disconnect from Redis (if using Redis backend)."""
         if self._is_redis and isinstance(self._backend, RedisPlanCache):
             await self._backend.disconnect()
+
+    def get_fetch_timestamp(self) -> float:
+        """Get a timestamp for stale write prevention.
+
+        Delegates to the backend so the clock source always matches the
+        backend (wall clock for Redis, monotonic for in-memory).
+        """
+        return self._backend.get_fetch_timestamp()
 
     async def get(self, plan_code: str) -> Plan | None:
         """Get cached plan by code."""

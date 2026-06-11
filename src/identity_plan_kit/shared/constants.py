@@ -4,6 +4,8 @@ This module centralizes magic numbers and configuration defaults
 to improve maintainability and make the codebase more configurable.
 """
 
+from enum import Enum, auto
+
 # =============================================================================
 # CACHE CONFIGURATION
 # =============================================================================
@@ -139,9 +141,18 @@ DEFAULT_QUOTA_IDEMPOTENCY_TTL_SECONDS = 60
 # SENTINEL VALUES
 # =============================================================================
 
+
 # Sentinel for distinguishing "not provided" from None in partial updates.
 # Use this instead of Ellipsis (...) to avoid type confusion in SQL queries.
-UNSET = object()
+# Implemented as a single-member enum so type checkers can narrow
+# `x is UNSET` / `x is not UNSET` (the standard typed-sentinel pattern).
+class UnsetType(Enum):
+    """Type of the UNSET sentinel (enables type narrowing)."""
+
+    UNSET = auto()
+
+
+UNSET = UnsetType.UNSET
 
 # =============================================================================
 # ERROR FORMATTING

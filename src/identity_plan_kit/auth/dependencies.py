@@ -126,8 +126,9 @@ async def get_optional_user(
         kit = request.app.state.identity_plan_kit
         auth_service = kit.auth_service
         return await auth_service.get_user_from_token(token)
-    except AuthError:
-        # Expected auth errors (expired, invalid token, etc.) — return None.
+    except (AuthError, UserNotFoundError, UserInactiveError):
+        # Expected auth-related failures (expired/invalid token, deleted or
+        # deactivated user) — optional auth means "no user", not an error.
         return None
     except Exception:
         # Unexpected errors (DB failures, config issues) — log and re-raise so

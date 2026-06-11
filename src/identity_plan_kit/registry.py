@@ -29,87 +29,114 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    pass
+    from identity_plan_kit.auth.domain.entities import RefreshToken, User, UserProvider
+    from identity_plan_kit.auth.dto.responses import ProfileResponse, UserResponse
+    from identity_plan_kit.auth.models.refresh_token import RefreshTokenModel
+    from identity_plan_kit.auth.models.user import UserModel
+    from identity_plan_kit.auth.models.user_provider import UserProviderModel
+    from identity_plan_kit.plans.domain.entities import (
+        Feature,
+        FeatureUsage,
+        Plan,
+        PlanLimit,
+        UserPlan,
+    )
+    from identity_plan_kit.plans.dto.responses import (
+        FeatureResponse,
+        PlanLimitResponse,
+        PlanResponse,
+        QuotaResponse,
+    )
+    from identity_plan_kit.plans.models.feature import FeatureModel
+    from identity_plan_kit.plans.models.feature_usage import FeatureUsageModel
+    from identity_plan_kit.plans.models.plan import PlanModel
+    from identity_plan_kit.plans.models.plan_limit import PlanLimitModel
+    from identity_plan_kit.plans.models.plan_permission import PlanPermissionModel
+    from identity_plan_kit.plans.models.user_plan import UserPlanModel
+    from identity_plan_kit.rbac.domain.entities import Permission, Role
+    from identity_plan_kit.rbac.models.permission import PermissionModel
+    from identity_plan_kit.rbac.models.role import RoleModel
+    from identity_plan_kit.rbac.models.role_permission import RolePermissionModel
 
 
-def _get_default_user_model() -> type:
+def _get_default_user_model() -> type[UserModel]:
     """Lazy import to avoid circular dependencies."""
     from identity_plan_kit.auth.models.user import UserModel
 
     return UserModel
 
 
-def _get_default_user_provider_model() -> type:
+def _get_default_user_provider_model() -> type[UserProviderModel]:
     """Lazy import to avoid circular dependencies."""
     from identity_plan_kit.auth.models.user_provider import UserProviderModel
 
     return UserProviderModel
 
 
-def _get_default_refresh_token_model() -> type:
+def _get_default_refresh_token_model() -> type[RefreshTokenModel]:
     """Lazy import to avoid circular dependencies."""
     from identity_plan_kit.auth.models.refresh_token import RefreshTokenModel
 
     return RefreshTokenModel
 
 
-def _get_default_role_model() -> type:
+def _get_default_role_model() -> type[RoleModel]:
     """Lazy import to avoid circular dependencies."""
     from identity_plan_kit.rbac.models.role import RoleModel
 
     return RoleModel
 
 
-def _get_default_permission_model() -> type:
+def _get_default_permission_model() -> type[PermissionModel]:
     """Lazy import to avoid circular dependencies."""
     from identity_plan_kit.rbac.models.permission import PermissionModel
 
     return PermissionModel
 
 
-def _get_default_role_permission_model() -> type:
+def _get_default_role_permission_model() -> type[RolePermissionModel]:
     """Lazy import to avoid circular dependencies."""
     from identity_plan_kit.rbac.models.role_permission import RolePermissionModel
 
     return RolePermissionModel
 
 
-def _get_default_plan_model() -> type:
+def _get_default_plan_model() -> type[PlanModel]:
     """Lazy import to avoid circular dependencies."""
     from identity_plan_kit.plans.models.plan import PlanModel
 
     return PlanModel
 
 
-def _get_default_feature_model() -> type:
+def _get_default_feature_model() -> type[FeatureModel]:
     """Lazy import to avoid circular dependencies."""
     from identity_plan_kit.plans.models.feature import FeatureModel
 
     return FeatureModel
 
 
-def _get_default_plan_limit_model() -> type:
+def _get_default_plan_limit_model() -> type[PlanLimitModel]:
     """Lazy import to avoid circular dependencies."""
     from identity_plan_kit.plans.models.plan_limit import PlanLimitModel
 
     return PlanLimitModel
 
 
-def _get_default_user_plan_model() -> type:
+def _get_default_user_plan_model() -> type[UserPlanModel]:
     """Lazy import to avoid circular dependencies."""
     from identity_plan_kit.plans.models.user_plan import UserPlanModel
 
     return UserPlanModel
 
 
-def _get_default_feature_usage_model() -> type:
+def _get_default_feature_usage_model() -> type[FeatureUsageModel]:
     """Lazy import to avoid circular dependencies."""
     from identity_plan_kit.plans.models.feature_usage import FeatureUsageModel
 
     return FeatureUsageModel
 
 
-def _get_default_plan_permission_model() -> type:
+def _get_default_plan_permission_model() -> type[PlanPermissionModel]:
     """Lazy import to avoid circular dependencies."""
     from identity_plan_kit.plans.models.plan_permission import PlanPermissionModel
 
@@ -117,70 +144,70 @@ def _get_default_plan_permission_model() -> type:
 
 
 # Entity defaults
-def _get_default_user_entity() -> type:
+def _get_default_user_entity() -> type[User]:
     """Lazy import to avoid circular dependencies."""
     from identity_plan_kit.auth.domain.entities import User
 
     return User
 
 
-def _get_default_user_provider_entity() -> type:
+def _get_default_user_provider_entity() -> type[UserProvider]:
     """Lazy import to avoid circular dependencies."""
     from identity_plan_kit.auth.domain.entities import UserProvider
 
     return UserProvider
 
 
-def _get_default_refresh_token_entity() -> type:
+def _get_default_refresh_token_entity() -> type[RefreshToken]:
     """Lazy import to avoid circular dependencies."""
     from identity_plan_kit.auth.domain.entities import RefreshToken
 
     return RefreshToken
 
 
-def _get_default_role_entity() -> type:
+def _get_default_role_entity() -> type[Role]:
     """Lazy import to avoid circular dependencies."""
     from identity_plan_kit.rbac.domain.entities import Role
 
     return Role
 
 
-def _get_default_permission_entity() -> type:
+def _get_default_permission_entity() -> type[Permission]:
     """Lazy import to avoid circular dependencies."""
     from identity_plan_kit.rbac.domain.entities import Permission
 
     return Permission
 
 
-def _get_default_plan_entity() -> type:
+def _get_default_plan_entity() -> type[Plan]:
     """Lazy import to avoid circular dependencies."""
     from identity_plan_kit.plans.domain.entities import Plan
 
     return Plan
 
 
-def _get_default_feature_entity() -> type:
+def _get_default_feature_entity() -> type[Feature]:
     """Lazy import to avoid circular dependencies."""
     from identity_plan_kit.plans.domain.entities import Feature
 
     return Feature
 
 
-def _get_default_plan_limit_entity() -> type:
+def _get_default_plan_limit_entity() -> type[PlanLimit]:
     """Lazy import to avoid circular dependencies."""
     from identity_plan_kit.plans.domain.entities import PlanLimit
 
     return PlanLimit
 
 
-def _get_default_user_plan_entity() -> type:
+def _get_default_user_plan_entity() -> type[UserPlan]:
     """Lazy import to avoid circular dependencies."""
     from identity_plan_kit.plans.domain.entities import UserPlan
 
     return UserPlan
 
 
-def _get_default_feature_usage_entity() -> type:
+def _get_default_feature_usage_entity() -> type[FeatureUsage]:
     """Lazy import to avoid circular dependencies."""
     from identity_plan_kit.plans.domain.entities import FeatureUsage
 
@@ -188,42 +215,42 @@ def _get_default_feature_usage_entity() -> type:
 
 
 # DTO defaults
-def _get_default_user_response() -> type:
+def _get_default_user_response() -> type[UserResponse]:
     """Lazy import to avoid circular dependencies."""
     from identity_plan_kit.auth.dto.responses import UserResponse
 
     return UserResponse
 
 
-def _get_default_profile_response() -> type:
+def _get_default_profile_response() -> type[ProfileResponse]:
     """Lazy import to avoid circular dependencies."""
     from identity_plan_kit.auth.dto.responses import ProfileResponse
 
     return ProfileResponse
 
 
-def _get_default_plan_response() -> type:
+def _get_default_plan_response() -> type[PlanResponse]:
     """Lazy import to avoid circular dependencies."""
     from identity_plan_kit.plans.dto.responses import PlanResponse
 
     return PlanResponse
 
 
-def _get_default_feature_response() -> type:
+def _get_default_feature_response() -> type[FeatureResponse]:
     """Lazy import to avoid circular dependencies."""
     from identity_plan_kit.plans.dto.responses import FeatureResponse
 
     return FeatureResponse
 
 
-def _get_default_plan_limit_response() -> type:
+def _get_default_plan_limit_response() -> type[PlanLimitResponse]:
     """Lazy import to avoid circular dependencies."""
     from identity_plan_kit.plans.dto.responses import PlanLimitResponse
 
     return PlanLimitResponse
 
 
-def _get_default_quota_response() -> type:
+def _get_default_quota_response() -> type[QuotaResponse]:
     """Lazy import to avoid circular dependencies."""
     from identity_plan_kit.plans.dto.responses import QuotaResponse
 
@@ -265,51 +292,51 @@ class ModelRegistry:
     feature_usage_model: type[Any] | None = None
     plan_permission_model: type[Any] | None = None
 
-    def get_user_model(self) -> type:
+    def get_user_model(self) -> type[UserModel]:
         """Get user model class (custom or default)."""
         return self.user_model or _get_default_user_model()
 
-    def get_user_provider_model(self) -> type:
+    def get_user_provider_model(self) -> type[UserProviderModel]:
         """Get user provider model class (custom or default)."""
         return self.user_provider_model or _get_default_user_provider_model()
 
-    def get_refresh_token_model(self) -> type:
+    def get_refresh_token_model(self) -> type[RefreshTokenModel]:
         """Get refresh token model class (custom or default)."""
         return self.refresh_token_model or _get_default_refresh_token_model()
 
-    def get_role_model(self) -> type:
+    def get_role_model(self) -> type[RoleModel]:
         """Get role model class (custom or default)."""
         return self.role_model or _get_default_role_model()
 
-    def get_permission_model(self) -> type:
+    def get_permission_model(self) -> type[PermissionModel]:
         """Get permission model class (custom or default)."""
         return self.permission_model or _get_default_permission_model()
 
-    def get_role_permission_model(self) -> type:
+    def get_role_permission_model(self) -> type[RolePermissionModel]:
         """Get role permission model class (custom or default)."""
         return self.role_permission_model or _get_default_role_permission_model()
 
-    def get_plan_model(self) -> type:
+    def get_plan_model(self) -> type[PlanModel]:
         """Get plan model class (custom or default)."""
         return self.plan_model or _get_default_plan_model()
 
-    def get_feature_model(self) -> type:
+    def get_feature_model(self) -> type[FeatureModel]:
         """Get feature model class (custom or default)."""
         return self.feature_model or _get_default_feature_model()
 
-    def get_plan_limit_model(self) -> type:
+    def get_plan_limit_model(self) -> type[PlanLimitModel]:
         """Get plan limit model class (custom or default)."""
         return self.plan_limit_model or _get_default_plan_limit_model()
 
-    def get_user_plan_model(self) -> type:
+    def get_user_plan_model(self) -> type[UserPlanModel]:
         """Get user plan model class (custom or default)."""
         return self.user_plan_model or _get_default_user_plan_model()
 
-    def get_feature_usage_model(self) -> type:
+    def get_feature_usage_model(self) -> type[FeatureUsageModel]:
         """Get feature usage model class (custom or default)."""
         return self.feature_usage_model or _get_default_feature_usage_model()
 
-    def get_plan_permission_model(self) -> type:
+    def get_plan_permission_model(self) -> type[PlanPermissionModel]:
         """Get plan permission model class (custom or default)."""
         return self.plan_permission_model or _get_default_plan_permission_model()
 
@@ -349,43 +376,43 @@ class EntityRegistry:
     user_plan_entity: type[Any] | None = None
     feature_usage_entity: type[Any] | None = None
 
-    def get_user_entity(self) -> type:
+    def get_user_entity(self) -> type[User]:
         """Get user entity class (custom or default)."""
         return self.user_entity or _get_default_user_entity()
 
-    def get_user_provider_entity(self) -> type:
+    def get_user_provider_entity(self) -> type[UserProvider]:
         """Get user provider entity class (custom or default)."""
         return self.user_provider_entity or _get_default_user_provider_entity()
 
-    def get_refresh_token_entity(self) -> type:
+    def get_refresh_token_entity(self) -> type[RefreshToken]:
         """Get refresh token entity class (custom or default)."""
         return self.refresh_token_entity or _get_default_refresh_token_entity()
 
-    def get_role_entity(self) -> type:
+    def get_role_entity(self) -> type[Role]:
         """Get role entity class (custom or default)."""
         return self.role_entity or _get_default_role_entity()
 
-    def get_permission_entity(self) -> type:
+    def get_permission_entity(self) -> type[Permission]:
         """Get permission entity class (custom or default)."""
         return self.permission_entity or _get_default_permission_entity()
 
-    def get_plan_entity(self) -> type:
+    def get_plan_entity(self) -> type[Plan]:
         """Get plan entity class (custom or default)."""
         return self.plan_entity or _get_default_plan_entity()
 
-    def get_feature_entity(self) -> type:
+    def get_feature_entity(self) -> type[Feature]:
         """Get feature entity class (custom or default)."""
         return self.feature_entity or _get_default_feature_entity()
 
-    def get_plan_limit_entity(self) -> type:
+    def get_plan_limit_entity(self) -> type[PlanLimit]:
         """Get plan limit entity class (custom or default)."""
         return self.plan_limit_entity or _get_default_plan_limit_entity()
 
-    def get_user_plan_entity(self) -> type:
+    def get_user_plan_entity(self) -> type[UserPlan]:
         """Get user plan entity class (custom or default)."""
         return self.user_plan_entity or _get_default_user_plan_entity()
 
-    def get_feature_usage_entity(self) -> type:
+    def get_feature_usage_entity(self) -> type[FeatureUsage]:
         """Get feature usage entity class (custom or default)."""
         return self.feature_usage_entity or _get_default_feature_usage_entity()
 
@@ -418,27 +445,27 @@ class DTORegistry:
     plan_limit_response: type[Any] | None = None
     quota_response: type[Any] | None = None
 
-    def get_user_response(self) -> type:
+    def get_user_response(self) -> type[UserResponse]:
         """Get user response class (custom or default)."""
         return self.user_response or _get_default_user_response()
 
-    def get_profile_response(self) -> type:
+    def get_profile_response(self) -> type[ProfileResponse]:
         """Get profile response class (custom or default)."""
         return self.profile_response or _get_default_profile_response()
 
-    def get_plan_response(self) -> type:
+    def get_plan_response(self) -> type[PlanResponse]:
         """Get plan response class (custom or default)."""
         return self.plan_response or _get_default_plan_response()
 
-    def get_feature_response(self) -> type:
+    def get_feature_response(self) -> type[FeatureResponse]:
         """Get feature response class (custom or default)."""
         return self.feature_response or _get_default_feature_response()
 
-    def get_plan_limit_response(self) -> type:
+    def get_plan_limit_response(self) -> type[PlanLimitResponse]:
         """Get plan limit response class (custom or default)."""
         return self.plan_limit_response or _get_default_plan_limit_response()
 
-    def get_quota_response(self) -> type:
+    def get_quota_response(self) -> type[QuotaResponse]:
         """Get quota response class (custom or default)."""
         return self.quota_response or _get_default_quota_response()
 
@@ -479,7 +506,7 @@ def get_default_extension_config() -> ExtensionConfig:
 
     This is used when no custom extension config is provided.
     """
-    global _default_extension_config
+    global _default_extension_config  # noqa: PLW0603 - module-level singleton setter
     if _default_extension_config is None:
         _default_extension_config = ExtensionConfig()
     return _default_extension_config

@@ -154,8 +154,6 @@ class HealthChecker:
             start = datetime.now(UTC)
             try:
                 component = await asyncio.wait_for(fn(), timeout=self._check_timeout)
-                component.latency_ms = (datetime.now(UTC) - start).total_seconds() * 1000
-                return component
             except TimeoutError:
                 logger.warning(
                     "health_check_timeout",
@@ -178,6 +176,9 @@ class HealthChecker:
                     status=HealthStatus.UNHEALTHY,
                     error="Component check failed",
                 )
+            else:
+                component.latency_ms = (datetime.now(UTC) - start).total_seconds() * 1000
+                return component
 
         # Run checks concurrently so a slow/hung component cannot serially
         # block readiness past Kubernetes' probe timeout.

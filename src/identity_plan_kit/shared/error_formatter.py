@@ -219,11 +219,15 @@ class RFC7807ErrorFormatter(ErrorFormatter):
 
         # Include additional details as extension members
         if details:
-            # Flatten known fields or include as-is
-            for key, value in details.items():
-                # Avoid overwriting standard RFC 7807 fields
-                if key not in ("type", "title", "status", "detail", "instance"):
-                    content[key] = value
+            # Flatten known fields or include as-is, avoiding overwriting
+            # standard RFC 7807 fields.
+            content.update(
+                {
+                    key: value
+                    for key, value in details.items()
+                    if key not in ("type", "title", "status", "detail", "instance")
+                }
+            )
 
         return content
 
@@ -262,11 +266,11 @@ def set_error_formatter(formatter: ErrorFormatter) -> None:
     Args:
         formatter: The error formatter to use for all error responses
     """
-    global _error_formatter
+    global _error_formatter  # noqa: PLW0603 - module-level singleton setter
     _error_formatter = formatter
 
 
 def reset_error_formatter() -> None:
     """Reset to the default error formatter."""
-    global _error_formatter
+    global _error_formatter  # noqa: PLW0603 - module-level singleton setter
     _error_formatter = DefaultErrorFormatter()

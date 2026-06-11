@@ -2,6 +2,7 @@
 
 import logging
 import sys
+from typing import cast
 
 import orjson
 import structlog
@@ -124,3 +125,14 @@ def bind_context(**kwargs: object) -> None:
 def clear_context() -> None:
     """Clear all bound context variables."""
     structlog.contextvars.clear_contextvars()
+
+
+def as_stdlib_logger(logger: structlog.stdlib.BoundLogger) -> logging.Logger:
+    """
+    Adapt a structlog stdlib BoundLogger for APIs typed against logging.Logger.
+
+    ``structlog.stdlib.BoundLogger`` deliberately mirrors the stdlib Logger
+    API (proxying ``log``/``info``/... to the wrapped stdlib logger), so the
+    cast is safe for callers such as tenacity's ``before_sleep_log``.
+    """
+    return cast("logging.Logger", logger)

@@ -533,12 +533,13 @@ class TestR12AdminAuthErrorMasksEmail:
 
         captured: dict[str, object] = {}
 
-        def fake_error(event: str, **kwargs: object) -> None:
+        def fake_exception(event: str, **kwargs: object) -> None:
             captured["event"] = event
             captured.update(kwargs)
 
         with patch("identity_plan_kit.admin.auth.logger") as mock_logger:
-            mock_logger.error = fake_error
+            # The error path logs via logger.exception (TRY400).
+            mock_logger.exception = fake_exception
             result = await backend._authenticate_db_admin("alice@example.com", "pw")
 
         assert result is False

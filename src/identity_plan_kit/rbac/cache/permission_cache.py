@@ -10,13 +10,14 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import Enum
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID
 
 from identity_plan_kit.shared.constants import (
     REDIS_CIRCUIT_FAILURE_THRESHOLD,
     REDIS_CIRCUIT_HALF_OPEN_MAX_CALLS,
     REDIS_CIRCUIT_RECOVERY_TIMEOUT,
+    REDIS_CIRCUIT_SUCCESS_THRESHOLD,
     REDIS_RETRY_ATTEMPTS,
     REDIS_RETRY_BASE_DELAY,
     REDIS_SOCKET_CONNECT_TIMEOUT,
@@ -37,13 +38,20 @@ class CacheCircuitState(Enum):
 
 
 # Optional Redis support
-try:
+# At type-checking time, redis is always importable (it is a dev/extra
+# dependency); at runtime we gracefully degrade when it is not installed.
+if TYPE_CHECKING:
     import redis.asyncio as redis
 
-    REDIS_AVAILABLE = True
-except ImportError:
-    redis = None  # type: ignore[assignment]
-    REDIS_AVAILABLE = False
+    REDIS_AVAILABLE: bool = True
+else:
+    try:
+        import redis.asyncio as redis
+
+        REDIS_AVAILABLE = True
+    except ImportError:
+        redis = None
+        REDIS_AVAILABLE = False
 
 
 class AbstractPermissionCache(ABC):
@@ -75,7 +83,14 @@ class AbstractPermissionCache(ABC):
         pass
 
     def get_fetch_timestamp(self) -> float:
-        """Get a monotonic timestamp for stale write prevention."""
+        """Get a timestamp for stale write prevention.
+
+        Defaults to ``time.monotonic()``, which is only comparable within a
+        single process (used by the in-memory backend). Redis-backed
+        implementations override this with wall-clock ``time.time()`` because
+        monotonic clocks have an arbitrary per-host epoch and cannot be
+        compared across hosts.
+        """
         return time.monotonic()
 
 
@@ -290,6 +305,7 @@ class RedisPermissionCache(AbstractPermissionCache):
     CIRCUIT_FAILURE_THRESHOLD = REDIS_CIRCUIT_FAILURE_THRESHOLD
     CIRCUIT_RECOVERY_TIMEOUT = REDIS_CIRCUIT_RECOVERY_TIMEOUT
     CIRCUIT_HALF_OPEN_MAX_CALLS = REDIS_CIRCUIT_HALF_OPEN_MAX_CALLS
+    CIRCUIT_SUCCESS_THRESHOLD = REDIS_CIRCUIT_SUCCESS_THRESHOLD
 
     # Lua script for atomic set with stale-write prevention.
     # Mirrors the script used by RedisAuthCache / RedisPlanCache.
@@ -341,7 +357,9 @@ class RedisPermissionCache(AbstractPermissionCache):
         self._socket_timeout = socket_timeout
         self._socket_connect_timeout = socket_connect_timeout
         self._enabled = ttl_seconds > 0
-        self._client: redis.Redis[bytes] | None = None
+
+        # Typed as Any: redis-py's async ResponseT union breaks ty/basedpyright.
+        self._client: Any | None = None
 
         # Circuit breaker state
         self._circuit_state = CacheCircuitState.CLOSED
@@ -350,6 +368,17 @@ class RedisPermissionCache(AbstractPermissionCache):
         self._circuit_opened_at: datetime | None = None
         self._circuit_half_open_calls = 0
         self._circuit_lock = asyncio.Lock()
+
+    def get_fetch_timestamp(self) -> float:
+        """Get a wall-clock timestamp for stale write prevention.
+
+        Uses ``time.time()`` (NTP-synced across hosts) instead of
+        ``time.monotonic()``: the timestamps stored by invalidate() /
+        invalidate_all() are compared in Redis against fetched_at values that
+        may originate from *other* processes/hosts, and monotonic clocks have
+        an arbitrary per-host epoch.
+        """
+        return time.time()
 
     def _make_key(self, user_id: UUID) -> str:
         """Create cache key for user."""
@@ -398,11 +427,13 @@ class RedisPermissionCache(AbstractPermissionCache):
                 # Reset failure count on success to prevent gradual circuit
                 # trips from intermittent failures accumulating over long uptimes.
                 self._circuit_failures = 0
-            elif self._circuit_state == CacheCircuitState.HALF_OPEN:
-                if self._circuit_successes >= 2:
-                    self._circuit_state = CacheCircuitState.CLOSED
-                    self._circuit_failures = 0
-                    logger.info("permission_cache_circuit_closed")
+            elif (
+                self._circuit_state == CacheCircuitState.HALF_OPEN
+                and self._circuit_successes >= self.CIRCUIT_SUCCESS_THRESHOLD
+            ):
+                self._circuit_state = CacheCircuitState.CLOSED
+                self._circuit_failures = 0
+                logger.info("permission_cache_circuit_closed")
 
     async def _record_failure(self) -> None:
         """Record failed operation."""
@@ -446,13 +477,11 @@ class RedisPermissionCache(AbstractPermissionCache):
         for attempt in range(REDIS_RETRY_ATTEMPTS):
             try:
                 result = await func(*args, **kwargs)
-                await self._record_success()
-                return result
             except (TimeoutError, redis.ConnectionError, redis.TimeoutError, OSError) as e:
                 last_error = e
                 if attempt < REDIS_RETRY_ATTEMPTS - 1:
                     delay = REDIS_RETRY_BASE_DELAY * (2**attempt)
-                    jitter = random.uniform(0, 0.1 * delay)
+                    jitter = random.uniform(0, 0.1 * delay)  # noqa: S311 - non-crypto jitter for retry backoff
                     await asyncio.sleep(delay + jitter)
                     logger.warning(
                         f"permission_cache_{operation}_retry",
@@ -461,8 +490,11 @@ class RedisPermissionCache(AbstractPermissionCache):
                     )
             except Exception as e:
                 await self._record_failure()
-                logger.error(f"permission_cache_{operation}_error", error=str(e))
+                logger.exception(f"permission_cache_{operation}_error", error=str(e))
                 raise
+            else:
+                await self._record_success()
+                return result
 
         await self._record_failure()
         logger.error(
@@ -495,12 +527,7 @@ class RedisPermissionCache(AbstractPermissionCache):
         last_error: Exception | None = None
         for attempt in range(max_retries):
             try:
-                await self._client.ping()
-                logger.info(
-                    "redis_permission_cache_connected",
-                    url=self._redis_url.split("@")[-1],
-                )
-                return
+                await cast("Awaitable[bool]", self._client.ping())
             except Exception as e:
                 last_error = e
                 if attempt < max_retries - 1:
@@ -513,6 +540,12 @@ class RedisPermissionCache(AbstractPermissionCache):
                         error=str(e),
                     )
                     await asyncio.sleep(delay)
+            else:
+                logger.info(
+                    "redis_permission_cache_connected",
+                    url=self._redis_url.split("@")[-1],
+                )
+                return
 
         await self._client.aclose()
         self._client = None
@@ -530,10 +563,13 @@ class RedisPermissionCache(AbstractPermissionCache):
         """Get cached permissions for user."""
         if not self._enabled or not self._client:
             return None
+        # Capture the narrowed client: a closure does not preserve the
+        # None-narrowing of `self._client` from the guard above.
+        client = self._client
 
         async def _get_from_redis() -> bytes | None:
             key = self._make_key(user_id)
-            return await self._client.get(key)  # type: ignore[union-attr]
+            return await client.get(key)
 
         value = await self._execute_with_retry("get", _get_from_redis)
         if value is None:
@@ -598,7 +634,8 @@ class RedisPermissionCache(AbstractPermissionCache):
         if not self._client:
             return
 
-        timestamp = time.monotonic()
+        # Wall clock (time.time()) — comparable across processes/hosts.
+        timestamp = time.time()
         inv_key = self._make_invalidation_key(user_id)
         await self._execute_with_retry(
             "setex",
@@ -621,7 +658,8 @@ class RedisPermissionCache(AbstractPermissionCache):
         if not self._client:
             return
 
-        timestamp = time.monotonic()
+        # Wall clock (time.time()) — comparable across processes/hosts.
+        timestamp = time.time()
         global_inv_key = self._make_global_invalidation_key()
         await self._execute_with_retry(
             "setex",
@@ -631,13 +669,17 @@ class RedisPermissionCache(AbstractPermissionCache):
             str(timestamp),
         )
 
+        # Capture the narrowed client: a closure does not preserve the
+        # None-narrowing of `self._client` from the guard above.
+        client = self._client
+
         async def _invalidate_all_in_redis() -> int:
             pattern = f"{self._key_prefix}*"
             cursor = 0
             deleted = 0
 
             while True:
-                cursor, keys = await self._client.scan(cursor, match=pattern, count=100)  # type: ignore[union-attr]
+                cursor, keys = await client.scan(cursor, match=pattern, count=100)
                 if keys:
                     user_keys = [
                         k
@@ -645,7 +687,7 @@ class RedisPermissionCache(AbstractPermissionCache):
                         if b"_global_invalidated" not in k and b"_invalidated:" not in k
                     ]
                     if user_keys:
-                        deleted += await self._client.delete(*user_keys)  # type: ignore[union-attr]
+                        deleted += await client.delete(*user_keys)
                 if cursor == 0:
                     break
             return deleted
@@ -749,6 +791,14 @@ class PermissionCache(AbstractPermissionCache):
         """Disconnect from Redis (if using Redis backend)."""
         if self._is_redis and isinstance(self._backend, RedisPermissionCache):
             await self._backend.disconnect()
+
+    def get_fetch_timestamp(self) -> float:
+        """Get a timestamp for stale write prevention.
+
+        Delegates to the backend so the clock source always matches the
+        backend (wall clock for Redis, monotonic for in-memory).
+        """
+        return self._backend.get_fetch_timestamp()
 
     async def get(self, user_id: UUID) -> set[str] | None:
         """Get cached permissions for user."""

@@ -429,6 +429,87 @@ class TestExcludedExceptionsConcurrency:
         except ValueError:
             pass
 
+    async def test_excluded_exceptions_release_half_open_slots(self):
+        """Excluded exceptions in HALF_OPEN must release their probe slot.
+
+        Regression: each excluded-exception probe consumed a half-open slot
+        without ever recording success or failure, so half_open_max_calls
+        excluded probes permanently wedged the breaker in HALF_OPEN (every
+        subsequent call rejected with 503 until restart).
+        """
+        breaker = CircuitBreaker(
+            name="test_excluded_half_open",
+            failure_threshold=1,
+            recovery_timeout=0.05,
+            half_open_max_calls=3,
+            success_threshold=1,
+            exclude_exceptions=(ValueError,),
+        )
+
+        @breaker.call
+        async def operation(mode: str):
+            if mode == "fail":
+                raise RuntimeError("real failure")
+            if mode == "excluded":
+                raise ValueError("excluded failure")
+            return "ok"
+
+        # Trip the circuit.
+        with pytest.raises(RuntimeError):
+            await operation("fail")
+        assert breaker.state == CircuitState.OPEN
+
+        # Wait for recovery timeout to enter HALF_OPEN.
+        await asyncio.sleep(0.06)
+
+        # Burn more probes than half_open_max_calls with excluded exceptions.
+        for _ in range(breaker.half_open_max_calls * 2):
+            with pytest.raises(ValueError):
+                await operation("excluded")
+
+        # The breaker must still allow a probe and close on success.
+        assert await operation("success") == "ok"
+        assert breaker.state == CircuitState.CLOSED
+
+
+class TestClosedStateFailureReset:
+    """Test consecutive-failure semantics while CLOSED."""
+
+    async def test_success_while_closed_resets_failure_counter(self):
+        """A success while CLOSED resets the failure counter.
+
+        Regression: failures only reset on HALF_OPEN -> CLOSED transition,
+        so the Nth failure EVER (even spread over days of successes)
+        opened the circuit.
+        """
+        breaker = CircuitBreaker(
+            name="test_closed_reset",
+            failure_threshold=5,
+            recovery_timeout=60.0,
+        )
+
+        @breaker.call
+        async def operation(fail: bool):
+            if fail:
+                raise RuntimeError("failure")
+            return "ok"
+
+        # Accumulate failures just below the threshold.
+        for _ in range(4):
+            with pytest.raises(RuntimeError):
+                await operation(True)
+        assert breaker.stats.failures == 4
+
+        # One success resets the counter.
+        assert await operation(False) == "ok"
+        assert breaker.stats.failures == 0
+
+        # Another sub-threshold burst must NOT open the circuit.
+        for _ in range(4):
+            with pytest.raises(RuntimeError):
+                await operation(True)
+        assert breaker.state == CircuitState.CLOSED
+
 
 class TestEdgeCases:
     """Test edge cases in concurrent scenarios."""

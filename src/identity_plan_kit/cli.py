@@ -35,7 +35,7 @@ def load_env_file(env_file: Path | None = None) -> None:
         env_file: Path to .env file. If None, looks for .env in current directory.
     """
     try:
-        from dotenv import load_dotenv  # noqa: PLC0415
+        from dotenv import load_dotenv
     except ImportError:
         if env_file:
             console.print(
@@ -64,9 +64,9 @@ def load_env_file(env_file: Path | None = None) -> None:
 
 def get_alembic_config() -> "Config":
     """Get Alembic config from installed package."""
-    from alembic.config import Config  # noqa: PLC0415
+    from alembic.config import Config
 
-    import identity_plan_kit  # noqa: PLC0415
+    import identity_plan_kit
 
     # Wheel install: alembic.ini and alembic/ are shipped inside the package
     # (see [tool.hatch.build.targets.wheel.force-include] in pyproject.toml).
@@ -130,7 +130,7 @@ def db_upgrade(
         ipk db upgrade 001_initial  # Upgrade to specific revision
         ipk db upgrade --env-file .env.production  # Use specific env file
     """
-    from alembic import command  # noqa: PLC0415
+    from alembic import command
 
     load_env_file(env_file)
 
@@ -166,7 +166,7 @@ def db_downgrade(
         ipk db downgrade base     # Downgrade to empty database
         ipk db downgrade 001_initial  # Downgrade to specific revision
     """
-    from alembic import command  # noqa: PLC0415
+    from alembic import command
 
     load_env_file(env_file)
 
@@ -198,7 +198,7 @@ def db_current(
     ] = None,
 ) -> None:
     """Show current database revision."""
-    from alembic import command  # noqa: PLC0415
+    from alembic import command
 
     load_env_file(env_file)
 
@@ -219,7 +219,7 @@ def db_history(
     ] = None,
 ) -> None:
     """Show migration history."""
-    from alembic import command  # noqa: PLC0415
+    from alembic import command
 
     load_env_file(env_file)
 
@@ -239,7 +239,7 @@ def db_heads(
     ] = None,
 ) -> None:
     """Show current available heads in the script directory."""
-    from alembic import command  # noqa: PLC0415
+    from alembic import command
 
     load_env_file(env_file)
 
@@ -269,7 +269,7 @@ def db_stamp(
         ipk db stamp head         # Mark as current head
         ipk db stamp 001_initial  # Mark as specific revision
     """
-    from alembic import command  # noqa: PLC0415
+    from alembic import command
 
     load_env_file(env_file)
 
@@ -301,7 +301,7 @@ def db_revision(
         ipk db revision -m "Add user table"
         ipk db revision -m "Add email column" --autogenerate
     """
-    from alembic import command  # noqa: PLC0415
+    from alembic import command
 
     load_env_file(env_file)
 
@@ -322,7 +322,7 @@ def db_revision(
 @app.command("version")
 def show_version() -> None:
     """Show IdentityPlanKit version."""
-    from identity_plan_kit import __version__  # noqa: PLC0415
+    from identity_plan_kit import __version__
 
     console.print(f"IdentityPlanKit version: [cyan]{__version__}[/cyan]")
 
@@ -335,7 +335,7 @@ def show_info(
     ] = None,
 ) -> None:
     """Show configuration and environment information."""
-    from identity_plan_kit import __version__  # noqa: PLC0415
+    from identity_plan_kit import __version__
 
     load_env_file(env_file)
 
@@ -349,7 +349,7 @@ def show_info(
     db_url = os.environ.get("IPK_DATABASE_URL", "[red]Not set[/red]")
     if db_url and db_url != "[red]Not set[/red]":
         # SECURITY FIX: Properly mask password using URL parsing
-        from urllib.parse import urlparse, urlunparse  # noqa: PLC0415
+        from urllib.parse import urlparse, urlunparse
 
         try:
             parsed = urlparse(db_url)
@@ -371,7 +371,7 @@ def show_info(
     table.add_row("Secret Key", "***" if os.environ.get("IPK_SECRET_KEY") else "[red]Not set[/red]")
     table.add_row(
         "Environment",
-        os.environ.get("IPK_ENVIRONMENT", "[yellow]Not set (defaults to production)[/yellow]"),
+        os.environ.get("IPK_ENVIRONMENT", "[yellow]Not set (defaults to development)[/yellow]"),
     )
     table.add_row(
         "Redis URL",

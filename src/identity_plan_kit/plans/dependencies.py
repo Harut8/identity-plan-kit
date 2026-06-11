@@ -6,12 +6,7 @@ from typing import TYPE_CHECKING, Annotated, Any
 from fastapi import Depends, HTTPException, Request, Response, status
 
 from identity_plan_kit.auth.dependencies import CurrentUser
-from identity_plan_kit.plans.domain.exceptions import (
-    FeatureNotAvailableError,
-    PlanExpiredError,
-    QuotaExceededError,
-    UserPlanNotFoundError,
-)
+from identity_plan_kit.plans.domain.exceptions import UserPlanNotFoundError
 from identity_plan_kit.plans.dto.usage import UsageInfo
 from identity_plan_kit.shared.logging import get_logger
 
@@ -51,18 +46,18 @@ def requires_plan(plan_code: str | None = None) -> Callable[..., Any]:
         kit = request.app.state.identity_plan_kit
         plan_service = kit.plan_service
 
-        try:
-            user_plan = await plan_service.get_user_plan(user.id)
+        # Served from the user-plan cache (with built-in expiry check) like
+        # requires_feature — avoids opening a UoW + 2 DB queries per request.
+        result = await plan_service.get_user_plan_with_details(user.id)
+        if result is None:
+            raise UserPlanNotFoundError()
+        user_plan, _plan = result
 
-            if plan_code and user_plan.plan_code != plan_code:
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail=f"Required plan: {plan_code}",
-                )
-
-        except (UserPlanNotFoundError, PlanExpiredError):
-            # Let exception handlers process these with proper error codes
-            raise
+        if plan_code and user_plan.plan_code != plan_code:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Required plan: {plan_code}",
+            )
 
     return Depends(dependency)
 
@@ -119,48 +114,40 @@ def requires_feature(
         kit: IdentityPlanKit = request.app.state.identity_plan_kit
         plan_service = kit.plan_service
 
-        try:
-            if consume > 0:
-                # Extract idempotency key from header for safe retries.
-                # Cap length so an attacker cannot mint giant state-store keys
-                # via the X-Idempotency-Key header.
-                raw_idempotency_key = request.headers.get("X-Idempotency-Key")
-                idempotency_key = raw_idempotency_key[:128] if raw_idempotency_key else None
+        if consume > 0:
+            # Extract idempotency key from header for safe retries.
+            # Cap length so an attacker cannot mint giant state-store keys
+            # via the X-Idempotency-Key header.
+            raw_idempotency_key = request.headers.get("X-Idempotency-Key")
+            idempotency_key = raw_idempotency_key[:128] if raw_idempotency_key else None
 
-                # Check and consume quota - returns UsageInfo
-                # When idempotency_key provided, duplicate requests return cached result
-                usage_info = await plan_service.check_and_consume_quota(
-                    user_id=user.id,
-                    feature_code=feature_code,
-                    amount=consume,
-                    idempotency_key=idempotency_key,
-                )
-            else:
-                # Just check access and get current usage info
-                usage_info = await plan_service.get_usage_info(
-                    user_id=user.id,
-                    feature_code=feature_code,
-                )
+            # Check and consume quota - returns UsageInfo
+            # When idempotency_key provided, duplicate requests return cached result
+            usage_info = await plan_service.check_and_consume_quota(
+                user_id=user.id,
+                feature_code=feature_code,
+                amount=consume,
+                idempotency_key=idempotency_key,
+            )
+        else:
+            # Just check access and get current usage info
+            usage_info = await plan_service.get_usage_info(
+                user_id=user.id,
+                feature_code=feature_code,
+            )
 
-            # Add quota headers to response
-            if include_headers:
-                response.headers["X-Quota-Limit"] = str(usage_info.limit)
-                response.headers["X-Quota-Used"] = str(usage_info.used)
-                response.headers["X-Quota-Remaining"] = str(usage_info.remaining)
-                if usage_info.period:
-                    response.headers["X-Quota-Period"] = usage_info.period
+        # Add quota headers to response.
+        # QuotaExceededError / UserPlanNotFoundError / PlanExpiredError /
+        # FeatureNotAvailableError propagate to the exception handlers, which
+        # add their own error codes and quota headers.
+        if include_headers:
+            response.headers["X-Quota-Limit"] = str(usage_info.limit)
+            response.headers["X-Quota-Used"] = str(usage_info.used)
+            response.headers["X-Quota-Remaining"] = str(usage_info.remaining)
+            if usage_info.period:
+                response.headers["X-Quota-Period"] = usage_info.period
 
-            return usage_info
-
-        except (
-            QuotaExceededError,
-            UserPlanNotFoundError,
-            PlanExpiredError,
-            FeatureNotAvailableError,
-        ):
-            # Let exception handlers process these with proper error codes
-            # Quota headers are added by quota_exceeded_handler
-            raise
+        return usage_info
 
     return Depends(dependency)
 

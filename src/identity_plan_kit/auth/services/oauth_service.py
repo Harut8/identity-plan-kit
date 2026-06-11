@@ -3,7 +3,7 @@
 import asyncio
 import secrets
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 import httpx
 from authlib.integrations.httpx_client import AsyncOAuth2Client
@@ -24,7 +24,7 @@ from identity_plan_kit.shared.constants import (
     OAUTH_SEMAPHORE_ACQUIRE_TIMEOUT,
 )
 from identity_plan_kit.shared.exceptions import BaseError
-from identity_plan_kit.shared.logging import get_logger
+from identity_plan_kit.shared.logging import as_stdlib_logger, get_logger
 
 logger = get_logger(__name__)
 
@@ -247,7 +247,7 @@ class GoogleOAuthService:
             retry=retry_if_exception_type(RETRYABLE_EXCEPTIONS),
             stop=stop_after_attempt(MAX_RETRY_ATTEMPTS),
             wait=wait_exponential(multiplier=RETRY_MIN_WAIT, max=RETRY_MAX_WAIT),
-            before_sleep=before_sleep_log(logger, log_level=20),
+            before_sleep=before_sleep_log(as_stdlib_logger(logger), log_level=20),
             reraise=True,
         )
         async def _do_exchange() -> dict[str, Any]:
@@ -259,12 +259,17 @@ class GoogleOAuthService:
             try:
                 await self._acquire_semaphore()
                 acquired = True
-                async with AsyncOAuth2Client(
+                # authlib's AsyncOAuth2Client subclasses httpx.AsyncClient (a real
+                # async context manager), but its stubs omit __aenter__/__aexit__,
+                # so type checkers misread the `async with` form — manage the
+                # client lifecycle explicitly instead.
+                client = AsyncOAuth2Client(
                     client_id=self._client_id,
                     client_secret=self._client_secret,
                     redirect_uri=self._redirect_uri,
                     timeout=HTTP_TIMEOUT,
-                ) as client:
+                )
+                try:
                     try:
                         token = await client.fetch_token(
                             GOOGLE_TOKEN_URL,
@@ -305,6 +310,10 @@ class GoogleOAuthService:
                             message="Failed to exchange authorization code",
                             provider="google",
                         ) from e
+                finally:
+                    # cast: authlib's stubs omit the httpx.AsyncClient base
+                    # surface entirely (aclose, __aenter__, ...).
+                    await cast("httpx.AsyncClient", client).aclose()
             finally:
                 if acquired:
                     self._semaphore.release()
@@ -354,7 +363,7 @@ class GoogleOAuthService:
             retry=retry_if_exception_type(RETRYABLE_EXCEPTIONS),
             stop=stop_after_attempt(MAX_RETRY_ATTEMPTS),
             wait=wait_exponential(multiplier=RETRY_MIN_WAIT, max=RETRY_MAX_WAIT),
-            before_sleep=before_sleep_log(logger, log_level=20),
+            before_sleep=before_sleep_log(as_stdlib_logger(logger), log_level=20),
             reraise=True,
         )
         async def _do_fetch() -> GoogleUserInfo:

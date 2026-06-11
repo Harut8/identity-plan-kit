@@ -64,6 +64,7 @@ class RefreshTokenModel(BaseModel):
     user: Mapped[UserModel] = relationship(
         "UserModel",
         back_populates="refresh_tokens",
+        lazy="noload",
     )
 
     def __repr__(self) -> str:

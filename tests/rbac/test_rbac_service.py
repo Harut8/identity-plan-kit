@@ -9,7 +9,7 @@ Tests cover:
 """
 
 from unittest.mock import AsyncMock, MagicMock, patch
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -17,7 +17,11 @@ from identity_plan_kit.auth.domain.entities import User
 from identity_plan_kit.config import IdentityPlanKitConfig
 from identity_plan_kit.rbac.domain.entities import Role
 from identity_plan_kit.rbac.domain.exceptions import PermissionDeniedError, RoleNotFoundError
-from identity_plan_kit.rbac.services.rbac_service import RBACService
+from identity_plan_kit.rbac.services.rbac_service import (
+    RBACService,
+    _unwrap_for_role,
+    _wrap_with_role,
+)
 
 pytestmark = pytest.mark.anyio
 
@@ -55,7 +59,11 @@ class TestGetUserPermissions:
         mock_uow.rbac.get_role_permissions.assert_called_once_with(mock_user.role_id)
         mock_cache.set.assert_called_once()
         call_args = mock_cache.set.call_args
-        assert call_args.args == (mock_user.id, expected_permissions)
+        # The cached payload is bound to the role it was fetched for.
+        assert call_args.args == (
+            mock_user.id,
+            _wrap_with_role(mock_user.role_id, expected_permissions),
+        )
         assert "fetched_at" in call_args.kwargs
 
     async def test_returns_cached_permissions_on_hit(
@@ -67,7 +75,10 @@ class TestGetUserPermissions:
         cached_permissions = {"cached:permission1", "cached:permission2"}
 
         mock_cache = AsyncMock()
-        mock_cache.get = AsyncMock(return_value=cached_permissions)  # Cache hit!
+        # Cache hit (payload bound to the requesting role)
+        mock_cache.get = AsyncMock(
+            return_value=_wrap_with_role(mock_user.role_id, cached_permissions)
+        )
 
         mock_session_factory = MagicMock()
         service = RBACService(mock_config, mock_session_factory)
@@ -106,8 +117,153 @@ class TestGetUserPermissions:
 
         mock_cache.set.assert_called_once()
         call_args = mock_cache.set.call_args
-        assert call_args.args == (mock_user.id, permissions)
+        assert call_args.args == (mock_user.id, _wrap_with_role(mock_user.role_id, permissions))
         assert "fetched_at" in call_args.kwargs
+
+
+class TestRoleBoundPermissionCache:
+    """
+    Regression tests: the cache is keyed by user_id but the payload is bound
+    to the role_id it was fetched for. A cache hit for a DIFFERENT role_id
+    must be treated as a miss — otherwise an in-flight request authenticated
+    under an old role can serve revoked permissions for the full TTL after a
+    demotion.
+    """
+
+    @staticmethod
+    def _make_uow(get_role_permissions: AsyncMock) -> AsyncMock:
+        mock_uow = AsyncMock()
+        mock_uow.__aenter__ = AsyncMock(return_value=mock_uow)
+        mock_uow.__aexit__ = AsyncMock(return_value=None)
+        mock_uow.rbac.get_role_permissions = get_role_permissions
+        return mock_uow
+
+    async def test_cached_payload_for_stale_role_is_rejected(
+        self,
+        mock_config: IdentityPlanKitConfig,
+        mock_user: User,
+    ):
+        """A hit cached for the OLD role is a miss for the NEW role: DB is re-queried."""
+        old_role_id = mock_user.role_id
+        new_role_id = uuid4()
+        new_permissions = {"user:read"}
+
+        fetch = AsyncMock(return_value=new_permissions)
+        mock_uow = self._make_uow(fetch)
+
+        mock_cache = AsyncMock()
+        # Cache poisoned by an in-flight request under the old role
+        mock_cache.get = AsyncMock(
+            return_value=_wrap_with_role(old_role_id, {"admin:delete", "admin:write"})
+        )
+        mock_cache.set = AsyncMock()
+        mock_cache.get_fetch_timestamp = MagicMock(return_value=0.0)
+
+        mock_session_factory = MagicMock()
+        service = RBACService(mock_config, mock_session_factory)
+
+        with (
+            patch.object(service, "_create_uow", return_value=mock_uow),
+            patch.object(service, "_cache", mock_cache),
+        ):
+            result = await service.get_user_permissions(mock_user.id, new_role_id)
+
+        # Revoked role's permissions are NOT served
+        assert result == new_permissions
+        fetch.assert_called_once_with(new_role_id)
+        # The refreshed payload is bound to the new role
+        assert mock_cache.set.call_args.args == (
+            mock_user.id,
+            _wrap_with_role(new_role_id, new_permissions),
+        )
+
+    async def test_unmarked_legacy_payload_is_treated_as_miss(
+        self,
+        mock_config: IdentityPlanKitConfig,
+        mock_user: User,
+    ):
+        """A payload without a role marker (pre-fix entry) must not be served."""
+        permissions = {"user:read"}
+        fetch = AsyncMock(return_value=permissions)
+        mock_uow = self._make_uow(fetch)
+
+        mock_cache = AsyncMock()
+        mock_cache.get = AsyncMock(return_value={"admin:delete"})  # no role marker
+        mock_cache.set = AsyncMock()
+        mock_cache.get_fetch_timestamp = MagicMock(return_value=0.0)
+
+        mock_session_factory = MagicMock()
+        service = RBACService(mock_config, mock_session_factory)
+
+        with (
+            patch.object(service, "_create_uow", return_value=mock_uow),
+            patch.object(service, "_cache", mock_cache),
+        ):
+            result = await service.get_user_permissions(mock_user.id, mock_user.role_id)
+
+        assert result == permissions
+        fetch.assert_called_once_with(mock_user.role_id)
+
+    async def test_demotion_with_in_flight_old_role_request_end_to_end(
+        self,
+        mock_config: IdentityPlanKitConfig,
+        mock_user: User,
+    ):
+        """
+        End-to-end with the real in-memory cache backend.
+
+        1. Old-role request populates the cache.
+        2. Admin demotes the user and invalidates the cache.
+        3. An in-flight request still authenticated under the OLD role
+           re-populates the cache (its fetched_at postdates the invalidation).
+        4. A request under the NEW role must get the new role's permissions
+           from the DB, not the re-poisoned old-role payload.
+        """
+        old_role_id = mock_user.role_id
+        new_role_id = uuid4()
+        role_permissions = {
+            old_role_id: {"admin:delete", "admin:write"},
+            new_role_id: {"user:read"},
+        }
+
+        fetch = AsyncMock(side_effect=lambda role_id: role_permissions[role_id])
+        mock_uow = self._make_uow(fetch)
+
+        mock_session_factory = MagicMock()
+        service = RBACService(mock_config, mock_session_factory)
+
+        with patch.object(service, "_create_uow", return_value=mock_uow):
+            # 1. Old-role request populates the cache
+            assert await service.get_user_permissions(mock_user.id, old_role_id) == {
+                "admin:delete",
+                "admin:write",
+            }
+
+            # 2. Demotion: admin invalidates the user's cache
+            await service.invalidate_user_cache(mock_user.id)
+
+            # 3. In-flight OLD-role request re-poisons the user_id key
+            assert await service.get_user_permissions(mock_user.id, old_role_id) == {
+                "admin:delete",
+                "admin:write",
+            }
+
+            # 4. NEW-role request must NOT be served the old role's payload
+            result = await service.get_user_permissions(mock_user.id, new_role_id)
+            assert result == {"user:read"}
+            assert "admin:delete" not in result
+
+            # And the cache now serves the new role without another DB hit
+            calls_before = fetch.call_count
+            assert await service.get_user_permissions(mock_user.id, new_role_id) == {"user:read"}
+            assert fetch.call_count == calls_before
+
+    def test_unwrap_strips_role_marker(self):
+        """The role marker never leaks into the permission set returned to callers."""
+        role_id = uuid4()
+        wrapped = _wrap_with_role(role_id, {"users:read"})
+        assert _unwrap_for_role(role_id, wrapped) == {"users:read"}
+        assert _unwrap_for_role(uuid4(), wrapped) is None
 
 
 class TestCheckPermission:
@@ -122,7 +278,7 @@ class TestCheckPermission:
         permissions = {"read:data", "write:data"}
 
         mock_cache = AsyncMock()
-        mock_cache.get = AsyncMock(return_value=permissions)
+        mock_cache.get = AsyncMock(return_value=_wrap_with_role(mock_user.role_id, permissions))
 
         mock_session_factory = MagicMock()
         service = RBACService(mock_config, mock_session_factory)
@@ -143,7 +299,7 @@ class TestCheckPermission:
         permissions = {"read:data"}
 
         mock_cache = AsyncMock()
-        mock_cache.get = AsyncMock(return_value=permissions)
+        mock_cache.get = AsyncMock(return_value=_wrap_with_role(mock_user.role_id, permissions))
 
         mock_session_factory = MagicMock()
         service = RBACService(mock_config, mock_session_factory)
@@ -168,7 +324,7 @@ class TestRequirePermission:
         permissions = {"admin:access"}
 
         mock_cache = AsyncMock()
-        mock_cache.get = AsyncMock(return_value=permissions)
+        mock_cache.get = AsyncMock(return_value=_wrap_with_role(mock_user.role_id, permissions))
 
         mock_session_factory = MagicMock()
         service = RBACService(mock_config, mock_session_factory)
@@ -188,7 +344,7 @@ class TestRequirePermission:
         permissions = {"read:data"}
 
         mock_cache = AsyncMock()
-        mock_cache.get = AsyncMock(return_value=permissions)
+        mock_cache.get = AsyncMock(return_value=_wrap_with_role(mock_user.role_id, permissions))
 
         mock_session_factory = MagicMock()
         service = RBACService(mock_config, mock_session_factory)

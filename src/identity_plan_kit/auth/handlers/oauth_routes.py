@@ -10,12 +10,6 @@ from fastapi import APIRouter, Cookie, HTTPException, Query, Request, Response, 
 from fastapi.responses import RedirectResponse
 
 from identity_plan_kit.auth.dependencies import CurrentUser
-from identity_plan_kit.auth.domain.exceptions import (
-    OAuthError,
-    TokenExpiredError,
-    TokenInvalidError,
-    UserInactiveError,
-)
 from identity_plan_kit.auth.dto.requests import UpdateProfileRequest
 from identity_plan_kit.auth.dto.responses import (
     AuthURLResponse,
@@ -59,7 +53,7 @@ _KNOWN_OAUTH_ERRORS: frozenset[str] = frozenset(
 )
 
 
-def create_auth_router(config: IdentityPlanKitConfig) -> APIRouter:  # noqa: PLR0915
+def create_auth_router(config: IdentityPlanKitConfig) -> APIRouter:
     """
     Create authentication router with all OAuth endpoints.
 
@@ -176,9 +170,11 @@ def create_auth_router(config: IdentityPlanKitConfig) -> APIRouter:  # noqa: PLR
         # Get state store lazily to ensure Redis is connected after startup()
         state_store = get_state_store()
         stored_state = await state_store.get_and_delete(f"oauth_state:{state}")
-        if stored_state is None:
+        # A missing entry and a malformed (non-dict) entry are both treated as
+        # an invalid state: the payload is written by login() as a dict.
+        if not isinstance(stored_state, dict):
             # SECURITY FIX: Add diagnostic info for multi-instance deployments
-            from identity_plan_kit.shared.state_store import get_state_store_manager  # noqa: PLC0415, I001
+            from identity_plan_kit.shared.state_store import get_state_store_manager
 
             manager = get_state_store_manager()
             backend_type = manager.backend_type if manager.is_initialized else "unknown"
@@ -218,27 +214,19 @@ def create_auth_router(config: IdentityPlanKitConfig) -> APIRouter:  # noqa: PLR
         kit = request.app.state.identity_plan_kit
         auth_service = kit.auth_service
 
-        try:
-            _user, access_token, refresh_token = await auth_service.authenticate_google(
-                code=code,
-                user_agent=get_user_agent(request),
-                ip_address=get_client_ip(request, trust_proxy=config.trust_proxy_headers),
-            )
-        except OAuthError as e:
-            logger.exception("google_oauth_failed", error=str(e), provider="google")
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Authentication failed. Please try again.",
-            ) from None
-        except UserInactiveError:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="User account is inactive",
-            ) from None
+        # Let OAuthError / UserInactiveError propagate to the registered
+        # global exception handlers (error-handling.md): they produce the
+        # canonical error codes (OAUTH_ERROR, USER_INACTIVE) instead of
+        # generic HTTP ones.
+        _user, access_token, refresh_token = await auth_service.authenticate_google(
+            code=code,
+            user_agent=get_user_agent(request),
+            ip_address=get_client_ip(request, trust_proxy=config.trust_proxy_headers),
+        )
 
         # Check if we need to redirect to frontend
         redirect_url = stored_state.get("redirect_url")
-        if redirect_url:
+        if isinstance(redirect_url, str) and redirect_url:
             # Create redirect response and set cookies on it
             redirect_response = RedirectResponse(
                 url=redirect_url,
@@ -283,30 +271,16 @@ def create_auth_router(config: IdentityPlanKitConfig) -> APIRouter:  # noqa: PLR
         kit = request.app.state.identity_plan_kit
         auth_service = kit.auth_service
 
-        try:
-            _user, access_token, new_refresh_token = await auth_service.refresh_tokens(
-                refresh_token=refresh_token,
-                user_agent=get_user_agent(request),
-                ip_address=get_client_ip(request, trust_proxy=config.trust_proxy_headers),
-            )
-        except TokenExpiredError:
-            _clear_auth_cookies(response, config)
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Refresh token has expired",
-            ) from None
-        except TokenInvalidError:
-            _clear_auth_cookies(response, config)
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid refresh token",
-            ) from None
-        except UserInactiveError:
-            _clear_auth_cookies(response, config)
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="User account is inactive",
-            ) from None
+        # Let TokenExpiredError / TokenInvalidError / UserInactiveError
+        # propagate to the registered global exception handlers
+        # (error-handling.md): they produce the canonical error codes and
+        # clear the auth cookies for failed refresh requests (the cookie
+        # clearing previously done here lives in exception_handlers now).
+        _user, access_token, new_refresh_token = await auth_service.refresh_tokens(
+            refresh_token=refresh_token,
+            user_agent=get_user_agent(request),
+            ip_address=get_client_ip(request, trust_proxy=config.trust_proxy_headers),
+        )
 
         # Update cookies with new tokens
         _set_auth_cookies(response, access_token, new_refresh_token, config)
@@ -431,9 +405,12 @@ def create_auth_router(config: IdentityPlanKitConfig) -> APIRouter:  # noqa: PLR
         body: UpdateProfileRequest,
     ) -> ResponseModel[UserResponse]:
         """Update user profile (display_name, picture_url, metadata)."""
-        # Check if at least one field is being updated
+        # Check if at least one field is being updated. picture_url and
+        # metadata use model_fields_set so an explicit "clear" (empty string /
+        # null, normalized to None by the DTO) counts as "provided".
         has_metadata = "metadata" in body.model_fields_set
-        if body.display_name is None and body.picture_url is None and not has_metadata:
+        has_picture_url = "picture_url" in body.model_fields_set
+        if body.display_name is None and not has_picture_url and not has_metadata:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="At least one field (display_name, picture_url, or metadata) must be provided",
@@ -443,8 +420,8 @@ def create_auth_router(config: IdentityPlanKitConfig) -> APIRouter:  # noqa: PLR
         auth_service = kit.auth_service
 
         picture_url_arg: str | None | object = UNSET
-        if body.picture_url is not None:
-            picture_url_arg = body.picture_url if body.picture_url else None
+        if has_picture_url:
+            picture_url_arg = body.picture_url
 
         metadata_arg: dict | None | object = UNSET
         if has_metadata:
@@ -559,8 +536,11 @@ def _set_auth_cookies(
         path=access_path,
     )
 
-    # Refresh token cookie scoped tighter — only sent to the refresh endpoint.
-    refresh_path = f"{config.api_prefix}{config.auth_prefix}/refresh"
+    # Refresh token cookie scoped to the auth router prefix — it must reach
+    # BOTH /refresh and /logout. Scoping it to ".../refresh" meant the browser
+    # never sent it on logout, so single-session logout revoked nothing and
+    # the token stayed valid for its full lifetime.
+    refresh_path = f"{config.api_prefix}{config.auth_prefix}" or "/"
     response.set_cookie(
         key="refresh_token",
         value=refresh_token,
@@ -584,7 +564,7 @@ def _clear_auth_cookies(
         domain=config.cookie_domain,
         path=access_path,
     )
-    refresh_path = f"{config.api_prefix}{config.auth_prefix}/refresh"
+    refresh_path = f"{config.api_prefix}{config.auth_prefix}" or "/"
     response.delete_cookie(
         key="refresh_token",
         domain=config.cookie_domain,

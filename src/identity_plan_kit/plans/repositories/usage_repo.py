@@ -12,9 +12,9 @@ from sqlalchemy.orm import selectinload
 
 from identity_plan_kit.plans.domain.entities import FeatureUsage, PeriodType
 from identity_plan_kit.plans.models.feature_usage import FeatureUsageModel
-from identity_plan_kit.shared.exceptions import BaseError
+from identity_plan_kit.shared.exceptions import BaseError, ValidationError
 from identity_plan_kit.shared.logging import get_logger
-from identity_plan_kit.shared.repository import BaseRepository
+from identity_plan_kit.shared.repository import BaseRepository, affected_rows
 from identity_plan_kit.shared.uuid7 import uuid7
 
 logger = get_logger(__name__)
@@ -100,11 +100,14 @@ class UsageRepository(BaseRepository[FeatureUsageModel, FeatureUsage]):
 
         Returns:
             New total usage
+
+        Raises:
+            ValidationError: If amount is not a positive integer
         """
         # A negative or zero amount would let callers reset their counter
         # via `feature_usage + amount` and bypass the quota.
         if amount <= 0:
-            raise ValueError(f"amount must be a positive integer, got {amount}")
+            raise ValidationError(message=f"amount must be a positive integer, got {amount}")
 
         start, end = self._get_period_range(period)
 
@@ -156,11 +159,12 @@ class UsageRepository(BaseRepository[FeatureUsageModel, FeatureUsage]):
 
         Raises:
             QuotaExceededInRepoError: If consumption would exceed limit
+            ValidationError: If amount is not a positive integer
         """
         # A negative or zero amount would let callers reset their counter
         # via `feature_usage + amount` and bypass the quota.
         if amount <= 0:
-            raise ValueError(f"amount must be a positive integer, got {amount}")
+            raise ValidationError(message=f"amount must be a positive integer, got {amount}")
 
         start, end = self._get_period_range(period)
 
@@ -293,7 +297,7 @@ class UsageRepository(BaseRepository[FeatureUsageModel, FeatureUsage]):
         )
         result = await self._session.execute(stmt)
         await self._session.flush()
-        return result.rowcount
+        return affected_rows(result)
 
     def _get_period_range(self, period: PeriodType | None) -> tuple[date, date]:
         """

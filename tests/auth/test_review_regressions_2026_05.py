@@ -562,14 +562,16 @@ class TestTokenTheftDeactivationPersisted:
             expires_delta=timedelta(days=30),
         )
 
-        # A token that was already revoked (theft scenario).
+        # A token that was already revoked (theft scenario). Revoked well
+        # outside the concurrent-retry grace window (= idempotency TTL) so the
+        # reuse-detection escalation path is exercised.
         revoked = RefreshToken(
             id=uuid4(),
             user_id=mock_user.id,
             token_hash=token_hash,
             expires_at=datetime.now(UTC) + timedelta(days=30),
-            created_at=datetime.now(UTC),
-            revoked_at=datetime.now(UTC) - timedelta(seconds=10),
+            created_at=datetime.now(UTC) - timedelta(hours=1),
+            revoked_at=datetime.now(UTC) - timedelta(minutes=10),
         )
 
         events: list[str] = []

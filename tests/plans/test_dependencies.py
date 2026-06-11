@@ -231,10 +231,14 @@ class TestRequiresPlanErrors:
     def test_user_plan_not_found_returns_proper_code(
         self, app_with_mocked_auth, mock_plan_service
     ):
-        """USER_PLAN_NOT_FOUND from requires_plan should have correct code."""
+        """USER_PLAN_NOT_FOUND from requires_plan should have correct code.
+
+        requires_plan goes through the cached get_user_plan_with_details
+        path, which returns None when the user has no active plan.
+        """
         app = app_with_mocked_auth
 
-        mock_plan_service.get_user_plan.side_effect = UserPlanNotFoundError()
+        mock_plan_service.get_user_plan_with_details.return_value = None
 
         @app.get("/test")
         async def test_endpoint(
@@ -253,10 +257,10 @@ class TestRequiresPlanErrors:
     def test_plan_expired_returns_proper_code(
         self, app_with_mocked_auth, mock_plan_service
     ):
-        """PLAN_EXPIRED from requires_plan should have correct code."""
+        """PLAN_EXPIRED raised by the service propagates with correct code."""
         app = app_with_mocked_auth
 
-        mock_plan_service.get_user_plan.side_effect = PlanExpiredError()
+        mock_plan_service.get_user_plan_with_details.side_effect = PlanExpiredError()
 
         @app.get("/test")
         async def test_endpoint(

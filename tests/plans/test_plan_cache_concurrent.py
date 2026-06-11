@@ -687,6 +687,33 @@ class TestAllPlansCache:
         assert result is False
         assert await cache.get_all() is None
 
+    async def test_set_all_stale_write_rejected_after_single_plan_invalidation(self):
+        """Regression: set_all must be rejected by a per-plan invalidate().
+
+        Race: cold get_all_plans() fill vs admin invalidate('pro') — the
+        all-plans list fetched before the invalidation is stale and must not
+        be re-installed for a full TTL.
+        """
+        cache = PlanCache(ttl_seconds=60)
+        plans = [create_test_plan(code) for code in ("free", "pro", "enterprise")]
+
+        # Cold fill fetches the list BEFORE the admin invalidation
+        fetch_ts = cache.get_fetch_timestamp()
+
+        await asyncio.sleep(0.001)
+        await cache.invalidate("pro")
+
+        # The stale all-plans list must be rejected
+        result = await cache.set_all(plans, fetched_at=fetch_ts)
+        assert result is False
+        assert await cache.get_all() is None
+
+        # A fresh fetch (after invalidation) is accepted
+        fresh_ts = cache.get_fetch_timestamp()
+        result = await cache.set_all(plans, fetched_at=fresh_ts)
+        assert result is True
+        assert await cache.get_all() is not None
+
     async def test_disabled_cache_returns_none(self):
         """Disabled cache (ttl=0) returns None for get_all."""
         cache = PlanCache(ttl_seconds=0)

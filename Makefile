@@ -61,9 +61,9 @@ format-check: ## Check code formatting without making changes
 	@echo "Checking code formatting..."
 	$(UV) run ruff format --check $(SRC_DIR)
 
-typecheck: ## Run mypy type checker
-	@echo "Running mypy type checker..."
-	$(UV) run mypy $(SRC_DIR) --explicit-package-bases
+typecheck: ## Run ty type checker
+	@echo "Running ty type checker..."
+	$(UV) run ty check $(SRC_DIR)
 
 check: lint format-check typecheck ## Run all checks (lint, format, typecheck)
 	@echo "All checks passed!"
@@ -104,7 +104,7 @@ clean: ## Clean up build artifacts and cache
 	rm -rf dist/
 	rm -rf *.egg-info
 	rm -rf .pytest_cache
-	rm -rf .mypy_cache
+	rm -rf .mypy_cache .ty_cache
 	rm -rf .ruff_cache
 	rm -rf htmlcov/
 	rm -rf .coverage

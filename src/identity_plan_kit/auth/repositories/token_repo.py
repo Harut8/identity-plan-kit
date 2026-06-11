@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING, TypeVar, cast
 from uuid import UUID
 
 from sqlalchemy import select, update
@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from identity_plan_kit.auth.domain.entities import RefreshToken
 from identity_plan_kit.auth.models.refresh_token import RefreshTokenModel
 from identity_plan_kit.shared.logging import get_logger
-from identity_plan_kit.shared.repository import BaseRepository
+from identity_plan_kit.shared.repository import BaseRepository, affected_rows
 
 if TYPE_CHECKING:
     from typing import Self
@@ -36,8 +36,10 @@ class RefreshTokenRepository(BaseRepository[M, E]):
         E: The token entity type (default: RefreshToken)
     """
 
-    _model_class: type[M] = RefreshTokenModel  # type: ignore[assignment]
-    _entity_class: type[E] = RefreshToken  # type: ignore[assignment]
+    # Defaults are only used when the repository is instantiated without
+    # explicit classes, i.e. when M/E are the base RefreshTokenModel/RefreshToken types.
+    _model_class: type[M] = cast("type[M]", RefreshTokenModel)
+    _entity_class: type[E] = cast("type[E]", RefreshToken)
 
     @classmethod
     def from_registry(
@@ -47,10 +49,12 @@ class RefreshTokenRepository(BaseRepository[M, E]):
         entities: EntityRegistry,
     ) -> Self:
         """Create repository from registries."""
+        # The registry returns the base classes; cast to the unsolved M/E the
+        # same way the class-level defaults above do.
         return cls(
             session=session,
-            model_class=models.get_refresh_token_model(),
-            entity_class=entities.get_refresh_token_entity(),
+            model_class=cast("type[M]", models.get_refresh_token_model()),
+            entity_class=cast("type[E]", entities.get_refresh_token_entity()),
         )
 
     async def create(
@@ -156,7 +160,7 @@ class RefreshTokenRepository(BaseRepository[M, E]):
         result = await self._session.execute(stmt)
         await self._session.flush()
 
-        count = result.rowcount
+        count = affected_rows(result)
         logger.info(
             "refresh_tokens_revoked_all",
             user_id=str(user_id),
@@ -172,7 +176,7 @@ class RefreshTokenRepository(BaseRepository[M, E]):
         Uses FOR UPDATE SKIP LOCKED to allow concurrent cleanup operations
         to process different batches without conflicts.
         """
-        from sqlalchemy import delete  # noqa: PLC0415
+        from sqlalchemy import delete
 
         select_stmt = (
             select(self._model_class.id)
@@ -193,7 +197,7 @@ class RefreshTokenRepository(BaseRepository[M, E]):
         delete_result = await self._session.execute(delete_stmt)
         await self._session.flush()
 
-        count = delete_result.rowcount
+        count = affected_rows(delete_result)
         logger.info(
             "refresh_tokens_cleaned",
             count=count,

@@ -90,6 +90,9 @@ def config(database_url: str) -> IdentityPlanKitConfig:
         cookie_secure=False,
         auth_cache_ttl_seconds=0,
         enable_usage_tracking=True,
+        # This suite seeds its own roles/plans via the `seed_data` fixture, so
+        # disable kit startup auto-seeding to avoid duplicate-key collisions.
+        seed_required_defaults=False,
     )
 
 
@@ -1153,7 +1156,7 @@ class TestGoogleCallback:
             params={"code": "a" * 30, "error": "access_denied"},
         )
         assert resp.status_code == 400
-        assert "access_denied" in resp.json()["error"]["message"].lower()
+        assert "cancelled or failed" in resp.json()["error"]["message"].lower()
 
     async def test_error_server_error(self, client: AsyncClient, seed_data):
         resp = await client.get(

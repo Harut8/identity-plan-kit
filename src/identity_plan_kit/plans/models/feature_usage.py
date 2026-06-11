@@ -61,10 +61,11 @@ class FeatureUsageModel(BaseModel):
         nullable=False,
     )
 
-    # Relationships
+    # Relationships (lazy="noload" per database-patterns.md — always use
+    # explicit selectinload() in queries)
     feature: Mapped[FeatureModel] = relationship(
         "FeatureModel",
-        lazy="selectin",
+        lazy="noload",
     )
 
     def __repr__(self) -> str:

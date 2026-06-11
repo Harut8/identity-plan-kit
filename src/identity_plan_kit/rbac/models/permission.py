@@ -3,11 +3,10 @@
 from sqlalchemy import String
 from sqlalchemy.orm import Mapped, mapped_column
 
-from identity_plan_kit.shared.database import Base
-from identity_plan_kit.shared.models import UUIDPrimaryKeyMixin
+from identity_plan_kit.shared.models import BaseModel
 
 
-class PermissionModel(Base, UUIDPrimaryKeyMixin):
+class PermissionModel(BaseModel):
     """
     Permission database model.
 

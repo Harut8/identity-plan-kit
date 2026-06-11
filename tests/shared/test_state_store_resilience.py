@@ -103,6 +103,28 @@ class TestRedisCircuitBreaker:
         assert redis_store._circuit_state == RedisCircuitState.CLOSED
         assert redis_store._circuit_failures == 0
 
+    async def test_success_while_closed_resets_failure_counter(
+        self, redis_store: RedisStateStore
+    ):
+        """A success while CLOSED resets the failure counter.
+
+        Regression: failures only reset on HALF_OPEN -> CLOSED, so the Nth
+        failure EVER (even spread over days of successes) opened the
+        circuit. Consecutive-failure semantics: only an unbroken run of
+        failures should trip the breaker (mirrors RedisPermissionCache).
+        """
+        for _ in range(redis_store.CIRCUIT_FAILURE_THRESHOLD - 1):
+            await redis_store._record_failure()
+        assert redis_store._circuit_failures == redis_store.CIRCUIT_FAILURE_THRESHOLD - 1
+
+        await redis_store._record_success()
+        assert redis_store._circuit_failures == 0
+
+        # A fresh sub-threshold burst must NOT open the circuit.
+        for _ in range(redis_store.CIRCUIT_FAILURE_THRESHOLD - 1):
+            await redis_store._record_failure()
+        assert redis_store._circuit_state == RedisCircuitState.CLOSED
+
     async def test_circuit_reopens_on_failure_in_half_open(
         self, redis_store: RedisStateStore
     ):

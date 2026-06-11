@@ -269,3 +269,74 @@ class TestSetArgumentPassing:
                 result = await cache.set(user.id, user)
 
                 assert result is False
+
+
+class TestAuditFixes2026_06:
+    """Regression tests for the 2026-06 cache audit fixes (auth cache).
+
+    Uses the real redis package (no module patching) so exception handling
+    in _execute_with_retry is exercised with real exception classes.
+    """
+
+    @staticmethod
+    def _make_cache():
+        import sys
+
+        if "redis.asyncio" not in sys.modules:
+            pytest.skip("redis not installed")
+        cache = RedisAuthCache(ttl_seconds=60)
+        mock_client = AsyncMock()
+        cache._client = mock_client
+        return cache, mock_client
+
+    async def test_redis_get_fetch_timestamp_is_wall_clock(self):
+        """Redis backend timestamps must be wall clock (cross-host safe)."""
+        import time
+
+        cache, _ = self._make_cache()
+        assert abs(cache.get_fetch_timestamp() - time.time()) < 5.0
+
+    async def test_in_memory_get_fetch_timestamp_is_monotonic(self):
+        """In-memory backend keeps monotonic (single-process, strictly better)."""
+        import time
+
+        cache = InMemoryAuthCache(ttl_seconds=60)
+        assert abs(cache.get_fetch_timestamp() - time.monotonic()) < 5.0
+
+    async def test_invalidate_stores_wall_clock_timestamp(self):
+        """invalidate() must store time.time(), not time.monotonic()."""
+        import time
+
+        cache, mock_client = self._make_cache()
+        mock_client.setex = AsyncMock(return_value=True)
+        mock_client.delete = AsyncMock(return_value=1)
+
+        before = time.time()
+        await cache.invalidate(uuid4())
+        after = time.time()
+
+        stamp = float(mock_client.setex.call_args_list[0][0][2])
+        assert before <= stamp <= after
+
+    async def test_response_error_returns_none_and_records_one_failure(self):
+        """ResponseError (e.g. Redis OOM) must degrade to a cache miss."""
+        import redis.asyncio as redis
+
+        cache, mock_client = self._make_cache()
+        mock_client.get = AsyncMock(side_effect=redis.ResponseError("OOM"))
+
+        result = await cache.get(uuid4())
+
+        assert result is None
+        assert cache._circuit_failures == 1
+        # Non-retryable: single attempt only
+        assert mock_client.get.await_count == 1
+
+    async def test_record_success_resets_failures_while_closed(self):
+        """A success in CLOSED state must reset the failure counter."""
+        cache, _ = self._make_cache()
+        cache._circuit_failures = cache.CIRCUIT_FAILURE_THRESHOLD - 1
+
+        await cache._record_success()
+
+        assert cache._circuit_failures == 0

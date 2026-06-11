@@ -388,3 +388,57 @@ class TestLockContention:
             assert len(inconsistencies) == 0, f"Found inconsistent values: {inconsistencies}"
         finally:
             await store.stop()
+
+
+class TestAtomicIncrement:
+    """Test atomic counter increments (used by lockout failure counting).
+
+    Regression: lockout used a get -> +1 -> set read-modify-write, which
+    lost increments across processes. The store now exposes an atomic
+    increment() with TTL-on-creation semantics.
+    """
+
+    async def test_concurrent_increments_all_counted(self):
+        """Concurrent increments must not lose updates."""
+        store = InMemoryStateStore()
+        await store.start()
+        try:
+            results = await asyncio.gather(
+                *(store.increment("counter", ttl_seconds=60) for _ in range(50))
+            )
+
+            assert await store.get("counter") == 50
+            # Every increment observed a unique value.
+            assert sorted(results) == list(range(1, 51))
+        finally:
+            await store.stop()
+
+    async def test_increment_returns_sequential_values(self):
+        """Sequential increments return 1, 2, 3, ..."""
+        store = InMemoryStateStore()
+        assert await store.increment("seq", ttl_seconds=60) == 1
+        assert await store.increment("seq", ttl_seconds=60) == 2
+        assert await store.increment("seq", ttl_seconds=60) == 3
+
+    async def test_increment_sets_ttl_only_on_creation(self):
+        """The expiry is fixed at the FIRST increment, never refreshed.
+
+        This implements the lockout attempt window: N failures within
+        attempt_window_seconds of the first failure.
+        """
+        store = InMemoryStateStore()
+        await store.increment("window", ttl_seconds=60)
+        expiry_after_first = store._store["window"][1]
+
+        await store.increment("window", ttl_seconds=60)
+        await store.increment("window", ttl_seconds=60)
+
+        assert store._store["window"][1] == expiry_after_first
+
+    async def test_increment_restarts_counter_after_expiry(self):
+        """An expired counter restarts at 1 with a fresh window."""
+        store = InMemoryStateStore()
+        await store.increment("expired", ttl_seconds=0)
+        await asyncio.sleep(0.01)
+
+        assert await store.increment("expired", ttl_seconds=60) == 1

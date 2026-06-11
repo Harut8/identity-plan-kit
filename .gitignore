@@ -1,7 +1,7 @@
 __pycache__/
 *.py[cod]
 *$py.class
-.mypy_cache
+.ty_cache
 .idea
 .ruff_cache
 # C extensions (but keep Cython compiled extensions)
@@ -127,10 +127,8 @@ venv.bak/
 # mkdocs documentation
 /site
 
-# mypy
-.mypy_cache/
-.dmypy.json
-dmypy.json
+# ty (Astral type checker)
+.ty_cache/
 
 # Pyre type checker
 .pyre/

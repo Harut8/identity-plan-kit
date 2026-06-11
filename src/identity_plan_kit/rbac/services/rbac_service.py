@@ -23,6 +23,33 @@ MAX_FETCH_LOCKS = 10000
 # is skipped (worst case: stampede protection degrades to thundering herd).
 _FETCH_LOCK_EVICT_PROBES = 64
 
+# Sentinel element stored inside the cached permission set to bind the payload
+# to the role it was fetched for. The cache is keyed by user_id only (so
+# invalidate_user_cache(user_id) keeps working), but get() must reject entries
+# populated for a different role_id — otherwise an in-flight request
+# authenticated under an OLD role can re-poison the cache after a demotion and
+# serve the revoked role's permissions for the full TTL.
+# Real permission codes follow 'resource:action' format and never start with
+# this prefix.
+_ROLE_MARKER_PREFIX = "__role_id__:"
+
+
+def _wrap_with_role(role_id: UUID, permissions: set[str]) -> set[str]:
+    """Add the role marker to a permission set before caching."""
+    return permissions | {f"{_ROLE_MARKER_PREFIX}{role_id}"}
+
+
+def _unwrap_for_role(role_id: UUID, cached: set[str]) -> set[str] | None:
+    """
+    Extract permissions from a cached payload if it matches the role.
+
+    Returns None (cache miss) when the payload was cached for a different
+    role_id or carries no role marker (entry written before this scheme).
+    """
+    if f"{_ROLE_MARKER_PREFIX}{role_id}" not in cached:
+        return None
+    return {p for p in cached if not p.startswith(_ROLE_MARKER_PREFIX)}
+
 
 class RBACService:
     """Service for RBAC operations."""
@@ -31,13 +58,17 @@ class RBACService:
         self,
         config: IdentityPlanKitConfig,
         session_factory: async_sessionmaker[AsyncSession],
+        permission_cache: PermissionCache | None = None,
     ) -> None:
         self._config = config
         self._session_factory = session_factory
-        self._cache = PermissionCache(
+        # Cache may be injected (the kit constructs it eagerly and exposes it
+        # via `kit.permission_cache` for admin invalidation wiring); otherwise
+        # build one from config. Construction does no I/O — connect() does.
+        self._cache = permission_cache or PermissionCache(
             ttl_seconds=config.permission_cache_ttl_seconds,
             redis_url=config.redis_url,
-            require_redis=config.require_redis,
+            require_redis=config.require_redis or False,
         )
         # Cache stampede protection: per-key locks with bounded LRU eviction.
         self._fetch_locks: OrderedDict[UUID, asyncio.Lock] = OrderedDict()
@@ -88,17 +119,21 @@ class RBACService:
         user_id: UUID,
         role_id: UUID,
     ) -> set[str]:
-        """Get all permissions for a user (cached)."""
+        """Get all permissions for a user (cached, bound to role_id)."""
         cached = await self._cache.get(user_id)
         if cached is not None:
-            return cached
+            permissions = _unwrap_for_role(role_id, cached)
+            if permissions is not None:
+                return permissions
 
         lock = await self._acquire_fetch_lock(user_id)
 
         async with lock:
             cached = await self._cache.get(user_id)
             if cached is not None:
-                return cached
+                permissions = _unwrap_for_role(role_id, cached)
+                if permissions is not None:
+                    return permissions
 
             # Capture timestamp BEFORE the DB fetch so the Lua/in-memory stale-write
             # guard rejects this set() if invalidate() runs between fetch and write.
@@ -111,7 +146,11 @@ class RBACService:
             # error here must not crash the auth check — we already have the
             # permissions from DB and can serve the request.
             try:
-                await self._cache.set(user_id, permissions, fetched_at=fetched_at)
+                await self._cache.set(
+                    user_id,
+                    _wrap_with_role(role_id, permissions),
+                    fetched_at=fetched_at,
+                )
             except Exception as e:
                 logger.warning(
                     "permission_cache_set_failed",

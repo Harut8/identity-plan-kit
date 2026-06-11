@@ -1,10 +1,12 @@
 """Plan repository for data access."""
 
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
 from sqlalchemy import delete, select, text, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -108,6 +110,22 @@ class PlanRepository(BaseRepository[PlanModel, Plan]):
 
         return self._plan_to_entity(model)
 
+    async def ensure_plan_exists(self, code: str, name: str) -> None:
+        """
+        Idempotently seed a plan (atomic get-or-create, insert-only).
+
+        Uses ``INSERT ... ON CONFLICT (code) DO NOTHING`` so it is safe to call
+        on every startup and against databases that already contain the row
+        (whether from a prior boot, an Alembic migration, or manual setup).
+        Column defaults (UUID7 id, timestamps) are applied by the ORM.
+        """
+        stmt = (
+            pg_insert(PlanModel)
+            .values(code=code, name=name)
+            .on_conflict_do_nothing(index_elements=["code"])
+        )
+        await self._session.execute(stmt)
+
     async def get_plan_by_code(self, code: str) -> Plan | None:
         """
         Get plan by code.
@@ -159,10 +177,7 @@ class PlanRepository(BaseRepository[PlanModel, Plan]):
         if self._session.bind is None or self._session.bind.dialect.name != "postgresql":
             return
         await self._session.execute(
-            text(
-                "SELECT pg_advisory_xact_lock("
-                "hashtext('ipk:user_plan_assign:' || :user_id))"
-            ),
+            text("SELECT pg_advisory_xact_lock(hashtext('ipk:user_plan_assign:' || :user_id))"),
             {"user_id": str(user_id)},
         )
 
@@ -170,38 +185,34 @@ class PlanRepository(BaseRepository[PlanModel, Plan]):
         self,
         user_id: UUID,
         for_update: bool = False,
-        include_cancelled: bool = False,
     ) -> UserPlan | None:
         """
         Get user's active plan.
+
+        Active means ``started_at <= today <= ends_at``. A plan with a
+        scheduled cancellation (``is_cancelled=True`` but ``ends_at`` still
+        in the future) is ACTIVE — the user keeps access until the end of
+        the paid window. Immediate cancellation revokes access by moving
+        ``ends_at`` into the past (see :meth:`cancel_user_plan`), so it
+        naturally falls out of this query.
 
         Args:
             user_id: User UUID
             for_update: If True, lock the row for update (prevents race conditions
                 in read-modify-write operations like custom limits merge)
-            include_cancelled: If True, also return plans whose ``is_cancelled``
-                flag is set but whose ``ends_at`` is still in the future
-                (scheduled cancellation, plan still within its paid window).
-                Default False — quota / feature-access callers must treat
-                cancelled plans as inactive. Cancellation/immediate-expiry
-                paths set this to True so they can act on the row.
 
         Returns:
             UserPlan entity or None
         """
         today = datetime.now(UTC).date()
-        conditions = [
-            UserPlanModel.user_id == user_id,
-            UserPlanModel.started_at <= today,
-            UserPlanModel.ends_at >= today,
-        ]
-        if not include_cancelled:
-            conditions.append(UserPlanModel.is_cancelled.is_(False))
-
         stmt = (
             select(UserPlanModel)
             .options(selectinload(UserPlanModel.plan))
-            .where(*conditions)
+            .where(
+                UserPlanModel.user_id == user_id,
+                UserPlanModel.started_at <= today,
+                UserPlanModel.ends_at >= today,
+            )
             .order_by(UserPlanModel.ends_at.desc())
             .limit(1)
         )
@@ -227,6 +238,11 @@ class PlanRepository(BaseRepository[PlanModel, Plan]):
         This is an optimized method that loads everything in a single query,
         avoiding the N+1 problem of fetching user_plan then plan separately.
 
+        Same active-plan contract as :meth:`get_user_active_plan`: a
+        cancelled-but-not-expired plan (scheduled cancellation) stays ACTIVE
+        until its ``ends_at`` — paid users keep access for the window they
+        paid for.
+
         Args:
             user_id: User UUID
 
@@ -248,7 +264,6 @@ class PlanRepository(BaseRepository[PlanModel, Plan]):
                 UserPlanModel.user_id == user_id,
                 UserPlanModel.started_at <= today,
                 UserPlanModel.ends_at >= today,
-                UserPlanModel.is_cancelled.is_(False),
             )
             .order_by(UserPlanModel.ends_at.desc())
             .limit(1)
@@ -315,7 +330,7 @@ class PlanRepository(BaseRepository[PlanModel, Plan]):
 
         return Feature(id=model.id, code=model.code, name=model.name)
 
-    def _to_entity(self, model: PlanModel, extra_fields: dict[str, Any] | None = None) -> Plan:
+    def _to_entity(self, model: PlanModel, extra_fields: dict[str, Any] | None = None) -> Plan:  # noqa: ARG002 - BaseRepository hook signature
         """Override BaseRepository hook so generic callers get a fully-built Plan."""
         return self._plan_to_entity(model)
 
@@ -486,7 +501,7 @@ class PlanRepository(BaseRepository[PlanModel, Plan]):
             # Generic constraint violation - log details internally, surface
             # a generic message so we don't leak internal schema/constraint
             # names to API consumers (CWE-209).
-            logger.error(
+            logger.exception(
                 "user_plan_creation_failed",
                 user_id=str(user_id),
                 plan_id=str(plan_id),
@@ -542,20 +557,25 @@ class PlanRepository(BaseRepository[PlanModel, Plan]):
 
     async def update_user_plan(
         self,
-        user_plan_id: UUID,
+        user_plan: UserPlan,
         ends_at: date | None = None,
         custom_limits: dict[str, Any] | None = None,
     ) -> UserPlan | None:
         """
         Update a user plan.
 
+        The caller passes the already-loaded (typically row-locked) entity;
+        the updated entity is built via ``dataclasses.replace()`` instead of
+        re-fetching the row after the UPDATE (layer-standards.md: enrich
+        entities after update instead of re-fetching).
+
         Args:
-            user_plan_id: UserPlan UUID
+            user_plan: Already-loaded UserPlan entity to update
             ends_at: New end date (None to keep current)
             custom_limits: New custom limits (None to keep current)
 
         Returns:
-            Updated UserPlan entity or None if not found
+            Updated UserPlan entity or None if the row no longer exists
         """
         # Build update values
         values: dict[str, Any] = {}
@@ -566,11 +586,11 @@ class PlanRepository(BaseRepository[PlanModel, Plan]):
 
         if not values:
             # Nothing to update, just return current
-            return await self.get_user_plan_by_id(user_plan_id)
+            return user_plan
 
         stmt = (
             update(UserPlanModel)
-            .where(UserPlanModel.id == user_plan_id)
+            .where(UserPlanModel.id == user_plan.id)
             .values(**values)
             .returning(UserPlanModel.id)
         )
@@ -584,11 +604,11 @@ class PlanRepository(BaseRepository[PlanModel, Plan]):
 
         logger.info(
             "user_plan_updated",
-            user_plan_id=str(user_plan_id),
+            user_plan_id=str(user_plan.id),
             updates=list(values.keys()),
         )
 
-        return await self.get_user_plan_by_id(user_plan_id)
+        return replace(user_plan, **values)
 
     async def cancel_user_plan(
         self,
@@ -597,6 +617,16 @@ class PlanRepository(BaseRepository[PlanModel, Plan]):
     ) -> bool:
         """
         Cancel user's active plan.
+
+        Contract:
+
+        - ``immediate=True``: access is revoked NOW — ``ends_at`` is moved to
+          yesterday, so the plan falls out of every active-plan query.
+        - ``immediate=False`` (scheduled cancellation): the plan is marked
+          ``is_cancelled=True`` but keeps its ``ends_at`` and **remains
+          ACTIVE** on all read/quota paths until that date — paid users keep
+          access for the window they paid for. The flag only records that
+          the plan will not renew; it does not revoke access.
 
         Args:
             user_id: User UUID

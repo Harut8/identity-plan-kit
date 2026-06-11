@@ -16,6 +16,7 @@ from identity_plan_kit.auth.cache.auth_cache import AbstractAuthCache
 from identity_plan_kit.auth.domain.entities import User
 from identity_plan_kit.auth.domain.exceptions import (
     MetadataValidationError,
+    OAuthError,
     PasswordValidationError,
     TokenExpiredError,
     TokenInvalidError,
@@ -40,6 +41,7 @@ from identity_plan_kit.shared.constants import (
     USER_METADATA_MAX_KEYS,
     USER_METADATA_MAX_SIZE_BYTES,
     USER_PICTURE_URL_MAX_LENGTH,
+    UnsetType,
 )
 from identity_plan_kit.shared.exceptions import ValidationError
 from identity_plan_kit.shared.lockout import AccountLockedError, LockoutConfig, LockoutManager
@@ -61,6 +63,17 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
+
+def _cached_str(payload: dict[str, object], key: str) -> str | None:
+    """Read a string field from an untyped cached JSON payload.
+
+    Non-string values (a malformed/foreign cache entry) are treated the same
+    as a missing field so callers degrade to their cache-miss/malformed path.
+    """
+    value = payload.get(key)
+    return value if isinstance(value, str) else None
+
+
 # Key prefix for refresh idempotency tracking
 REFRESH_IDEMPOTENCY_PREFIX = "token_refresh:"
 
@@ -70,6 +83,13 @@ REFRESH_IDEMPOTENCY_PREFIX = "token_refresh:"
 # "session ended" instead of being escalated to suspected theft (which would
 # deactivate the user's account).
 LOGOUT_TOMBSTONE_PREFIX = "logout_tombstone:"
+
+# Key prefix for per-user logout tombstones. Set by ``logout(everywhere=True)``
+# (which revokes every token but cannot enumerate token hashes — only hashes are
+# stored); checked in the revoked-token branch of ``refresh_tokens()`` so a
+# stale tab's silent refresh after "log out everywhere" is rejected as
+# "session ended" instead of escalating to theft detection.
+LOGOUT_TOMBSTONE_USER_PREFIX = "logout_tombstone_user:"
 
 # Minimum password length for security (module-level constant per conventions).
 MIN_PASSWORD_LENGTH = 8
@@ -136,12 +156,18 @@ class AuthService:
     def _create_uow(
         self,
         session: AsyncSession | None = None,
+        auto_commit: bool = True,
     ) -> AuthUnitOfWork:
-        """Create a new Unit of Work instance."""
+        """Create a new Unit of Work instance.
+
+        Pass ``auto_commit=False`` for read-only blocks so the transaction is
+        rolled back instead of committed (per layer-standards.md).
+        """
         return AuthUnitOfWork(
             self._session_factory,
             session=session,
             extension_config=self._extension_config,
+            auto_commit=auto_commit,
         )
 
     def _get_lockout_manager(self) -> LockoutManager:
@@ -193,7 +219,7 @@ class AuthService:
         # reject any cache write that races with a concurrent invalidation.
         fetch_timestamp = self._auth_cache.get_fetch_timestamp() if self._auth_cache else None
 
-        async with self._create_uow() as uow:
+        async with self._create_uow(auto_commit=False) as uow:
             user = await uow.users.get_by_id(user_uuid, include_role=include_role)
 
             if user is None:
@@ -251,6 +277,24 @@ class AuthService:
         await lockout.check_lockout(google_user.email, ip_address)
 
         async with self._create_uow() as uow:
+            # Account-takeover guard: a Google account with an UNVERIFIED email
+            # must never link to an existing user by email match, nor create a
+            # new account keyed by that email — an attacker can register an
+            # unverified Google account with the victim's address. Only the
+            # provider-identity path (this exact Google `sub` already linked)
+            # may proceed, since it does not rely on email ownership.
+            if not google_user.email_verified:
+                linked_user = await uow.users.get_by_provider("google", google_user.id)
+                if linked_user is None:
+                    logger.warning(
+                        "google_oauth_email_not_verified",
+                        ip_address=ip_address,
+                    )
+                    raise OAuthError(
+                        "Email not verified by provider",
+                        provider="google",
+                    )
+
             role = await uow.rbac.get_role_by_code(role_code)
             if role is None:
                 # Server-side configuration issue — surface as a 422 (validation
@@ -348,7 +392,7 @@ class AuthService:
 
             return user, access_token, refresh_token
 
-    async def refresh_tokens(  # noqa: PLR0912, PLR0915
+    async def refresh_tokens(  # noqa: PLR0912
         self,
         refresh_token: str,
         user_agent: str | None = None,
@@ -382,12 +426,11 @@ class AuthService:
         # token and trigger the theft-detection branch against a legitimate retry.
         cached_result = await state_store.get(idempotency_key)
         if cached_result is not None and isinstance(cached_result, dict):
-            cached_data: dict[str, str] = cached_result  # type: ignore[assignment]
-            cached_user_id_str = cached_data.get("user_id")
+            cached_user_id_str = _cached_str(cached_result, "user_id")
             logger.debug("token_refresh_idempotency_hit", user_id=cached_user_id_str)
 
-            encrypted_access = cached_data.get("access_token_enc")
-            encrypted_refresh = cached_data.get("refresh_token_enc")
+            encrypted_access = _cached_str(cached_result, "access_token_enc")
+            encrypted_refresh = _cached_str(cached_result, "refresh_token_enc")
 
             if not (cached_user_id_str and encrypted_access and encrypted_refresh):
                 logger.warning(
@@ -407,13 +450,28 @@ class AuthService:
                 await state_store.delete(idempotency_key)
                 raise TokenInvalidError("Session expired, please log in again")
 
-            # Verify the user is still valid before returning cached tokens.
-            async with self._create_uow() as uow:
+            # Verify the user is still valid before returning cached tokens,
+            # and verify the cached refresh token's DB row still exists and is
+            # unrevoked. Without the row check, an idempotency entry that
+            # outlives a logout (the entry is keyed by the OLD token's hash,
+            # which logout cannot compute from the rotated cookie token) would
+            # hand out a working token pair after the session ended.
+            async with self._create_uow(auto_commit=False) as uow:
                 user = await uow.users.get_by_id(UUID(cached_user_id_str))
                 if user is None:
                     raise UserNotFoundError()
                 if not user.is_active:
                     raise UserInactiveError()
+                # get_by_hash only returns non-revoked rows, so None covers
+                # both "deleted" and "revoked" (incl. logout + revoke-all).
+                cached_row = await uow.tokens.get_by_hash(hash_token(cached_refresh))
+            if cached_row is None:
+                logger.warning(
+                    "token_refresh_idempotency_cached_token_revoked",
+                    user_id=cached_user_id_str,
+                )
+                await state_store.delete(idempotency_key)
+                raise TokenInvalidError("Session expired, please log in again")
             return user, cached_access, cached_refresh
 
         # Step 2: rotation / theft-detection branch. We must persist the
@@ -446,9 +504,9 @@ class AuthService:
                 # cached tokens instead of escalating.
                 retry_cached = await state_store.get(idempotency_key)
                 if retry_cached is not None and isinstance(retry_cached, dict):
-                    retry_user_id_str = retry_cached.get("user_id")
-                    enc_access = retry_cached.get("access_token_enc")
-                    enc_refresh = retry_cached.get("refresh_token_enc")
+                    retry_user_id_str = _cached_str(retry_cached, "user_id")
+                    enc_access = _cached_str(retry_cached, "access_token_enc")
+                    enc_refresh = _cached_str(retry_cached, "refresh_token_enc")
                     if retry_user_id_str and enc_access and enc_refresh:
                         retry_access = decrypt_from_cache(enc_access, self._secret_key)
                         retry_refresh = decrypt_from_cache(enc_refresh, self._secret_key)
@@ -480,6 +538,49 @@ class AuthService:
                         user_id=str(stored_token.user_id),
                     )
                     raise TokenInvalidError("Session ended")
+
+                # Per-user logout tombstone — "log out everywhere" revokes all
+                # tokens but cannot write per-token tombstones (only hashes are
+                # stored). A token revoked at-or-after the user-level logout
+                # was revoked BY that logout, so a stale tab replaying it is a
+                # session-ended case, not theft.
+                user_tombstone_key = f"{LOGOUT_TOMBSTONE_USER_PREFIX}{stored_token.user_id}"
+                try:
+                    user_tombstone = await state_store.get(user_tombstone_key)
+                except Exception:
+                    user_tombstone = None
+                if isinstance(user_tombstone, dict) and stored_token.revoked_at is not None:
+                    logged_out_at: datetime | None = None
+                    raw_logged_out_at = user_tombstone.get("logged_out_at")
+                    if isinstance(raw_logged_out_at, str):
+                        try:
+                            logged_out_at = datetime.fromisoformat(raw_logged_out_at)
+                        except ValueError:
+                            logged_out_at = None
+                    if logged_out_at is not None and stored_token.revoked_at >= logged_out_at:
+                        logger.info(
+                            "refresh_token_used_after_logout_everywhere",
+                            user_id=str(stored_token.user_id),
+                        )
+                        raise TokenInvalidError("Session ended")
+
+                # Concurrency grace window: two in-flight refreshes with the
+                # same token can race — the loser blocks on FOR UPDATE, wakes
+                # after the winner's commit, sees the just-revoked row, and can
+                # re-check the idempotency key BEFORE the winner's post-commit
+                # write lands. A token revoked within the idempotency TTL is a
+                # benign concurrent retry, not theft — reject it without the
+                # revoke-all/deactivate escalation.
+                grace_window = timedelta(seconds=self._config.token_refresh_idempotency_ttl_seconds)
+                if (
+                    stored_token.revoked_at is not None
+                    and datetime.now(UTC) - stored_token.revoked_at <= grace_window
+                ):
+                    logger.info(
+                        "refresh_token_concurrent_retry_within_grace",
+                        user_id=str(stored_token.user_id),
+                    )
+                    raise TokenInvalidError("Token has already been used")
 
                 logger.critical(
                     "refresh_token_reuse_detected",
@@ -598,12 +699,35 @@ class AuthService:
 
         async with self._create_uow() as uow:
             if everywhere:
+                # Capture the logout timestamp BEFORE revoking so every token
+                # revoked by this logout has revoked_at >= logged_out_at —
+                # the comparison refresh_tokens() uses to distinguish
+                # "session ended" from "rotated token replayed" (theft).
+                logged_out_at = datetime.now(UTC)
                 tokens_revoked = await uow.tokens.revoke_all_for_user(user_id)
                 logger.info(
                     "user_logged_out_everywhere",
                     user_id=str(user_id),
                     tokens_revoked=tokens_revoked,
                 )
+
+                # Per-user logout tombstone — token hashes can't be enumerated
+                # back into per-token tombstones, so a stale tab's silent
+                # refresh would otherwise trip reuse detection and deactivate
+                # the account. Best-effort, like the per-token tombstone below.
+                user_tombstone_key = f"{LOGOUT_TOMBSTONE_USER_PREFIX}{user_id}"
+                try:
+                    await state_store.set(
+                        user_tombstone_key,
+                        {"logged_out_at": logged_out_at.isoformat()},
+                        ttl_seconds=self._config.refresh_token_expire_days * 86400,
+                    )
+                except Exception:
+                    logger.warning(
+                        "logout_tombstone_set_failed",
+                        user_id=str(user_id),
+                        exc_info=True,
+                    )
             elif refresh_token:
                 token_hash = hash_token(refresh_token)
                 stored_token = await uow.tokens.get_by_hash(token_hash)
@@ -612,11 +736,13 @@ class AuthService:
                     tokens_revoked = 1
                     logger.info("user_logged_out", user_id=str(user_id))
 
-                    # Clear idempotency cache entry — without this, a stale
-                    # retry would hit the cache and receive the rotated
-                    # tokens despite the logout.
-                    idempotency_key = f"{REFRESH_IDEMPOTENCY_PREFIX}{token_hash}"
-                    await state_store.delete(idempotency_key)
+                    # NOTE: no idempotency-cache delete here. Rotation keys the
+                    # idempotency entry by the PREVIOUS token's hash, which
+                    # cannot be derived from the cookie's (rotated) token —
+                    # deleting f"{REFRESH_IDEMPOTENCY_PREFIX}{token_hash}"
+                    # removed a never-populated key. The refresh idempotency-hit
+                    # path instead verifies the cached token's DB row is still
+                    # live before returning cached tokens.
 
                     # Write a logout tombstone keyed by this token's hash so
                     # ``refresh_tokens()`` can distinguish a logout-revoked
@@ -628,8 +754,7 @@ class AuthService:
                         await state_store.set(
                             tombstone_key,
                             {"reason": "logout"},
-                            ttl_seconds=self._config.refresh_token_expire_days
-                            * 86400,
+                            ttl_seconds=self._config.refresh_token_expire_days * 86400,
                         )
                     except Exception:
                         # Tombstone is best-effort — if the state store is
@@ -697,8 +822,8 @@ class AuthService:
         self,
         user_id: UUID,
         display_name: str | None = None,
-        picture_url: str | None | object = UNSET,
-        metadata: dict | None | object = UNSET,
+        picture_url: str | None | UnsetType = UNSET,
+        metadata: dict | None | UnsetType = UNSET,
     ) -> User:
         """Update user profile (display_name, picture_url, metadata)."""
         if metadata is not UNSET and metadata is not None:
@@ -806,7 +931,7 @@ class AuthService:
         constant padding hash anyway, so the timing profile of "wrong password"
         and "OAuth-only user" is indistinguishable.
         """
-        async with self._create_uow() as uow:
+        async with self._create_uow(auto_commit=False) as uow:
             password_hash = await uow.users.get_password_hash(user_id)
 
             if password_hash is None:

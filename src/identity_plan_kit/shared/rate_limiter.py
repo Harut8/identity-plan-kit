@@ -92,10 +92,13 @@ def create_limiter(
         if key_func is None:
             key_func = _get_client_ip_key
 
+        # Limiter wants list[str | Callable]; list invariance forbids passing
+        # our list[str] directly.
+        limits: list[str | Callable[..., str]] = list(default_limits) if default_limits else []
         _limiter = Limiter(
             key_func=key_func,
             storage_uri=storage_uri,
-            default_limits=default_limits or [],
+            default_limits=limits,
         )
 
         logger.info(

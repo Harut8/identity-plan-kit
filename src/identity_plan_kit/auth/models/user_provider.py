@@ -42,6 +42,7 @@ class UserProviderModel(BaseModel):
     user: Mapped[UserModel] = relationship(
         "UserModel",
         back_populates="providers",
+        lazy="noload",
     )
 
     def __repr__(self) -> str:

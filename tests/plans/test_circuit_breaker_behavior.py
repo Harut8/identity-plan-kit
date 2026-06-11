@@ -26,12 +26,19 @@ class MockTimeoutError(Exception):
     pass
 
 
+class MockResponseError(Exception):
+    """Mock redis.ResponseError."""
+
+    pass
+
+
 @pytest.fixture(autouse=True)
 def mock_redis_module():
     """Mock redis module and its exceptions."""
     redis_module = MagicMock()
     redis_module.ConnectionError = MockConnectionError
     redis_module.TimeoutError = MockTimeoutError
+    redis_module.ResponseError = MockResponseError
     with patch.dict("sys.modules", {"redis.asyncio": redis_module, "redis": redis_module}):
         with patch("identity_plan_kit.plans.cache.plan_cache.REDIS_AVAILABLE", True):
             with patch("identity_plan_kit.plans.cache.plan_cache.redis", redis_module):
@@ -120,7 +127,12 @@ class TestCircuitBreakerThresholds:
 
     @pytest.mark.asyncio
     async def test_mixed_success_and_failure_operations(self, redis_cache, mock_redis_client):
-        """Test circuit breaker with mixed success/failure operations."""
+        """Test circuit breaker with mixed success/failure operations.
+
+        A success while CLOSED resets the failure counter, so only
+        *consecutive* failures open the circuit — intermittent failures
+        accumulated over a long uptime must not spuriously trip it.
+        """
         # 2 failures
         mock_redis_client.get.side_effect = MockConnectionError("Connection failed")
         for i in range(2):
@@ -129,23 +141,47 @@ class TestCircuitBreakerThresholds:
 
         assert redis_cache._circuit_failures == 2
 
-        # 1 success
+        # 1 success resets the failure counter in CLOSED state
         mock_redis_client.get.side_effect = None
         mock_redis_client.get.return_value = b'{"plan": "data"}'
         result = await redis_cache._execute_with_retry("get", mock_redis_client.get, "success_key")
         assert result is not None
+        assert redis_cache._circuit_failures == 0
 
-        # Failures should still be 2 (not reset in CLOSED state - that's a known issue H5)
-        assert redis_cache._circuit_failures == 2
-
-        # 3 more failures should open the circuit (total 5)
+        # 4 more failures do NOT open the circuit (counter restarted at 0)
         mock_redis_client.get.side_effect = MockConnectionError("Connection failed")
-        for i in range(3):
+        for i in range(4):
             result = await redis_cache._execute_with_retry("get", mock_redis_client.get, f"key_{i + 2}")
             assert result is None
 
+        assert redis_cache._circuit_state == CacheCircuitState.CLOSED
+        assert redis_cache._circuit_failures == 4
+
+        # The 5th consecutive failure opens the circuit
+        result = await redis_cache._execute_with_retry("get", mock_redis_client.get, "key_last")
+        assert result is None
         assert redis_cache._circuit_state == CacheCircuitState.OPEN
         assert redis_cache._circuit_failures == 5
+
+    @pytest.mark.asyncio
+    async def test_response_error_is_not_retried_and_degrades_gracefully(
+        self, redis_cache, mock_redis_client
+    ):
+        """ResponseError (e.g. Redis OOM at maxmemory/noeviction) must not
+        propagate: it records one circuit failure and returns None."""
+        mock_redis_client.get.side_effect = MockResponseError(
+            "OOM command not allowed when used memory > 'maxmemory'"
+        )
+
+        result = await redis_cache._execute_with_retry("get", mock_redis_client.get, "key")
+
+        # Graceful degradation: cache miss, no exception
+        assert result is None
+        # Non-retryable: only one attempt
+        assert mock_redis_client.get.call_count == 1
+        # Counts as one circuit failure
+        assert redis_cache._circuit_failures == 1
+        assert redis_cache._circuit_state == CacheCircuitState.CLOSED
 
     @pytest.mark.asyncio
     async def test_operation_with_partial_success(self, redis_cache, mock_redis_client):

@@ -38,7 +38,7 @@ from identity_plan_kit.plans.repositories.usage_repo import (
     UsageRepository,
 )
 from identity_plan_kit.plans.services.plan_service import PlanService
-from identity_plan_kit.shared.exceptions import BaseError
+from identity_plan_kit.shared.exceptions import BaseError, ValidationError
 from identity_plan_kit.shared.models import BaseModel, TimestampMixin
 from identity_plan_kit.shared.repository import BaseRepository
 
@@ -236,17 +236,17 @@ class TestNegativeAmountQuotaBypass:
 
     async def test_record_usage_rejects_zero(self) -> None:
         repo = UsageRepository(AsyncMock())
-        with pytest.raises(ValueError, match="positive integer"):
+        with pytest.raises(ValidationError, match="positive integer"):
             await repo.record_usage(uuid4(), uuid4(), amount=0, period=PeriodType.DAILY)
 
     async def test_record_usage_rejects_negative(self) -> None:
         repo = UsageRepository(AsyncMock())
-        with pytest.raises(ValueError, match="positive integer"):
+        with pytest.raises(ValidationError, match="positive integer"):
             await repo.record_usage(uuid4(), uuid4(), amount=-5, period=PeriodType.DAILY)
 
     async def test_atomic_check_and_consume_rejects_zero(self) -> None:
         repo = UsageRepository(AsyncMock())
-        with pytest.raises(ValueError, match="positive"):
+        with pytest.raises(ValidationError, match="positive"):
             await repo.atomic_check_and_consume(
                 user_plan_id=uuid4(),
                 feature_id=uuid4(),
@@ -260,7 +260,7 @@ class TestNegativeAmountQuotaBypass:
     ) -> None:
         """Even with limit=-1 (unlimited) negative amount must not decrement."""
         repo = UsageRepository(AsyncMock())
-        with pytest.raises(ValueError, match="positive"):
+        with pytest.raises(ValidationError, match="positive"):
             await repo.atomic_check_and_consume(
                 user_plan_id=uuid4(),
                 feature_id=uuid4(),
@@ -273,7 +273,7 @@ class TestNegativeAmountQuotaBypass:
         self,
     ) -> None:
         repo = UsageRepository(AsyncMock())
-        with pytest.raises(ValueError, match="positive"):
+        with pytest.raises(ValidationError, match="positive"):
             await repo.atomic_check_and_consume(
                 user_plan_id=uuid4(),
                 feature_id=uuid4(),
@@ -287,7 +287,7 @@ class TestNegativeAmountQuotaBypass:
         mock_config: Any,
     ) -> None:
         service = PlanService(mock_config, MagicMock())
-        with pytest.raises(ValueError, match="positive integer"):
+        with pytest.raises(ValidationError, match="positive integer"):
             await service.check_and_consume_quota(
                 user_id=uuid4(),
                 feature_code="api_calls",
@@ -299,7 +299,7 @@ class TestNegativeAmountQuotaBypass:
         mock_config: Any,
     ) -> None:
         service = PlanService(mock_config, MagicMock())
-        with pytest.raises(ValueError, match="positive integer"):
+        with pytest.raises(ValidationError, match="positive integer"):
             await service.check_and_consume_quota(
                 user_id=uuid4(),
                 feature_code="api_calls",

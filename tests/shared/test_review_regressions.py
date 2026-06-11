@@ -527,14 +527,16 @@ class TestConfigDrivenRuntimeValues:
 
 
 class TestCleanupSchedulerRestartLockSafety:
-    """``_attempt_restart`` previously called ``asyncio.create_task`` while
-    holding the threading.Lock. The done-callback for that very task tries
-    to reacquire the same lock — if start/stop were ever invoked from a
-    different thread, the event loop would block on lock contention."""
+    """``start`` (and previously ``_attempt_restart``, since removed — the
+    run loop now handles consecutive failures itself) must not call
+    ``asyncio.create_task`` while holding the threading.Lock. The
+    done-callback for that very task tries to reacquire the same lock — if
+    start/stop were ever invoked from a different thread, the event loop
+    would block on lock contention."""
 
     @pytest.mark.asyncio
-    async def test_attempt_restart_creates_task_outside_lock(self):
-        """The restart path must not hold ``self._lock`` while calling
+    async def test_start_creates_task_outside_lock(self):
+        """``start`` must not hold ``self._lock`` while calling
         asyncio.create_task. We assert this structurally by patching
         ``create_task`` and verifying the lock is releasable while the
         patched function runs."""
@@ -553,7 +555,6 @@ class TestCleanupSchedulerRestartLockSafety:
                 max_consecutive_failures=10,
             ),
         )
-        scheduler._running = True
 
         observed_lock_state: list[bool] = []
         real_create_task = asyncio.create_task
@@ -568,7 +569,7 @@ class TestCleanupSchedulerRestartLockSafety:
             return real_create_task(coro, *args, **kwargs)
 
         with patch("asyncio.create_task", side_effect=fake_create_task):
-            scheduler._attempt_restart()
+            scheduler.start()
             # Drain any task that may have been scheduled
             await asyncio.sleep(0)
 

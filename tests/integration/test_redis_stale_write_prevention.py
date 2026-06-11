@@ -3,6 +3,9 @@
 This test suite verifies that RedisPlanCache properly prevents stale writes
 using Lua scripts and invalidation timestamps (C1 fix).
 
+Timestamps use wall-clock time.time() to match the Redis backend's clock
+source (cross-process safe), not time.monotonic().
+
 Requires Redis to be available (uses testcontainers).
 """
 
@@ -69,7 +72,7 @@ class TestRedisStaleWritePrevention:
     async def test_stale_write_rejected_after_key_invalidation(self, redis_cache, sample_plan):
         """Test that stale writes are rejected after key-specific invalidation."""
         # Get timestamp before invalidation
-        old_ts = time.monotonic()
+        old_ts = time.time()
 
         # Invalidate the plan
         await redis_cache.invalidate("test")
@@ -92,7 +95,7 @@ class TestRedisStaleWritePrevention:
         await redis_cache.invalidate("test")
 
         # Get fresh timestamp AFTER invalidation
-        fresh_ts = time.monotonic()
+        fresh_ts = time.time()
 
         # Wait to ensure timestamp is definitely after invalidation
         await asyncio.sleep(0.01)
@@ -109,7 +112,7 @@ class TestRedisStaleWritePrevention:
     async def test_stale_write_rejected_after_global_invalidation(self, redis_cache, sample_plan):
         """Test that stale writes are rejected after invalidate_all()."""
         # Get timestamp before global invalidation
-        old_ts = time.monotonic()
+        old_ts = time.time()
 
         # Global invalidation
         await redis_cache.invalidate_all()
@@ -132,7 +135,7 @@ class TestRedisStaleWritePrevention:
         await redis_cache.invalidate_all()
 
         # Get fresh timestamp AFTER global invalidation
-        fresh_ts = time.monotonic()
+        fresh_ts = time.time()
 
         # Wait to ensure timestamp is after
         await asyncio.sleep(0.01)
@@ -149,21 +152,21 @@ class TestRedisStaleWritePrevention:
     async def test_key_specific_vs_global_invalidation_precedence(self, redis_cache, sample_plan):
         """Test that both key-specific and global invalidation are checked."""
         # Get old timestamp
-        old_ts = time.monotonic()
+        old_ts = time.time()
 
         # Key-specific invalidation
         await redis_cache.invalidate("test")
         await asyncio.sleep(0.01)
 
         # Get mid timestamp (after key invalidation, before global)
-        mid_ts = time.monotonic()
+        mid_ts = time.time()
 
         # Global invalidation
         await redis_cache.invalidate_all()
         await asyncio.sleep(0.01)
 
         # Get fresh timestamp (after both)
-        fresh_ts = time.monotonic()
+        fresh_ts = time.time()
 
         # Old timestamp should be rejected
         result = await redis_cache.set("test", sample_plan, fetched_at=old_ts)
@@ -182,7 +185,7 @@ class TestRedisStaleWritePrevention:
         """Test concurrent invalidation and set operations."""
         async def writer(code: str, delay: float):
             await asyncio.sleep(delay)
-            ts = time.monotonic()
+            ts = time.time()
             await redis_cache.set(code, sample_plan, fetched_at=ts)
 
         async def invalidator(code: str, delay: float):
@@ -235,7 +238,7 @@ class TestRedisStaleWritePrevention:
         plan_b = Plan(id=uuid4(), code="plan_b", name="Plan B")
 
         # Cache both plans
-        ts = time.monotonic()
+        ts = time.time()
         await redis_cache.set("plan_a", plan_a, fetched_at=ts)
         await redis_cache.set("plan_b", plan_b, fetched_at=ts)
 
@@ -243,7 +246,7 @@ class TestRedisStaleWritePrevention:
         await redis_cache.invalidate("plan_a")
 
         # Get fresh timestamp
-        fresh_ts = time.monotonic()
+        fresh_ts = time.time()
         await asyncio.sleep(0.01)
 
         # Stale write to plan_a should be rejected
@@ -285,7 +288,7 @@ class TestRedisLuaScriptEdgeCases:
     async def test_lua_script_with_very_large_timestamp(self, redis_cache, sample_plan):
         """Test Lua script handles future timestamps gracefully."""
         # Use timestamp far in the future
-        future_ts = time.monotonic() + 1000000
+        future_ts = time.time() + 1000000
 
         result = await redis_cache.set("test", sample_plan, fetched_at=future_ts)
         assert result is True  # Should succeed (newer than any invalidation)
@@ -319,7 +322,7 @@ class TestBackwardsCompatibility:
     @pytest.mark.asyncio
     async def test_mixed_timestamped_and_non_timestamped_writes(self, redis_cache, sample_plan):
         """Test that timestamped and non-timestamped writes can coexist."""
-        ts = time.monotonic()
+        ts = time.time()
 
         # Write with timestamp
         result1 = await redis_cache.set("test1", sample_plan, fetched_at=ts)

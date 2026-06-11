@@ -246,17 +246,17 @@ from identity_plan_kit.shared.models import (
 __all__ = [
     # Base classes for models
     "Base",
-    "BaseModel",
     "BaseIntModel",
+    "BaseModel",
+    "IntPrimaryKeyMixin",
     # Mixins
     "TimestampMixin",
     "UUIDPrimaryKeyMixin",
-    "IntPrimaryKeyMixin",
+    "configure_alembic_for_ipk",
+    "get_alembic_ini_path",
+    "get_alembic_migrations_dir",
+    "get_ipk_metadata",
     # Functions
     "get_package_dir",
-    "get_alembic_migrations_dir",
-    "get_alembic_ini_path",
     "import_all_models",
-    "get_ipk_metadata",
-    "configure_alembic_for_ipk",
 ]

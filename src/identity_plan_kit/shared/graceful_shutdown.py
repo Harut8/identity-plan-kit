@@ -48,6 +48,20 @@ class ShutdownState:
         async with self._lock:
             self.active_requests = max(0, self.active_requests - 1)
 
+    async def reset(self) -> None:
+        """
+        Reset to NORMAL mode for a new lifecycle in the same process.
+
+        shutdown() leaves the (process-global) state in DRAINING mode; without
+        a reset, a second startup() in the same process (e.g. sequential
+        TestClient blocks) would serve 503 on every request.
+        """
+        async with self._lock:
+            self.mode = ServiceMode.NORMAL
+            self.shutdown_started_at = None
+            self.degradation_reason = None
+            logger.debug("shutdown_state_reset")
+
     async def start_draining(self) -> None:
         """Enter draining mode for graceful shutdown."""
         async with self._lock:
@@ -238,13 +252,15 @@ async def graceful_shutdown_context(
 
         # Run cleanup callbacks
         for callback in cleanup_callbacks:
+            # Callables are not guaranteed to expose __name__ (e.g. partials).
+            callback_name = getattr(callback, "__name__", repr(callback))
             try:
-                logger.debug("running_cleanup_callback", callback=callback.__name__)
+                logger.debug("running_cleanup_callback", callback=callback_name)
                 await callback()
             except Exception as e:
                 logger.exception(
                     "cleanup_callback_error",
-                    callback=callback.__name__,
+                    callback=callback_name,
                     error=str(e),
                 )
 

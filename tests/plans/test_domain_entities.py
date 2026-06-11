@@ -7,7 +7,7 @@ Tests cover:
 - Feature entity validation
 """
 
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from uuid import UUID
 
 import pytest
@@ -21,6 +21,11 @@ from identity_plan_kit.plans.domain.entities import (
     UserPlan,
 )
 
+
+def _utc_today() -> date:
+    """Match the entities' clock (datetime.now(UTC).date()) so date-boundary
+    assertions don't flake between local midnight and UTC midnight."""
+    return datetime.now(UTC).date()
 
 class TestPlanEntity:
     """Test suite for Plan domain entity."""
@@ -178,8 +183,8 @@ class TestUserPlanEntity:
             user_id=UUID("12345678-1234-1234-1234-123456789012"),
             plan_id=1,
             plan_code="free",
-            started_at=date.today(),
-            ends_at=date.today() + timedelta(days=30),
+            started_at=_utc_today(),
+            ends_at=_utc_today() + timedelta(days=30),
         )
 
         assert user_plan.plan_code == "free"
@@ -191,8 +196,8 @@ class TestUserPlanEntity:
             user_id=UUID("12345678-1234-1234-1234-123456789012"),
             plan_id=1,
             plan_code="free",
-            started_at=date.today() - timedelta(days=10),
-            ends_at=date.today() + timedelta(days=20),
+            started_at=_utc_today() - timedelta(days=10),
+            ends_at=_utc_today() + timedelta(days=20),
         )
 
         assert user_plan.is_active is True
@@ -204,8 +209,8 @@ class TestUserPlanEntity:
             user_id=UUID("12345678-1234-1234-1234-123456789012"),
             plan_id=1,
             plan_code="free",
-            started_at=date.today() + timedelta(days=10),
-            ends_at=date.today() + timedelta(days=40),
+            started_at=_utc_today() + timedelta(days=10),
+            ends_at=_utc_today() + timedelta(days=40),
         )
 
         assert user_plan.is_active is False
@@ -217,8 +222,8 @@ class TestUserPlanEntity:
             user_id=UUID("12345678-1234-1234-1234-123456789012"),
             plan_id=1,
             plan_code="free",
-            started_at=date.today() - timedelta(days=60),
-            ends_at=date.today() - timedelta(days=30),
+            started_at=_utc_today() - timedelta(days=60),
+            ends_at=_utc_today() - timedelta(days=30),
         )
 
         assert user_plan.is_active is False
@@ -230,8 +235,8 @@ class TestUserPlanEntity:
             user_id=UUID("12345678-1234-1234-1234-123456789012"),
             plan_id=1,
             plan_code="free",
-            started_at=date.today() - timedelta(days=60),
-            ends_at=date.today() - timedelta(days=1),
+            started_at=_utc_today() - timedelta(days=60),
+            ends_at=_utc_today() - timedelta(days=1),
         )
 
         assert user_plan.is_expired is True
@@ -243,8 +248,8 @@ class TestUserPlanEntity:
             user_id=UUID("12345678-1234-1234-1234-123456789012"),
             plan_id=1,
             plan_code="free",
-            started_at=date.today() - timedelta(days=10),
-            ends_at=date.today() + timedelta(days=20),
+            started_at=_utc_today() - timedelta(days=10),
+            ends_at=_utc_today() + timedelta(days=20),
         )
 
         assert user_plan.is_expired is False
@@ -256,8 +261,8 @@ class TestUserPlanEntity:
             user_id=UUID("12345678-1234-1234-1234-123456789012"),
             plan_id=1,
             plan_code="free",
-            started_at=date.today(),
-            ends_at=date.today() + timedelta(days=30),
+            started_at=_utc_today(),
+            ends_at=_utc_today() + timedelta(days=30),
             custom_limits={"api_calls": 500},
         )
 
@@ -270,8 +275,8 @@ class TestUserPlanEntity:
             user_id=UUID("12345678-1234-1234-1234-123456789012"),
             plan_id=1,
             plan_code="free",
-            started_at=date.today(),
-            ends_at=date.today() + timedelta(days=30),
+            started_at=_utc_today(),
+            ends_at=_utc_today() + timedelta(days=30),
             custom_limits={},
         )
 
@@ -309,8 +314,8 @@ class TestFeatureUsageEntity:
             feature_id=1,
             feature_code="api_calls",
             usage=42,
-            start_period=date.today(),
-            end_period=date.today(),
+            start_period=_utc_today(),
+            end_period=_utc_today(),
         )
 
         assert usage.usage == 42
@@ -324,8 +329,8 @@ class TestFeatureUsageEntity:
             feature_id=1,
             feature_code="api_calls",
             usage=42,
-            start_period=date.today(),
-            end_period=date.today(),
+            start_period=_utc_today(),
+            end_period=_utc_today(),
         )
 
         assert usage.is_current_period is True
@@ -338,8 +343,8 @@ class TestFeatureUsageEntity:
             feature_id=1,
             feature_code="api_calls",
             usage=42,
-            start_period=date.today() - timedelta(days=30),
-            end_period=date.today() - timedelta(days=1),
+            start_period=_utc_today() - timedelta(days=30),
+            end_period=_utc_today() - timedelta(days=1),
         )
 
         assert usage.is_current_period is False
@@ -352,8 +357,8 @@ class TestFeatureUsageEntity:
             feature_id=1,
             feature_code="api_calls",
             usage=0,
-            start_period=date.today() + timedelta(days=1),
-            end_period=date.today() + timedelta(days=30),
+            start_period=_utc_today() + timedelta(days=1),
+            end_period=_utc_today() + timedelta(days=30),
         )
 
         assert usage.is_current_period is False

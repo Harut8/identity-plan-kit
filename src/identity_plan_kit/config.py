@@ -34,9 +34,12 @@ This module provides flexible configuration options:
 
 from __future__ import annotations
 
+import contextlib
+import json
 import os
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Literal
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal, get_args, get_origin
 
 from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -53,6 +56,20 @@ class Environment(str, Enum):
     DEVELOPMENT = "development"
     STAGING = "staging"
     PRODUCTION = "production"
+
+
+def _is_collection_annotation(annotation: object) -> bool:
+    """
+    Check whether a field annotation is (or contains) a collection type.
+
+    Handles plain collections (``list[str]``, ``dict[str, int]``) as well as
+    optional/union forms (``list[str] | None``).
+    """
+    origin = get_origin(annotation)
+    if origin in (list, dict, set, tuple, frozenset):
+        return True
+    # Unwrap Union/Optional (and other parametrized) annotations.
+    return any(_is_collection_annotation(arg) for arg in get_args(annotation))
 
 
 def _create_settings_class(env_prefix: str) -> type[BaseSettings]:
@@ -635,11 +652,11 @@ class IdentityPlanKitConfig(BaseSettings):
         # try to load from the env file with the custom prefix
         if env_file:
             try:
-                from dotenv import dotenv_values  # noqa: PLC0415
+                from dotenv import dotenv_values
 
                 env_files = (env_file,) if isinstance(env_file, str) else env_file
                 for ef in env_files:
-                    if os.path.exists(ef):
+                    if Path(ef).exists():
                         env_values = dotenv_values(ef)
                         for field_name in field_names:
                             if field_name not in kwargs:
@@ -648,6 +665,19 @@ class IdentityPlanKitConfig(BaseSettings):
                                     kwargs[field_name] = env_values[env_var]
             except ImportError:
                 pass  # dotenv not installed, skip file loading
+
+        # pydantic-settings JSON-decodes env strings for collection-typed
+        # fields (e.g. IPK_OAUTH_ALLOWED_REDIRECT_URLS='["https://x"]'), but
+        # plain model validation does not. Mirror that behavior here so a
+        # custom prefix behaves identically to the default IPK_ prefix.
+        for field_name, raw_value in list(kwargs.items()):
+            if isinstance(raw_value, str) and _is_collection_annotation(
+                cls.model_fields[field_name].annotation
+            ):
+                # On invalid JSON, keep the raw string so pydantic raises
+                # its normal validation error for the field.
+                with contextlib.suppress(json.JSONDecodeError):
+                    kwargs[field_name] = json.loads(raw_value)
 
         return cls(**kwargs)
 
@@ -696,23 +726,20 @@ class IdentityPlanKitConfig(BaseSettings):
         mapping = mapping or {}
         kwargs: dict[str, Any] = {}
 
-        for field_name, field_info in cls.model_fields.items():
+        for field_name in cls.model_fields:
             value = None
 
             # First try the mapping
             if field_name in mapping:
                 path = mapping[field_name]
-                try:
+                # Path not found, will use default or fail on required
+                with contextlib.suppress(AttributeError, KeyError):
                     value = _get_nested_attr(settings, path)
-                except (AttributeError, KeyError):
-                    pass  # Path not found, will use default or fail on required
 
             # If no mapping or mapping failed, try direct attribute access
             if value is None and field_name not in mapping:
-                try:
+                with contextlib.suppress(Exception):
                     value = getattr(settings, field_name, None)
-                except Exception:
-                    pass
 
             # Handle SecretStr - extract value if it's already a SecretStr
             if value is not None:

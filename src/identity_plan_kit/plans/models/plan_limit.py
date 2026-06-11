@@ -46,14 +46,16 @@ class PlanLimitModel(BaseModel):
         # 'daily' or 'monthly', NULL means no reset
     )
 
-    # Relationships
+    # Relationships (lazy="noload" per database-patterns.md — always use
+    # explicit selectinload() in queries)
     plan: Mapped[PlanModel] = relationship(
         "PlanModel",
         back_populates="limits",
+        lazy="noload",
     )
     feature: Mapped[FeatureModel] = relationship(
         "FeatureModel",
-        lazy="selectin",
+        lazy="noload",
     )
 
     def __repr__(self) -> str:

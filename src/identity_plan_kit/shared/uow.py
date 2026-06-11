@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import contextlib
 from abc import ABC, abstractmethod
 from types import TracebackType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Self
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from identity_plan_kit.shared.logging import get_logger
 
 if TYPE_CHECKING:
-    from identity_plan_kit.registry import ExtensionConfig
+    from identity_plan_kit.registry import (
+        EntityRegistry,
+        ExtensionConfig,
+        ModelRegistry,
+    )
 
 logger = get_logger(__name__)
 
@@ -32,7 +37,7 @@ class AbstractUnitOfWork(ABC):
     """
 
     @abstractmethod
-    async def __aenter__(self) -> AbstractUnitOfWork:
+    async def __aenter__(self) -> Self:
         """Enter the async context and start a transaction."""
         raise NotImplementedError
 
@@ -113,7 +118,7 @@ class BaseUnitOfWork(AbstractUnitOfWork):
         """Get the extension configuration."""
         return self._extension_config
 
-    def _get_model_registry(self):
+    def _get_model_registry(self) -> ModelRegistry:
         """Get the model registry from extension config or create default."""
         if self._extension_config:
             return self._extension_config.models
@@ -122,7 +127,7 @@ class BaseUnitOfWork(AbstractUnitOfWork):
 
         return ModelRegistry()
 
-    def _get_entity_registry(self):
+    def _get_entity_registry(self) -> EntityRegistry:
         """Get the entity registry from extension config or create default."""
         if self._extension_config:
             return self._extension_config.entities
@@ -131,7 +136,7 @@ class BaseUnitOfWork(AbstractUnitOfWork):
 
         return EntityRegistry()
 
-    async def __aenter__(self) -> BaseUnitOfWork:
+    async def __aenter__(self) -> Self:
         """Start a new session/transaction or use external session."""
         if self._session is None:
             self._session = self._session_factory()
@@ -147,19 +152,31 @@ class BaseUnitOfWork(AbstractUnitOfWork):
     ) -> None:
         """Commit on success, rollback on exception (only if we own the session)."""
         if self._owns_session and self._session is not None:
-            if exc_type is not None:
-                await self.rollback()
-                logger.debug("uow_rollback", exception=str(exc_val))
-            elif self._auto_commit:
-                await self.commit()
-                logger.debug("uow_commit")
-            else:
-                # Read-only UoW: rollback to release locks without persisting state.
-                await self.rollback()
-                logger.debug("uow_rollback_readonly")
-
-            await self._session.close()
-            self._session = None
+            try:
+                if exc_type is not None:
+                    await self.rollback()
+                    logger.debug("uow_rollback", exception=str(exc_val))
+                elif self._auto_commit:
+                    try:
+                        await self.commit()
+                    except BaseException:
+                        # Best-effort rollback so the connection is returned
+                        # to the pool in a clean state before close().
+                        with contextlib.suppress(Exception):
+                            await self.rollback()
+                        raise
+                    logger.debug("uow_commit")
+                else:
+                    # Read-only UoW: rollback to release locks without persisting state.
+                    await self.rollback()
+                    logger.debug("uow_rollback_readonly")
+            finally:
+                # Always close the session and clear the reference, even when
+                # commit()/rollback() raises — otherwise the pool slot leaks.
+                try:
+                    await self._session.close()
+                finally:
+                    self._session = None
         else:
             # External session - don't commit/rollback/close
             # Just log that we're exiting

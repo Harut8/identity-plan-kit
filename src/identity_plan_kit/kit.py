@@ -11,11 +11,15 @@ from identity_plan_kit.auth.cache.auth_cache import AuthCache
 from identity_plan_kit.auth.handlers.oauth_routes import create_auth_router
 from identity_plan_kit.auth.services.auth_service import AuthService
 from identity_plan_kit.config import IdentityPlanKitConfig
+from identity_plan_kit.exception_handlers import register_exception_handlers
+from identity_plan_kit.plans.cache.plan_cache import PlanCache
+from identity_plan_kit.plans.cache.user_plan_cache import UserPlanCache
 from identity_plan_kit.plans.handlers.plan_routes import create_plans_router
 from identity_plan_kit.plans.services.plan_service import (
     AuthorizationCallback,
     PlanService,
 )
+from identity_plan_kit.rbac.cache.permission_cache import PermissionCache
 from identity_plan_kit.rbac.services.rbac_service import RBACService
 from identity_plan_kit.shared.database import DatabaseManager
 from identity_plan_kit.shared.error_formatter import (
@@ -23,7 +27,6 @@ from identity_plan_kit.shared.error_formatter import (
     ErrorFormatter,
     RFC7807ErrorFormatter,
 )
-from identity_plan_kit.exception_handlers import register_exception_handlers
 from identity_plan_kit.shared.graceful_shutdown import (
     GracefulShutdownMiddleware,
     get_shutdown_state,
@@ -186,14 +189,12 @@ class IdentityPlanKit:
         self._db_manager: DatabaseManager | None = None if session_factory else DatabaseManager()
         self._session_factory: async_sessionmaker[AsyncSession] | None = session_factory
 
-        self._auth_cache: AuthCache | None = None
         self._auth_service: AuthService | None = None
         self._rbac_service: RBACService | None = None
         self._plan_service: PlanService | None = None
         self._auth_router: APIRouter | None = None
         self._plans_router: APIRouter | None = None
         self._health_checker: HealthChecker | None = None
-        self._metrics_manager: MetricsManager | None = None
 
         # Configure logging based on environment (config.log_level overrides default)
         log_level = config.log_level or ("DEBUG" if config.is_development else "INFO")
@@ -201,6 +202,62 @@ class IdentityPlanKit:
             environment=config.environment,
             log_level=log_level,
         )
+
+        # CONSTRUCT-at-init, CONNECT-at-startup:
+        # Everything consumed at setup() time (router build, middleware/route
+        # registration) must exist BEFORE setup() runs, so it is constructed
+        # here. None of these constructions perform I/O — network connections
+        # happen in startup() (cache connect(), lazy Redis storage, etc.).
+
+        # Rate limiter: router factories bind the limiter instance at
+        # decoration time, so it must be initialized with the configured
+        # storage before any router is built. slowapi Limiter construction
+        # does no I/O — the Redis storage backend connects lazily on use.
+        init_rate_limiter(
+            storage_uri=config.redis_url,
+            trust_proxy=config.trust_proxy_headers,
+        )
+
+        # Caches: constructed eagerly so the same instances can be injected
+        # into the services at startup AND exposed as public properties
+        # (e.g. for setup_admin cache-invalidation wiring).
+        self._auth_cache: AuthCache | None = (
+            AuthCache(
+                ttl_seconds=config.auth_cache_ttl_seconds,
+                redis_url=config.redis_url,
+                require_redis=config.require_redis or False,
+            )
+            if config.auth_cache_ttl_seconds > 0
+            else None
+        )
+        self._permission_cache = PermissionCache(
+            ttl_seconds=config.permission_cache_ttl_seconds,
+            redis_url=config.redis_url,
+            require_redis=config.require_redis or False,
+        )
+        self._plan_cache = PlanCache(
+            ttl_seconds=config.plan_cache_ttl_seconds,
+            redis_url=config.redis_url,
+            require_redis=config.require_redis or False,
+        )
+        self._user_plan_cache = UserPlanCache(
+            ttl_seconds=config.plan_cache_ttl_seconds,
+            redis_url=config.redis_url,
+            require_redis=config.require_redis or False,
+        )
+
+        # Metrics: setup() registers MetricsMiddleware and the /metrics
+        # router, so the manager must exist before setup() runs.
+        self._metrics_manager: MetricsManager | None = None
+        if config.enable_metrics:
+            if is_prometheus_available():
+                self._metrics_manager = init_metrics_manager()
+                logger.info("metrics_enabled", path=config.metrics_path)
+            else:
+                logger.warning(
+                    "metrics_requested_but_unavailable",
+                    message="Install with: pip install identity-plan-kit[metrics]",
+                )
 
         logger.info(
             "identity_plan_kit_initialized",
@@ -260,6 +317,51 @@ class IdentityPlanKit:
         return self._health_checker
 
     @property
+    def auth_cache(self) -> AuthCache | None:
+        """
+        Get the auth cache instance (None when auth caching is disabled,
+        i.e. ``auth_cache_ttl_seconds <= 0``).
+
+        Constructed at kit init and connected during startup(). Pass to
+        ``setup_admin(auth_cache=...)`` so admin user edits invalidate
+        cached auth state.
+        """
+        return self._auth_cache
+
+    @property
+    def permission_cache(self) -> PermissionCache:
+        """
+        Get the RBAC permission cache instance.
+
+        Constructed at kit init and connected during startup(). Pass to
+        ``setup_admin(permission_cache=...)`` so admin role/permission
+        edits invalidate cached permissions.
+        """
+        return self._permission_cache
+
+    @property
+    def plan_cache(self) -> PlanCache:
+        """
+        Get the plan definition cache instance.
+
+        Constructed at kit init and connected during startup(). Pass to
+        ``setup_admin(plan_cache=...)`` so admin plan/feature/limit edits
+        invalidate cached plan definitions.
+        """
+        return self._plan_cache
+
+    @property
+    def user_plan_cache(self) -> UserPlanCache:
+        """
+        Get the user plan cache instance.
+
+        Constructed at kit init and connected during startup(). Pass to
+        ``setup_admin(user_plan_cache=...)`` so admin subscription edits
+        invalidate cached user plans.
+        """
+        return self._user_plan_cache
+
+    @property
     def metrics_manager(self) -> MetricsManager | None:
         """Get metrics manager (None if metrics disabled)."""
         return self._metrics_manager
@@ -314,6 +416,11 @@ class IdentityPlanKit:
         """
         logger.info("identity_plan_kit_starting")
 
+        # Reset the process-global shutdown state: a previous lifespan cycle
+        # in the same process (e.g. sequential TestClient blocks) left it
+        # DRAINING, which would 503 every request served by this cycle.
+        await get_shutdown_state().reset()
+
         # Initialize database or use external session factory
         if self._external_session_factory:
             # Using external session factory - no DB management needed
@@ -348,20 +455,12 @@ class IdentityPlanKit:
                 "Set IPK_REDIS_URL for multi-instance deployments.",
             )
 
-        # Initialize rate limiter
-        # Uses Redis if configured, otherwise in-memory
-        init_rate_limiter(
-            storage_uri=self._config.redis_url,
-            trust_proxy=self._config.trust_proxy_headers,
-        )
+        # NOTE: The rate limiter is initialized in __init__ (before routers
+        # are built) so the @rate_limiter.limit decorators bind the instance
+        # backed by the configured storage, not a default in-memory one.
 
-        # Initialize auth cache (Redis if available, otherwise in-memory)
-        if self._config.auth_cache_ttl_seconds > 0:
-            self._auth_cache = AuthCache(
-                ttl_seconds=self._config.auth_cache_ttl_seconds,
-                redis_url=self._config.redis_url,
-                require_redis=self._config.require_redis or False,
-            )
+        # Connect auth cache backend (constructed in __init__)
+        if self._auth_cache is not None:
             await self._auth_cache.connect()
             logger.info(
                 "auth_cache_initialized",
@@ -386,7 +485,11 @@ class IdentityPlanKit:
             auth_cache=self._auth_cache,
             extension_config=extension_config,
         )
-        self._rbac_service = RBACService(self._config, self._session_factory)
+        self._rbac_service = RBACService(
+            self._config,
+            self._session_factory,
+            permission_cache=self._permission_cache,
+        )
         self._plan_service = PlanService(
             self._config,
             self._session_factory,
@@ -394,6 +497,8 @@ class IdentityPlanKit:
             require_redis=self._config.require_redis or False,
             state_store_manager=get_state_store_manager(),
             authorization_callback=self._authorization_callback,
+            plan_cache=self._plan_cache,
+            user_plan_cache=self._user_plan_cache,
         )
 
         # Connect service backends (Redis cache, etc.)
@@ -405,46 +510,44 @@ class IdentityPlanKit:
         if self._config.seed_required_defaults:
             await self._seed_required_defaults()
 
-        # Initialize health checker with component checks
-        self._health_checker = init_health_checker(version=__version__)
+        # Register component checks on the SAME health checker instance whose
+        # router setup() mounted. Re-initializing here would register checks
+        # on an orphaned instance (mounted routes would keep reporting "ready"
+        # with zero checks) and drop the configured check timeout.
+        # register_check() overwrites by name, so re-running startup() in the
+        # same process is idempotent.
+        health_checker = self.health_checker
 
         # Only register DB health check if we manage the database
         if self._db_manager is not None:
-            self._health_checker.register_check(
+            health_checker.register_check(
                 "database",
                 self._db_manager.check_health,
                 critical=True,
             )
 
         # Redis is critical only in multi-instance mode (when require_redis=True)
-        self._health_checker.register_check(
+        health_checker.register_check(
             "state_store",
             check_state_store_health,
             critical=self._config.require_redis or False,
         )
-
-        # Initialize metrics if enabled
-        if self._config.enable_metrics:
-            if is_prometheus_available():
-                self._metrics_manager = init_metrics_manager()
-                logger.info("metrics_enabled", path=self._config.metrics_path)
-            else:
-                logger.warning(
-                    "metrics_requested_but_unavailable",
-                    message="Install with: pip install identity-plan-kit[metrics]",
-                )
 
         logger.info("identity_plan_kit_started")
 
     async def _seed_required_defaults(self) -> None:
         """Insert the minimum role/plan rows required for registration.
 
-        Uses ``ON CONFLICT (code) DO NOTHING`` so it is safe to invoke on
-        every startup and against databases that already contain seed data
-        (whether from a prior boot, an Alembic migration, or manual setup).
+        Writes go through the repositories inside Unit-of-Work blocks
+        (architecture rule: all DB writes MUST use UoW). The repository
+        seeding methods use ``ON CONFLICT (code) DO NOTHING`` so this is safe
+        to invoke on every startup and against databases that already contain
+        seed data (whether from a prior boot, an Alembic migration, or manual
+        setup).
         """
-        from sqlalchemy import text  # noqa: PLC0415
-        from uuid_utils import uuid7  # noqa: PLC0415
+        # Import here to avoid circular imports at module level
+        from identity_plan_kit.plans.uow import PlansUnitOfWork
+        from identity_plan_kit.rbac.uow import RBACUnitOfWork
 
         if self._session_factory is None:
             return
@@ -462,32 +565,13 @@ class IdentityPlanKit:
             plan_code: f"{plan_code.replace('_', ' ').title()} Plan",
         }
 
-        async with self._session_factory() as session:
-            # RoleModel uses UUIDPrimaryKeyMixin only (no TimestampMixin) — the
-            # roles table has no created_at/updated_at columns.
+        async with RBACUnitOfWork(self._session_factory) as uow:
             for code, name in roles_to_seed.items():
-                await session.execute(
-                    text(
-                        "INSERT INTO roles (id, code, name) "
-                        "VALUES (:id, :code, :name) "
-                        "ON CONFLICT (code) DO NOTHING"
-                    ),
-                    {"id": str(uuid7()), "code": code, "name": name},
-                )
-            # PlanModel inherits TimestampMixin via BaseModel. The Python-side
-            # ``default=lambda: datetime.now(UTC)`` only fires through the ORM,
-            # so raw INSERT must populate the timestamps explicitly — otherwise
-            # NOT-NULL fails on schemas without a DB-level ``server_default``.
+                await uow.rbac.ensure_role_exists(code=code, name=name)
+
+        async with PlansUnitOfWork(self._session_factory) as uow:
             for code, name in plans_to_seed.items():
-                await session.execute(
-                    text(
-                        "INSERT INTO plans (id, code, name, created_at, updated_at) "
-                        "VALUES (:id, :code, :name, NOW(), NOW()) "
-                        "ON CONFLICT (code) DO NOTHING"
-                    ),
-                    {"id": str(uuid7()), "code": code, "name": name},
-                )
-            await session.commit()
+                await uow.plans.ensure_plan_exists(code=code, name=name)
 
         logger.info(
             "seeded_required_defaults",
@@ -721,7 +805,7 @@ class IdentityPlanKit:
             raise RuntimeError("IdentityPlanKit not started. Call startup() first.")
 
         # Import here to avoid circular imports at module level
-        from identity_plan_kit.auth.uow import AuthUnitOfWork  # noqa: PLC0415
+        from identity_plan_kit.auth.uow import AuthUnitOfWork
 
         async with AuthUnitOfWork(self._session_factory) as uow:
             count: int = await uow.tokens.cleanup_expired(batch_size=batch_size)
@@ -745,14 +829,14 @@ __all__ = [
     "AccountLockedError",
     # Manager classes
     "DatabaseManager",
-    "IdentityPlanKit",
-    "LockoutConfig",
     # Error formatters
     "DefaultErrorFormatter",
     "ErrorFormatter",
-    "RFC7807ErrorFormatter",
+    "IdentityPlanKit",
+    "LockoutConfig",
     # Metrics (optional)
     "MetricsManager",
+    "RFC7807ErrorFormatter",
     "StateStoreManager",
     "__version__",
     "get_metrics_manager",

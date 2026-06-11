@@ -12,6 +12,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import Enum
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 from uuid import UUID
 
 from identity_plan_kit.auth.domain.entities import User
@@ -31,14 +32,24 @@ from identity_plan_kit.shared.logging import get_logger
 
 logger = get_logger(__name__)
 
+# Result type of a Redis operation passed to ``_execute_with_retry``.
+_R = TypeVar("_R")
+
 # Optional Redis support
-try:
+# At type-checking time, redis is always importable (it is a dev/extra
+# dependency); at runtime we gracefully degrade when it is not installed.
+if TYPE_CHECKING:
     import redis.asyncio as redis
 
-    REDIS_AVAILABLE = True
-except ImportError:
-    redis = None  # type: ignore[assignment]
-    REDIS_AVAILABLE = False
+    REDIS_AVAILABLE: bool = True
+else:
+    try:
+        import redis.asyncio as redis
+
+        REDIS_AVAILABLE = True
+    except ImportError:
+        redis = None
+        REDIS_AVAILABLE = False
 
 
 class CacheCircuitState(Enum):
@@ -122,7 +133,14 @@ class AbstractAuthCache(ABC):
         pass
 
     def get_fetch_timestamp(self) -> float:
-        """Get a monotonic timestamp for stale write prevention."""
+        """Get a timestamp for stale write prevention.
+
+        Defaults to ``time.monotonic()``, which is only comparable within a
+        single process (used by the in-memory backend). Redis-backed
+        implementations override this with wall-clock ``time.time()`` because
+        monotonic clocks have an arbitrary per-host epoch and cannot be
+        compared across hosts.
+        """
         return time.monotonic()
 
 
@@ -373,7 +391,8 @@ class RedisAuthCache(AbstractAuthCache):
         self._socket_timeout = socket_timeout
         self._socket_connect_timeout = socket_connect_timeout
         self._enabled = ttl_seconds > 0
-        self._client: redis.Redis[bytes] | None = None
+        # Typed as Any: redis-py's async ResponseT union breaks ty/basedpyright.
+        self._client: Any | None = None
 
         # Circuit breaker state
         self._circuit_state = CacheCircuitState.CLOSED
@@ -382,6 +401,17 @@ class RedisAuthCache(AbstractAuthCache):
         self._circuit_opened_at: datetime | None = None
         self._circuit_half_open_calls = 0
         self._circuit_lock = asyncio.Lock()
+
+    def get_fetch_timestamp(self) -> float:
+        """Get a wall-clock timestamp for stale write prevention.
+
+        Uses ``time.time()`` (NTP-synced across hosts) instead of
+        ``time.monotonic()``: the timestamps stored by invalidate() /
+        invalidate_all() are compared in Redis against fetched_at values that
+        may originate from *other* processes/hosts, and monotonic clocks have
+        an arbitrary per-host epoch.
+        """
+        return time.time()
 
     def _make_key(self, user_id: UUID) -> str:
         """Create cache key for user."""
@@ -437,7 +467,11 @@ class RedisAuthCache(AbstractAuthCache):
         """Record successful operation."""
         async with self._circuit_lock:
             self._circuit_successes += 1
-            if (
+            if self._circuit_state == CacheCircuitState.CLOSED:
+                # Reset failure count on success to prevent gradual circuit
+                # trips from intermittent failures accumulating over long uptimes.
+                self._circuit_failures = 0
+            elif (
                 self._circuit_state == CacheCircuitState.HALF_OPEN
                 and self._circuit_successes >= self.CIRCUIT_SUCCESS_THRESHOLD
             ):
@@ -462,10 +496,10 @@ class RedisAuthCache(AbstractAuthCache):
     async def _execute_with_retry(
         self,
         operation: str,
-        func: Callable[..., Awaitable[object]],
+        func: Callable[..., Awaitable[_R]],
         *args: object,
         **kwargs: object,
-    ) -> object | None:
+    ) -> _R | None:
         """Execute Redis operation with retry and circuit breaker."""
         if not await self._check_circuit():
             logger.debug("auth_cache_circuit_rejected", operation=operation)
@@ -475,6 +509,17 @@ class RedisAuthCache(AbstractAuthCache):
         for attempt in range(REDIS_RETRY_ATTEMPTS):
             try:
                 result = await func(*args, **kwargs)
+            except redis.ResponseError as e:
+                # Protocol-level rejection (e.g. OOM at maxmemory/noeviction,
+                # WRONGTYPE, READONLY) — not transient, retrying cannot help.
+                # Record one failure and degrade gracefully to a cache miss.
+                await self._record_failure()
+                logger.warning(
+                    "auth_cache_response_error",
+                    operation=operation,
+                    error=str(e),
+                )
+                return None
             except (redis.ConnectionError, redis.TimeoutError, OSError) as e:
                 last_error = e
                 if attempt < REDIS_RETRY_ATTEMPTS - 1:
@@ -513,7 +558,7 @@ class RedisAuthCache(AbstractAuthCache):
         last_error: Exception | None = None
         for attempt in range(max_retries):
             try:
-                await self._client.ping()
+                await cast("Awaitable[bool]", self._client.ping())
             except (redis.ConnectionError, redis.TimeoutError, OSError) as e:
                 last_error = e
                 if attempt < max_retries - 1:
@@ -623,8 +668,9 @@ class RedisAuthCache(AbstractAuthCache):
         if not self._client:
             return
 
-        # Store invalidation timestamp (2x TTL to outlive in-flight writes)
-        timestamp = time.monotonic()
+        # Store invalidation timestamp (2x TTL to outlive in-flight writes).
+        # Wall clock (time.time()) — comparable across processes/hosts.
+        timestamp = time.time()
         inv_key = self._make_invalidation_key(user_id)
         await self._execute_with_retry(
             "setex",
@@ -643,8 +689,9 @@ class RedisAuthCache(AbstractAuthCache):
         if not self._client:
             return
 
-        # Store global invalidation timestamp FIRST
-        timestamp = time.monotonic()
+        # Store global invalidation timestamp FIRST.
+        # Wall clock (time.time()) — comparable across processes/hosts.
+        timestamp = time.time()
         global_inv_key = self._make_global_invalidation_key()
         await self._execute_with_retry(
             "setex",
@@ -786,6 +833,14 @@ class AuthCache(AbstractAuthCache):
         """Disconnect from Redis (if using Redis backend)."""
         if self._is_redis and isinstance(self._backend, RedisAuthCache):
             await self._backend.disconnect()
+
+    def get_fetch_timestamp(self) -> float:
+        """Get a timestamp for stale write prevention.
+
+        Delegates to the backend so the clock source always matches the
+        backend (wall clock for Redis, monotonic for in-memory).
+        """
+        return self._backend.get_fetch_timestamp()
 
     async def get(self, user_id: UUID) -> User | None:
         """Get cached user by ID."""

@@ -47,6 +47,15 @@ Modern FastAPI library for authentication, RBAC, subscription plans, and usage t
 - `make migrate` - Database migration
 - Use `uv` for Python package management
 
+## Tool Usage (Token Efficiency)
+
+**ALWAYS prefer Serena MCP tools over stock Read/Grep for code navigation** — they are semantic and save 60-90% tokens on symbol lookups.
+
+- Use `find_symbol` / `get_symbols_overview` instead of Read for discovering classes/methods
+- Use `find_referencing_symbols` instead of grep for finding callers
+- Use `replace_symbol_body` / `insert_after_symbol` instead of Edit for whole-symbol rewrites
+- Fall back to grep/Read only for string literals, env vars, or file-name globs (see `.claude/rules/serena-tool-selection.md`)
+
 ## Verification Requirements
 
 1. **ALWAYS** run `make lint` before completing tasks

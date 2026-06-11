@@ -264,6 +264,57 @@ class TestCallbackRace:
         status = scheduler.get_status()
         assert status["running"] is False  # We stopped it
 
+    async def test_scheduler_stops_after_max_consecutive_failures(self):
+        """Scheduler stops itself once max_consecutive_failures is reached.
+
+        Regression: max_consecutive_failures was inert — the run loop caught
+        every exception, so the failure counter was never incremented and
+        the scheduler retried forever.
+        """
+
+        async def always_failing_cleanup(batch_size: int) -> int:
+            raise RuntimeError("Always fails")
+
+        config = CleanupConfig(
+            token_cleanup_interval=timedelta(seconds=0.01),
+            token_cleanup_enabled=True,
+            max_consecutive_failures=2,
+            error_backoff_seconds=0.01,
+        )
+        scheduler = CleanupScheduler(always_failing_cleanup, config)
+
+        scheduler.start()
+        try:
+            # Wait until the scheduler stops itself (bounded wait).
+            for _ in range(200):
+                if not scheduler.is_running:
+                    break
+                await asyncio.sleep(0.01)
+
+            assert scheduler.is_running is False
+            status = scheduler.get_status()
+            assert status["consecutive_failures"] == config.max_consecutive_failures
+        finally:
+            scheduler.stop()
+
+    async def test_successful_cleanup_resets_consecutive_failures(self):
+        """A successful run resets the consecutive failure counter."""
+
+        async def succeeding_cleanup(batch_size: int) -> int:
+            return 0
+
+        config = CleanupConfig(
+            token_cleanup_interval=timedelta(seconds=60),
+            token_cleanup_enabled=True,
+            max_consecutive_failures=3,
+        )
+        scheduler = CleanupScheduler(succeeding_cleanup, config)
+        scheduler._consecutive_failures = 2
+
+        await scheduler.run_cleanup()
+
+        assert scheduler.get_status()["consecutive_failures"] == 0
+
 
 class TestConcurrentCleanupRuns:
     """Test concurrent cleanup execution scenarios."""

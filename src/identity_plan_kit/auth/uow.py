@@ -64,6 +64,7 @@ class AuthUnitOfWork(BaseUnitOfWork):
         session_factory: async_sessionmaker[AsyncSession],
         session: AsyncSession | None = None,
         extension_config: ExtensionConfig | None = None,
+        auto_commit: bool = True,
     ) -> None:
         """
         Initialize Auth Unit of Work.
@@ -72,13 +73,15 @@ class AuthUnitOfWork(BaseUnitOfWork):
             session_factory: SQLAlchemy async session factory
             session: Optional external session for transaction participation
             extension_config: Optional extension config for custom model/entity classes
+            auto_commit: When True (default), commit on successful exit.
+                Pass False for read-only blocks (rolls back, releasing locks).
         """
-        super().__init__(session_factory, session=session, extension_config=extension_config)
-        # Type annotations for repositories (initialized in _init_repositories)
-        self.users: UserRepository
-        self.tokens: RefreshTokenRepository
-        self.plans: PlanRepository
-        self.rbac: RBACRepository
+        super().__init__(
+            session_factory,
+            session=session,
+            extension_config=extension_config,
+            auto_commit=auto_commit,
+        )
 
     def _init_repositories(self) -> None:
         """

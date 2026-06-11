@@ -36,14 +36,16 @@ class PlanPermissionModel(BaseModel):
         index=True,
     )
 
-    # Relationships
+    # Relationships (lazy="noload" per database-patterns.md — always use
+    # explicit selectinload() in queries)
     plan: Mapped[PlanModel] = relationship(
         "PlanModel",
         back_populates="permissions",
+        lazy="noload",
     )
     permission: Mapped[PermissionModel] = relationship(
         "PermissionModel",
-        lazy="selectin",
+        lazy="noload",
     )
 
     def __repr__(self) -> str:

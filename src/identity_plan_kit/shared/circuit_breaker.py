@@ -1,7 +1,7 @@
 """Circuit breaker pattern for external service calls."""
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import Enum
@@ -162,7 +162,12 @@ class CircuitBreaker:
         self._stats.successes += 1
         self._stats.last_success_time = datetime.now(UTC)
 
-        if (
+        if self._state == CircuitState.CLOSED:
+            # Consecutive-failure semantics: a success while closed resets
+            # the failure counter so intermittent failures accumulated over
+            # long uptimes cannot gradually trip the circuit.
+            self._stats.failures = 0
+        elif (
             self._state == CircuitState.HALF_OPEN
             and self._stats.successes >= self.success_threshold
         ):
@@ -190,7 +195,7 @@ class CircuitBreaker:
         remaining = self.recovery_timeout - elapsed
         return max(0.0, remaining.total_seconds())
 
-    def __call__(self, func: Callable[..., T]) -> Callable[..., T]:
+    def __call__(self, func: Callable[..., Awaitable[T]]) -> Callable[..., Awaitable[T]]:
         """
         Use as decorator for async functions.
 
@@ -221,7 +226,13 @@ class CircuitBreaker:
                     self._record_success()
                 return result  # noqa: TRY300
             except self.exclude_exceptions:
-                # Don't count excluded exceptions as failures
+                # Don't count excluded exceptions as failures, but release
+                # the half-open probe slot — otherwise excluded exceptions
+                # consume slots without ever recording success/failure and
+                # permanently wedge the breaker in HALF_OPEN.
+                async with self._lock:
+                    if self._state == CircuitState.HALF_OPEN and self._half_open_calls > 0:
+                        self._half_open_calls -= 1
                 raise
             except Exception as e:
                 async with self._lock:
@@ -234,7 +245,7 @@ class CircuitBreaker:
                 )
                 raise
 
-        return wrapper  # type: ignore[return-value]
+        return wrapper
 
     # Alias for decorator usage
     call = __call__

@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from uuid import UUID
 
 from sqladmin import Admin, ModelView
 from sqlalchemy.exc import IntegrityError
@@ -31,6 +32,7 @@ from identity_plan_kit.plans.models.user_plan import UserPlanModel
 from identity_plan_kit.rbac.models.permission import PermissionModel
 from identity_plan_kit.rbac.models.role import RoleModel
 from identity_plan_kit.rbac.models.role_permission import RolePermissionModel
+from identity_plan_kit.shared.audit import AuditAction, AuditEvent, log_audit_event
 from identity_plan_kit.shared.exceptions import BaseError, ValidationError
 from identity_plan_kit.shared.logging import get_logger
 
@@ -194,6 +196,146 @@ class BaseAdminView(ModelView):
         except IntegrityError as exc:
             raise AdminValidationError(_parse_integrity_error(exc)) from exc
 
+    # -------------------------------------------------------------------------
+    # Cache invalidation (best-effort, after successful writes)
+    # -------------------------------------------------------------------------
+
+    def _get_admin_caches(self, request: Request) -> dict[str, Any]:
+        """Get the cache instances stored by setup_admin on the admin sub-app state."""
+        app = getattr(request, "app", None)
+        if app is None:
+            return {}
+        caches = getattr(getattr(app, "state", None), "_admin_caches", None)
+        return caches or {}
+
+    def _cache_invalidation_ids(self, model: Any) -> dict[str, Any]:
+        """
+        Snapshot the identifiers needed for cache invalidation.
+
+        Called while the model's attributes are still loaded (before delete
+        commits expire the instance). Override when invalidation needs more
+        than the primary key (e.g., UserPlanAdmin needs ``user_id``).
+        """
+        return {"id": getattr(model, "id", None)}
+
+    async def _invalidate_affected_caches(
+        self,
+        caches: dict[str, Any],  # noqa: ARG002
+        ids: dict[str, Any],  # noqa: ARG002
+    ) -> list[str]:
+        """
+        Per-view hook: invalidate the caches affected by a write to this model.
+
+        Returns the names of the caches that were invalidated. Default: none.
+        """
+        return []
+
+    async def _invalidate_admin_caches(
+        self, request: Request, ids: dict[str, Any], operation: str
+    ) -> None:
+        """
+        Best-effort cache invalidation after a successful admin write.
+
+        Never raises: an admin save must not fail because the cache backend
+        blipped. Emits the ADMIN_CACHE_INVALIDATED audit event on success.
+        """
+        caches = self._get_admin_caches(request)
+        if not any(caches.values()):
+            return
+
+        try:
+            invalidated = await self._invalidate_affected_caches(caches, ids)
+        except Exception as e:
+            logger.warning(
+                "admin_cache_invalidation_failed",
+                view=self.name,
+                operation=operation,
+                error=str(e),
+            )
+            return
+
+        if not invalidated:
+            return
+
+        target_id = ids.get("id")
+        log_audit_event(
+            AuditEvent(
+                action=AuditAction.ADMIN_CACHE_INVALIDATED,
+                target_id=target_id if isinstance(target_id, UUID) else None,
+                target_type=self.name,
+                details={"operation": operation, "caches": invalidated},
+            )
+        )
+
+    async def after_model_change(
+        self,
+        data: dict[str, Any],
+        model: Any,
+        is_created: bool,
+        request: Request,
+    ) -> None:
+        """Invalidate affected caches after a successful create/update."""
+        await super().after_model_change(data, model, is_created, request)
+        ids = self._cache_invalidation_ids(model)
+        await self._invalidate_admin_caches(request, ids, "create" if is_created else "update")
+
+    async def on_model_delete(self, model: Any, request: Request) -> None:
+        """Snapshot invalidation ids before delete (the instance expires on commit)."""
+        await super().on_model_delete(model, request)
+        request.state._ipk_cache_invalidation_ids = self._cache_invalidation_ids(model)
+
+    async def after_model_delete(self, model: Any, request: Request) -> None:
+        """Invalidate affected caches after a successful delete."""
+        await super().after_model_delete(model, request)
+        ids = getattr(request.state, "_ipk_cache_invalidation_ids", {})
+        await self._invalidate_admin_caches(request, ids, "delete")
+
+
+class _PermissionCacheInvalidationMixin:
+    """
+    Invalidates the entire permission cache after role/permission writes.
+
+    Full invalidation is required because the admin panel does not track
+    which users hold the affected role; per-user invalidation is impossible
+    without an additional lookup (matches RBACService.assign_permission_to_role).
+    """
+
+    async def _invalidate_affected_caches(
+        self,
+        caches: dict[str, Any],
+        ids: dict[str, Any],  # noqa: ARG002
+    ) -> list[str]:
+        permission_cache = caches.get("permission")
+        if permission_cache is None:
+            return []
+        await permission_cache.invalidate_all()
+        return ["permission"]
+
+
+class _PlanCachesInvalidationMixin:
+    """
+    Invalidates plan + user-plan caches after plan/feature/limit writes.
+
+    Plan definition changes affect every subscriber, so both the plan cache
+    and the per-user plan cache are cleared.
+    """
+
+    async def _invalidate_affected_caches(
+        self,
+        caches: dict[str, Any],
+        ids: dict[str, Any],  # noqa: ARG002
+    ) -> list[str]:
+        invalidated = []
+        plan_cache = caches.get("plan")
+        if plan_cache is not None:
+            await plan_cache.invalidate_all()
+            invalidated.append("plan")
+        user_plan_cache = caches.get("user_plan")
+        if user_plan_cache is not None:
+            await user_plan_cache.invalidate_all()
+            invalidated.append("user_plan")
+        return invalidated
+
 
 # =============================================================================
 # AUTH ADMIN VIEWS
@@ -277,6 +419,24 @@ class UserAdmin(BaseAdminView, model=UserModel):
         UserModel.is_active: lambda m, a: "Active" if m.is_active else "Inactive",
         UserModel.is_verified: lambda m, a: "Verified" if m.is_verified else "Unverified",
     }
+
+    async def _invalidate_affected_caches(
+        self, caches: dict[str, Any], ids: dict[str, Any]
+    ) -> list[str]:
+        """User edits (deactivation, role change) must drop auth + permission caches."""
+        user_id = ids.get("id")
+        if user_id is None:
+            return []
+        invalidated = []
+        auth_cache = caches.get("auth")
+        if auth_cache is not None:
+            await auth_cache.invalidate(user_id)
+            invalidated.append("auth")
+        permission_cache = caches.get("permission")
+        if permission_cache is not None:
+            await permission_cache.invalidate(user_id)
+            invalidated.append("permission")
+        return invalidated
 
 
 class UserProviderAdmin(BaseAdminView, model=UserProviderModel):
@@ -400,7 +560,7 @@ class RefreshTokenAdmin(BaseAdminView, model=RefreshTokenModel):
 # =============================================================================
 
 
-class RoleAdmin(BaseAdminView, model=RoleModel):
+class RoleAdmin(_PermissionCacheInvalidationMixin, BaseAdminView, model=RoleModel):
     """Admin view for Role management."""
 
     name = "Role"
@@ -435,7 +595,7 @@ class RoleAdmin(BaseAdminView, model=RoleModel):
     }
 
 
-class PermissionAdmin(BaseAdminView, model=PermissionModel):
+class PermissionAdmin(_PermissionCacheInvalidationMixin, BaseAdminView, model=PermissionModel):
     """Admin view for Permission management."""
 
     name = "Permission"
@@ -476,7 +636,9 @@ class PermissionAdmin(BaseAdminView, model=PermissionModel):
     }
 
 
-class RolePermissionAdmin(BaseAdminView, model=RolePermissionModel):
+class RolePermissionAdmin(
+    _PermissionCacheInvalidationMixin, BaseAdminView, model=RolePermissionModel
+):
     """Admin view for Role-Permission assignments."""
 
     name = "Role Permission"
@@ -527,7 +689,7 @@ class RolePermissionAdmin(BaseAdminView, model=RolePermissionModel):
 # =============================================================================
 
 
-class PlanAdmin(BaseAdminView, model=PlanModel):
+class PlanAdmin(_PlanCachesInvalidationMixin, BaseAdminView, model=PlanModel):
     """Admin view for Subscription Plan management."""
 
     name = "Plan"
@@ -563,7 +725,7 @@ class PlanAdmin(BaseAdminView, model=PlanModel):
     }
 
 
-class FeatureAdmin(BaseAdminView, model=FeatureModel):
+class FeatureAdmin(_PlanCachesInvalidationMixin, BaseAdminView, model=FeatureModel):
     """Admin view for Feature management."""
 
     name = "Feature"
@@ -597,7 +759,7 @@ class FeatureAdmin(BaseAdminView, model=FeatureModel):
     }
 
 
-class PlanLimitAdmin(BaseAdminView, model=PlanLimitModel):
+class PlanLimitAdmin(_PlanCachesInvalidationMixin, BaseAdminView, model=PlanLimitModel):
     """Admin view for Plan Limit management."""
 
     name = "Plan Limit"
@@ -668,7 +830,7 @@ class PlanLimitAdmin(BaseAdminView, model=PlanLimitModel):
     }
 
 
-class PlanPermissionAdmin(BaseAdminView, model=PlanPermissionModel):
+class PlanPermissionAdmin(_PlanCachesInvalidationMixin, BaseAdminView, model=PlanPermissionModel):
     """Admin view for Plan-Permission assignments."""
 
     name = "Plan Permission"
@@ -770,6 +932,24 @@ class UserPlanAdmin(BaseAdminView, model=UserPlanModel):
         "ends_at": {"validators": [validators.DataRequired()]},
     }
 
+    def _cache_invalidation_ids(self, model: Any) -> dict[str, Any]:
+        """Invalidation targets the subscription owner, not the user_plan pk."""
+        return {
+            "id": getattr(model, "id", None),
+            "user_id": getattr(model, "user_id", None),
+        }
+
+    async def _invalidate_affected_caches(
+        self, caches: dict[str, Any], ids: dict[str, Any]
+    ) -> list[str]:
+        """Subscription edits must drop the owner's cached plan."""
+        user_plan_cache = caches.get("user_plan")
+        user_id = ids.get("user_id")
+        if user_plan_cache is None or user_id is None:
+            return []
+        await user_plan_cache.invalidate(user_id)
+        return ["user_plan"]
+
 
 class FeatureUsageAdmin(BaseAdminView, model=FeatureUsageModel):
     """Admin view for Feature Usage tracking."""
@@ -868,6 +1048,10 @@ def setup_admin(
     base_url: str = "/admin",
     authentication_backend: Any | None = None,
     templates_dir: str | None = None,
+    auth_cache: Any | None = None,
+    permission_cache: Any | None = None,
+    plan_cache: Any | None = None,
+    user_plan_cache: Any | None = None,
 ) -> Admin:
     """
     Set up SQLAdmin with all IdentityPlanKit models.
@@ -880,6 +1064,19 @@ def setup_admin(
         authentication_backend: Optional authentication backend for admin access.
             Use AdminAuthBackend for role-based permissions (superadmin/admin).
         templates_dir: Optional custom templates directory
+        auth_cache: Optional AuthCache instance. When provided, user edits via
+            the admin panel invalidate the user's cached auth state.
+        permission_cache: Optional PermissionCache instance. When provided,
+            user/role/permission edits invalidate cached permissions.
+        plan_cache: Optional PlanCache instance. When provided, plan/feature/
+            limit edits invalidate cached plan definitions.
+        user_plan_cache: Optional UserPlanCache instance. When provided, plan
+            and subscription edits invalidate cached user plans.
+
+    Note:
+        Without the cache parameters, admin writes do NOT invalidate caches:
+        deactivated users stay authorized and stale permissions/quotas are
+        served until the corresponding TTL expires.
 
     Returns:
         Configured Admin instance
@@ -957,6 +1154,16 @@ def setup_admin(
     if authentication_backend is not None:
         admin.admin.state._admin_auth_backend = authentication_backend
 
+    # Store cache instances on the internal app state so views can invalidate
+    # the affected caches after writes (BaseAdminView._get_admin_caches).
+    # Missing caches are skipped (invalidation is best-effort and optional).
+    admin.admin.state._admin_caches = {
+        "auth": auth_cache,
+        "permission": permission_cache,
+        "plan": plan_cache,
+        "user_plan": user_plan_cache,
+    }
+
     # Add Jinja2 global function for role-based permission checking in templates.
     # This is thread-safe because it checks request.session on each call,
     # unlike modifying ModelView instance attributes which are shared.
@@ -967,7 +1174,10 @@ def setup_admin(
         # SECURITY: Deny by default when no auth backend is configured
         return False
 
-    admin.templates.env.globals["is_superadmin_user"] = is_superadmin_user
+    # Jinja2's Environment.globals is an untyped dict; widen so the checker
+    # accepts adding our template helper.
+    template_globals: dict[str, Any] = admin.templates.env.globals
+    template_globals["is_superadmin_user"] = is_superadmin_user
 
     for view in get_all_admin_views():
         admin.add_view(view)

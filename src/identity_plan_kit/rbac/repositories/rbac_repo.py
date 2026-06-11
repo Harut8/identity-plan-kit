@@ -3,6 +3,7 @@
 from uuid import UUID
 
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -103,6 +104,22 @@ class RBACRepository(BaseRepository[RoleModel, Role]):
         models = result.scalars().all()
 
         return [self._role_to_entity(m) for m in models]
+
+    async def ensure_role_exists(self, code: str, name: str) -> None:
+        """
+        Idempotently seed a role (atomic get-or-create, insert-only).
+
+        Uses ``INSERT ... ON CONFLICT (code) DO NOTHING`` so it is safe to call
+        on every startup and against databases that already contain the row
+        (whether from a prior boot, an Alembic migration, or manual setup).
+        Column defaults (UUID7 id, timestamps) are applied by the ORM.
+        """
+        stmt = (
+            pg_insert(RoleModel)
+            .values(code=code, name=name)
+            .on_conflict_do_nothing(index_elements=["code"])
+        )
+        await self._session.execute(stmt)
 
     async def create_role(self, code: str, name: str) -> Role:
         """Create a new role. Raises ConflictError on duplicate code."""

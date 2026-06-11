@@ -53,6 +53,7 @@ Migration Integration:
 
 from identity_plan_kit.auth.dependencies import CurrentUser, OptionalUser
 from identity_plan_kit.config import Environment, IdentityPlanKitConfig
+from identity_plan_kit.exception_handlers import register_exception_handlers
 from identity_plan_kit.kit import (
     IdentityPlanKit,
     __version__,
@@ -76,7 +77,6 @@ from identity_plan_kit.shared.error_formatter import (
     ErrorFormatter,
     RFC7807ErrorFormatter,
 )
-from identity_plan_kit.exception_handlers import register_exception_handlers
 from identity_plan_kit.shared.lockout import AccountLockedError, LockoutConfig
 from identity_plan_kit.shared.metrics import (
     MetricsManager,

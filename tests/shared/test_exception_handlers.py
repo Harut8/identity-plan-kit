@@ -598,6 +598,29 @@ class TestHTTPExceptions:
         assert data["success"] is False
         assert data["error"]["code"] == "BAD_REQUEST"
 
+    def test_http_exception_headers_preserved(self, app: FastAPI, client: TestClient):
+        """Headers on HTTPException must be copied to the response.
+
+        Regression: the custom handler built a fresh JSONResponse and
+        dropped exc.headers, so 401s lost WWW-Authenticate (RFC 7235).
+        """
+
+        @app.get("/test")
+        async def test_endpoint():
+            raise HTTPException(
+                status_code=401,
+                detail="Not authenticated",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+        response = client.get("/test")
+
+        assert response.status_code == 401
+        assert response.headers["WWW-Authenticate"] == "Bearer"
+        data = response.json()
+        assert data["success"] is False
+        assert data["error"]["code"] == "UNAUTHORIZED"
+
 
 # =============================================================================
 # Validation Error Tests (422)
@@ -757,3 +780,95 @@ class TestStatusCodes:
     def test_quota_exceeded_returns_429(self):
         """Quota exceeded should return 429 Too Many Requests."""
         assert QuotaExceededError.status_code == 429
+
+
+# =============================================================================
+# Failed-Refresh Cookie Clearing (audit 2026-06, item 8)
+# =============================================================================
+
+
+class TestFailedRefreshClearsCookies:
+    """Cookie clearing moved from the refresh handler into the global handlers.
+
+    The refresh route no longer catches domain exceptions: the canonical
+    handlers produce the real error codes (TOKEN_EXPIRED, TOKEN_INVALID,
+    USER_INACTIVE) AND clear the auth cookies — but ONLY when the failing
+    request hit the auth refresh endpoint.
+    """
+
+    @staticmethod
+    def _make_app(exception_cls) -> FastAPI:
+        from types import SimpleNamespace
+
+        from identity_plan_kit.config import IdentityPlanKitConfig
+
+        config = IdentityPlanKitConfig(
+            database_url="postgresql+asyncpg://test:test@localhost:5432/test",
+            secret_key="test-secret-key-that-is-at-least-32-chars",
+            google_client_id="x",
+            google_client_secret="y",
+            google_redirect_uri="http://localhost/cb",
+            api_prefix="/api/v1",
+            auth_prefix="/auth",
+        )
+
+        app = FastAPI()
+        reset_error_formatter()
+        register_exception_handlers(app)
+        app.state.identity_plan_kit = SimpleNamespace(config=config)
+
+        @app.post("/api/v1/auth/refresh")
+        async def refresh() -> None:
+            raise exception_cls()
+
+        @app.get("/api/v1/other")
+        async def other() -> None:
+            raise exception_cls()
+
+        return app
+
+    @staticmethod
+    def _deleted_cookies(response) -> set[str]:
+        deleted = set()
+        for header in response.headers.get_list("set-cookie"):
+            name = header.split("=", 1)[0]
+            if 'Max-Age=0' in header or "Thu, 01 Jan 1970" in header:
+                deleted.add(name)
+        return deleted
+
+    @pytest.mark.parametrize(
+        ("exception_cls", "expected_status", "expected_code"),
+        [
+            (TokenExpiredError, 401, "TOKEN_EXPIRED"),
+            (TokenInvalidError, 401, "TOKEN_INVALID"),
+            (UserInactiveError, 403, "USER_INACTIVE"),
+        ],
+    )
+    def test_refresh_failure_returns_canonical_code_and_clears_cookies(
+        self, exception_cls, expected_status, expected_code
+    ):
+        app = self._make_app(exception_cls)
+        client = TestClient(app, raise_server_exceptions=False)
+
+        response = client.post("/api/v1/auth/refresh")
+
+        assert response.status_code == expected_status
+        assert response.json()["error"]["code"] == expected_code
+        assert self._deleted_cookies(response) == {"access_token", "refresh_token"}
+
+    @pytest.mark.parametrize(
+        "exception_cls",
+        [TokenExpiredError, TokenInvalidError, UserInactiveError],
+    )
+    def test_failure_outside_refresh_path_does_not_clear_cookies(
+        self, exception_cls
+    ):
+        """An expired access token on any other route must NOT log the user
+        out by wiping the refresh cookie."""
+        app = self._make_app(exception_cls)
+        client = TestClient(app, raise_server_exceptions=False)
+
+        response = client.get("/api/v1/other")
+
+        assert response.status_code in (401, 403)
+        assert self._deleted_cookies(response) == set()

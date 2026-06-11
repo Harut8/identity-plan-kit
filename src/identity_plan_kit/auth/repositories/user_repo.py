@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import dataclasses
-from typing import TYPE_CHECKING, Any, TypeVar
+import json
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 from uuid import UUID
 
 from sqlalchemy import select
@@ -12,12 +13,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from identity_plan_kit.auth.domain.entities import User
+from identity_plan_kit.auth.domain.exceptions import MetadataValidationError
 from identity_plan_kit.auth.models.user import UserModel
 from identity_plan_kit.auth.models.user_provider import UserProviderModel
 from identity_plan_kit.shared.audit import mask_email
-from identity_plan_kit.shared.constants import UNSET
+from identity_plan_kit.shared.constants import (
+    UNSET,
+    USER_METADATA_MAX_KEYS,
+    USER_METADATA_MAX_SIZE_BYTES,
+    UnsetType,
+)
 from identity_plan_kit.shared.logging import get_logger
-from identity_plan_kit.shared.repository import BaseRepository
+from identity_plan_kit.shared.repository import BaseRepository, affected_rows
 
 if TYPE_CHECKING:
     from typing import Self
@@ -28,6 +35,30 @@ logger = get_logger(__name__)
 
 M = TypeVar("M", bound=UserModel)
 E = TypeVar("E", bound=User)
+
+
+def _validate_merged_metadata(merged: dict) -> None:
+    """
+    Enforce the documented metadata limits on the MERGED result.
+
+    The service validates only the incoming patch; partial-merge semantics mean
+    repeated disjoint patches could otherwise grow stored metadata past the
+    documented key-count/size limits. This runs at the merge point (the repo
+    holds the FOR UPDATE row here, so the merged value is race-free).
+    """
+    if len(merged) > USER_METADATA_MAX_KEYS:
+        raise MetadataValidationError(f"Metadata exceeds maximum of {USER_METADATA_MAX_KEYS} keys")
+
+    try:
+        serialized = json.dumps(merged)
+    except (TypeError, ValueError) as e:
+        raise MetadataValidationError("Metadata contains non-serializable values") from e
+
+    if len(serialized.encode()) > USER_METADATA_MAX_SIZE_BYTES:
+        raise MetadataValidationError(
+            f"Metadata exceeds maximum size of {USER_METADATA_MAX_SIZE_BYTES} bytes"
+        )
+
 
 # Base User entity fields (used to identify extended fields on subclasses)
 _BASE_USER_FIELDS: frozenset[str] = frozenset(
@@ -61,16 +92,18 @@ class UserRepository(BaseRepository[M, E]):
         E: The user entity type (default: User)
     """
 
-    _model_class: type[M] = UserModel  # type: ignore[assignment]
-    _entity_class: type[E] = User  # type: ignore[assignment]
-    _provider_model_class: type = UserProviderModel
+    # Defaults are only used when the repository is instantiated without
+    # explicit classes, i.e. when M/E are the base UserModel/User types.
+    _model_class: type[M] = cast("type[M]", UserModel)
+    _entity_class: type[E] = cast("type[E]", User)
+    _provider_model_class: type[UserProviderModel] = UserProviderModel
 
     def __init__(
         self,
         session: AsyncSession,
         model_class: type[M] | None = None,
         entity_class: type[E] | None = None,
-        provider_model_class: type | None = None,
+        provider_model_class: type[UserProviderModel] | None = None,
     ) -> None:
         """Initialize the user repository."""
         super().__init__(session, model_class=model_class, entity_class=entity_class)
@@ -85,10 +118,12 @@ class UserRepository(BaseRepository[M, E]):
         entities: EntityRegistry,
     ) -> Self:
         """Create repository from registries."""
+        # The registry returns the base classes; cast to the unsolved M/E the
+        # same way the class-level defaults do.
         return cls(
             session=session,
-            model_class=models.get_user_model(),
-            entity_class=entities.get_user_entity(),
+            model_class=cast("type[M]", models.get_user_model()),
+            entity_class=cast("type[E]", entities.get_user_entity()),
             provider_model_class=models.get_user_provider_model(),
         )
 
@@ -181,11 +216,7 @@ class UserRepository(BaseRepository[M, E]):
         options = [selectinload(self._model_class.role)]
         if load_providers:
             options.append(selectinload(self._model_class.providers))
-        stmt = (
-            select(self._model_class)
-            .options(*options)
-            .where(self._model_class.id == model_id)
-        )
+        stmt = select(self._model_class).options(*options).where(self._model_class.id == model_id)
         result = await self._session.execute(stmt)
         return result.scalar_one()
 
@@ -352,7 +383,7 @@ class UserRepository(BaseRepository[M, E]):
         reason: str | None = None,
     ) -> bool:
         """Deactivate a user account."""
-        from sqlalchemy import update  # noqa: PLC0415
+        from sqlalchemy import update
 
         stmt = (
             update(self._model_class)
@@ -365,7 +396,7 @@ class UserRepository(BaseRepository[M, E]):
         result = await self._session.execute(stmt)
         await self._session.flush()
 
-        deactivated = result.rowcount > 0
+        deactivated = affected_rows(result) > 0
 
         if deactivated:
             logger.warning(
@@ -382,7 +413,7 @@ class UserRepository(BaseRepository[M, E]):
         reason: str | None = None,
     ) -> bool:
         """Reactivate a user account."""
-        from sqlalchemy import update  # noqa: PLC0415
+        from sqlalchemy import update
 
         stmt = (
             update(self._model_class)
@@ -395,7 +426,7 @@ class UserRepository(BaseRepository[M, E]):
         result = await self._session.execute(stmt)
         await self._session.flush()
 
-        reactivated = result.rowcount > 0
+        reactivated = affected_rows(result) > 0
 
         if reactivated:
             logger.info(
@@ -410,8 +441,8 @@ class UserRepository(BaseRepository[M, E]):
         self,
         user_id: UUID,
         display_name: str | None = None,
-        picture_url: str | None | object = UNSET,
-        metadata: dict | None | object = UNSET,
+        picture_url: str | None | UnsetType = UNSET,
+        metadata: dict | None | UnsetType = UNSET,
         **extra_fields: object,
     ) -> E | None:
         """Update user profile fields with partial-merge metadata semantics."""
@@ -426,14 +457,16 @@ class UserRepository(BaseRepository[M, E]):
             model.display_name = display_name
 
         if picture_url is not UNSET:
-            model.picture_url = picture_url  # type: ignore[assignment]
+            model.picture_url = picture_url
 
         if metadata is not UNSET:
             if metadata is None:
                 model.user_metadata = {}
             else:
                 existing = model.user_metadata or {}
-                model.user_metadata = {**existing, **metadata}  # type: ignore[dict-item]
+                merged = {**existing, **metadata}
+                _validate_merged_metadata(merged)
+                model.user_metadata = merged
 
         for field_name, value in extra_fields.items():
             if hasattr(model, field_name):

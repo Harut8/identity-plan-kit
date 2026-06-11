@@ -4,7 +4,6 @@ Tracks failed authentication attempts and temporarily locks accounts
 after too many failures to prevent brute-force attacks.
 """
 
-import asyncio
 import hashlib
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -19,9 +18,34 @@ from identity_plan_kit.shared.exceptions import BaseError
 from identity_plan_kit.shared.logging import get_logger
 
 if TYPE_CHECKING:
-    from identity_plan_kit.shared.state_store import StateStore
+    from identity_plan_kit.shared.state_store import JsonValue, StateStore
 
 logger = get_logger(__name__)
+
+
+def _parse_lockout_entry(lockout_data: "JsonValue") -> tuple[datetime, int] | None:
+    """
+    Parse a lockout entry read from the state store.
+
+    The entry comes back as untyped JSON; a malformed shape (not a dict, or
+    an unparseable ``unlock_at``) is treated as "no lockout" — the same
+    degradation as an expired/missing entry.
+
+    Returns:
+        (unlock_at, attempts) or None if the entry is malformed.
+    """
+    if not isinstance(lockout_data, dict):
+        return None
+    raw_unlock_at = lockout_data.get("unlock_at")
+    if not isinstance(raw_unlock_at, str):
+        return None
+    try:
+        unlock_at = datetime.fromisoformat(raw_unlock_at)
+    except ValueError:
+        return None
+    attempts = lockout_data.get("attempts", 0)
+    return unlock_at, attempts if isinstance(attempts, int) else 0
+
 
 # Maximum length of attacker-influenced reason strings stored/logged.
 _MAX_REASON_LENGTH = 64
@@ -75,8 +99,11 @@ class LockoutConfig:
     # Duration of lockout in seconds (default 15 minutes)
     lockout_duration_seconds: int = 900
 
-    # Time window in seconds for counting attempts (default 15 minutes)
-    # Failed attempts older than this are not counted
+    # Time window in seconds for counting attempts (default 15 minutes).
+    # The window starts at the FIRST failed attempt: the counter expires
+    # attempt_window_seconds after the first failure, regardless of later
+    # failures (lockout triggers on max_attempts failures within a window
+    # of the first failure).
     attempt_window_seconds: int = 900
 
     # Whether to track by IP in addition to identifier
@@ -123,10 +150,6 @@ class LockoutManager:
         """
         self._store = state_store
         self._config = config or LockoutConfig()
-        # Serialize record_failure across coroutines on the same instance to make
-        # the read-modify-write sequence atomic (the underlying StateStore.set is
-        # unconditional, so without this lock concurrent attempts can be lost).
-        self._record_lock = asyncio.Lock()
 
     def _hash_identifier(self, identifier: str) -> str:
         """Hash identifier to prevent email enumeration via key inspection."""
@@ -174,8 +197,9 @@ class LockoutManager:
         lockout_key = self._make_lockout_key(identifier)
         lockout_data = await self._store.get(lockout_key)
 
-        if lockout_data is not None:
-            unlock_at = datetime.fromisoformat(lockout_data["unlock_at"])
+        entry = _parse_lockout_entry(lockout_data) if lockout_data is not None else None
+        if entry is not None:
+            unlock_at, attempts = entry
             if datetime.now(UTC) < unlock_at:
                 # Log hashed identifiers to avoid PII exposure in logs
                 logger.warning(
@@ -187,7 +211,7 @@ class LockoutManager:
                 raise AccountLockedError(
                     identifier=identifier,
                     unlock_at=unlock_at,
-                    failed_attempts=lockout_data.get("attempts", 0),
+                    failed_attempts=attempts,
                 )
             # Lockout expired, will be cleaned up naturally by TTL
 
@@ -200,6 +224,11 @@ class LockoutManager:
     ) -> int:
         """
         Record a failed authentication attempt.
+
+        Counters are bumped via the state store's atomic ``increment``, so
+        parallel failed logins across processes/workers cannot lose updates.
+        The counter TTL is set only on the first failure, so the lockout
+        window is ``attempt_window_seconds`` from the FIRST failed attempt.
 
         Args:
             identifier: Email or user identifier
@@ -217,53 +246,21 @@ class LockoutManager:
             AccountLockedError: If this failure triggers a lockout
         """
         key = self._make_key(identifier, ip_address)
-        now = datetime.now(UTC)
         ttl_seconds = self._config.attempt_window_seconds
         safe_reason = _sanitize_reason(reason)
+
+        current_attempts = await self._store.increment(key, ttl_seconds=ttl_seconds)
 
         # Always also track an email-only counter so an attacker rotating IPs
         # cannot stay below the per-(email, ip) threshold indefinitely. We
         # bump both, then take the higher one as the effective attempt count.
-        identifier_only_key = self._make_key(identifier)
-
-        async with self._record_lock:
-            failure_data = await self._store.get(key) or {
-                "attempts": 0,
-                "first_attempt": now.isoformat(),
-            }
-
-            new_attempts = failure_data.get("attempts", 0) + 1
-            new_data = {
-                "attempts": new_attempts,
-                "first_attempt": failure_data.get("first_attempt", now.isoformat()),
-                "last_attempt": now.isoformat(),
-                "last_reason": safe_reason,
-            }
-
-            await self._store.set(key, new_data, ttl_seconds=ttl_seconds)
-            current_attempts = new_attempts
-
-            # Bump email-only counter when an IP is in play. Skipped when
-            # ip_address is None (key already equals identifier_only_key).
-            if ip_address and self._config.track_by_ip:
-                id_only_data = await self._store.get(identifier_only_key) or {
-                    "attempts": 0,
-                    "first_attempt": now.isoformat(),
-                }
-                id_only_attempts = id_only_data.get("attempts", 0) + 1
-                await self._store.set(
-                    identifier_only_key,
-                    {
-                        "attempts": id_only_attempts,
-                        "first_attempt": id_only_data.get(
-                            "first_attempt", now.isoformat()
-                        ),
-                        "last_attempt": now.isoformat(),
-                        "last_reason": safe_reason,
-                    },
-                    ttl_seconds=ttl_seconds,
-                )
-                current_attempts = max(current_attempts, id_only_attempts)
+        # Skipped when ip_address is None (key already equals the email-only key).
+        if ip_address and self._config.track_by_ip:
+            identifier_only_key = self._make_key(identifier)
+            id_only_attempts = await self._store.increment(
+                identifier_only_key, ttl_seconds=ttl_seconds
+            )
+            current_attempts = max(current_attempts, id_only_attempts)
 
         # Log the failed attempt
         audit_failed_login_attempt(
@@ -302,7 +299,7 @@ class LockoutManager:
         lockout_key = self._make_lockout_key(identifier)
         # Hash IP address for PII compliance
         trigger_ip_hash = hashlib.sha256(ip_address.encode()).hexdigest() if ip_address else None
-        lockout_data = {
+        lockout_data: dict[str, object] = {
             "unlock_at": unlock_at.isoformat(),
             "locked_at": datetime.now(UTC).isoformat(),
             "attempts": attempts,
@@ -392,7 +389,10 @@ class LockoutManager:
         if failure_data is None:
             return 0
 
-        return failure_data.get("attempts", 0)
+        # Counters are stored as plain integers (atomic increment).
+        if isinstance(failure_data, int):
+            return failure_data
+        return 0
 
     async def get_lockout_status(
         self,
@@ -413,13 +413,17 @@ class LockoutManager:
         if lockout_data is None:
             return None
 
-        unlock_at = datetime.fromisoformat(lockout_data["unlock_at"])
+        entry = _parse_lockout_entry(lockout_data)
+        if entry is None:
+            return None  # Malformed entry — treat as not locked
+
+        unlock_at, attempts = entry
         if datetime.now(UTC) >= unlock_at:
             return None  # Expired
 
         return {
             "locked": True,
             "unlock_at": unlock_at,
-            "attempts": lockout_data.get("attempts", 0),
+            "attempts": attempts,
             "retry_after_seconds": int((unlock_at - datetime.now(UTC)).total_seconds()),
         }

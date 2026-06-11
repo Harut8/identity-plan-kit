@@ -168,19 +168,18 @@ def decode_token(
     # auth-feature import at module load. Raising the canonical types ensures
     # the registered FastAPI exception handlers fire (instead of falling
     # through to the generic BaseError handler).
-    from identity_plan_kit.auth.domain.exceptions import (  # noqa: PLC0415
+    from identity_plan_kit.auth.domain.exceptions import (
         TokenExpiredError,
         TokenInvalidError,
     )
 
     try:
         # PyJWT requires options to be passed with 'verify_' prefix
-        options = {"verify_exp": verify_exp}
         return jwt.decode(
             token,
             secret_key,
             algorithms=[algorithm],
-            options=options,
+            options={"verify_exp": verify_exp},
         )
     except jwt.ExpiredSignatureError as e:
         # SECURITY FIX: Don't log any part of the token content

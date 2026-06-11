@@ -6,10 +6,13 @@ import json
 import re
 import threading
 from abc import ABC, abstractmethod
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from enum import Enum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, TypeVar, cast
+from urllib.parse import urlparse
 
+from identity_plan_kit.shared.circuit_breaker import CircuitBreakerError
 from identity_plan_kit.shared.constants import (
     MAX_KEY_DISPLAY_LENGTH,
     REDIS_CIRCUIT_FAILURE_THRESHOLD,
@@ -23,9 +26,6 @@ from identity_plan_kit.shared.constants import (
     STATE_STORE_MAX_CONSECUTIVE_ERRORS,
     STATE_STORE_MAX_KEY_LENGTH,
 )
-from urllib.parse import urlparse
-
-from identity_plan_kit.shared.circuit_breaker import CircuitBreakerError
 from identity_plan_kit.shared.exceptions import (
     BaseError,
     StateStoreNotInitializedError,
@@ -38,6 +38,9 @@ if TYPE_CHECKING:
 
 # Type alias for JSON-serializable values stored in the state store
 JsonValue = dict[str, object] | list[object] | str | int | float | bool | None
+
+# Result type of a Redis operation passed to ``_execute_with_retry``.
+_R = TypeVar("_R")
 
 logger = get_logger(__name__)
 
@@ -89,13 +92,20 @@ def _validate_key(key: str) -> None:
 
 
 # Optional Redis support - gracefully degrade if not installed
-try:
+# At type-checking time, redis is always importable (it is a dev/extra
+# dependency); at runtime we gracefully degrade when it is not installed.
+if TYPE_CHECKING:
     import redis.asyncio as redis
 
-    REDIS_AVAILABLE = True
-except ImportError:
-    redis = None  # type: ignore[assignment]
-    REDIS_AVAILABLE = False
+    REDIS_AVAILABLE: bool = True
+else:
+    try:
+        import redis.asyncio as redis
+
+        REDIS_AVAILABLE = True
+    except ImportError:
+        redis = None
+        REDIS_AVAILABLE = False
 
 
 class StateStore(ABC):
@@ -119,6 +129,32 @@ class StateStore(ABC):
     @abstractmethod
     async def exists(self, key: str) -> bool:
         """Check if key exists."""
+        pass
+
+    @abstractmethod
+    async def increment(self, key: str, ttl_seconds: int = 300) -> int:
+        """
+        Atomically increment an integer counter and return the new value.
+
+        The TTL is set only when the counter is created (first increment);
+        subsequent increments do NOT refresh the expiry, so the counter
+        expires ``ttl_seconds`` after the first increment.
+        """
+        pass
+
+    @abstractmethod
+    async def get_and_delete(self, key: str) -> JsonValue | None:
+        """Atomically get a value and delete it (single-use semantics)."""
+        pass
+
+    @abstractmethod
+    async def start(self) -> None:
+        """Start the store (connect / spawn background tasks)."""
+        pass
+
+    @abstractmethod
+    async def stop(self) -> None:
+        """Stop the store and release its resources."""
         pass
 
 
@@ -245,8 +281,10 @@ class InMemoryStateStore(StateStore):
             for key in expired_keys:
                 del self._store[key]
 
-        # Phase 2: Do expensive sorting OUTSIDE the lock
-        if len(snapshot) >= self.MAX_ENTRIES - len(expired_keys):
+        # Phase 2: Do expensive sorting OUTSIDE the lock.
+        # Only evict live entries if removing expired keys was not enough:
+        # len(snapshot) is the post-cleanup size of the store.
+        if len(snapshot) >= self.MAX_ENTRIES:
             # Sort by expiration time (oldest first)
             snapshot.sort(key=lambda x: x[1])
             to_remove_count = max(1, len(snapshot) // 10)
@@ -307,6 +345,39 @@ class InMemoryStateStore(StateStore):
                 return None
             return value
 
+    async def increment(self, key: str, ttl_seconds: int = 300) -> int:
+        """
+        Atomically increment an integer counter and return the new value.
+
+        The TTL is set only on counter creation; subsequent increments keep
+        the original expiry, so the counter expires ``ttl_seconds`` after
+        the first increment.
+        """
+        _validate_key(key)
+        now = datetime.now(UTC)
+        async with self._lock:
+            entry = self._store.get(key)
+            if entry is None or entry[1] < now:
+                # New (or expired) counter: start at 1, set expiry on creation.
+                if entry is None and len(self._store) >= self.MAX_ENTRIES:
+                    # Same bound enforcement as set(): drop the
+                    # oldest-by-expiration entry to make room.
+                    oldest_key = min(
+                        self._store.items(),
+                        key=lambda kv: kv[1][1],
+                    )[0]
+                    del self._store[oldest_key]
+                self._store[key] = (1, now + timedelta(seconds=ttl_seconds))
+                return 1
+
+            value, expires_at = entry
+            # Mirrors Redis INCR: raises if the existing value is not an integer.
+            if isinstance(value, dict | list) or value is None:
+                raise TypeError("state store value is not an integer counter")
+            new_value = int(value) + 1
+            self._store[key] = (new_value, expires_at)
+            return new_value
+
 
 class RedisStateStore(StateStore):
     """
@@ -339,6 +410,17 @@ class RedisStateStore(StateStore):
     CIRCUIT_HALF_OPEN_MAX_CALLS = REDIS_CIRCUIT_HALF_OPEN_MAX_CALLS
     CIRCUIT_SUCCESS_THRESHOLD = REDIS_CIRCUIT_SUCCESS_THRESHOLD
 
+    # Lua script: atomic INCR that sets the TTL only when the key is newly
+    # created, so the counter expires relative to the FIRST increment and is
+    # not refreshed by subsequent increments.
+    _LUA_INCR_WITH_TTL_ON_CREATE = """
+local value = redis.call('INCR', KEYS[1])
+if value == 1 then
+    redis.call('EXPIRE', KEYS[1], ARGV[1])
+end
+return value
+"""
+
     def __init__(
         self,
         redis_url: str = "redis://localhost:6379/0",
@@ -364,7 +446,8 @@ class RedisStateStore(StateStore):
         self._key_prefix = key_prefix
         self._socket_timeout = socket_timeout
         self._socket_connect_timeout = socket_connect_timeout
-        self._client: redis.Redis[bytes] | None = None
+        # Typed as Any: redis-py's async ResponseT union breaks ty/basedpyright.
+        self._client: Any | None = None
 
         # Circuit breaker state
         self._circuit_state = RedisCircuitState.CLOSED
@@ -415,11 +498,17 @@ class RedisStateStore(StateStore):
         """Record a successful Redis operation."""
         async with self._circuit_lock:
             self._circuit_successes += 1
-            if self._circuit_state == RedisCircuitState.HALF_OPEN:
-                if self._circuit_successes >= self.CIRCUIT_SUCCESS_THRESHOLD:
-                    self._circuit_state = RedisCircuitState.CLOSED
-                    self._circuit_failures = 0
-                    logger.info("redis_circuit_closed", store="state_store")
+            if self._circuit_state == RedisCircuitState.CLOSED:
+                # Reset failure count on success to prevent gradual circuit
+                # trips from intermittent failures accumulating over long uptimes.
+                self._circuit_failures = 0
+            elif (
+                self._circuit_state == RedisCircuitState.HALF_OPEN
+                and self._circuit_successes >= self.CIRCUIT_SUCCESS_THRESHOLD
+            ):
+                self._circuit_state = RedisCircuitState.CLOSED
+                self._circuit_failures = 0
+                logger.info("redis_circuit_closed", store="state_store")
 
     async def _record_failure(self) -> None:
         """Record a failed Redis operation."""
@@ -443,10 +532,10 @@ class RedisStateStore(StateStore):
     async def _execute_with_retry(
         self,
         operation: str,
-        func: callable,
+        func: Callable[..., Awaitable[_R]],
         *args: object,
         **kwargs: object,
-    ) -> object:
+    ) -> _R:
         """
         Execute a Redis operation with retry and circuit breaker.
 
@@ -479,8 +568,6 @@ class RedisStateStore(StateStore):
         for attempt in range(REDIS_RETRY_ATTEMPTS):
             try:
                 result = await func(*args, **kwargs)
-                await self._record_success()
-                return result
             except (redis.ConnectionError, redis.TimeoutError, OSError) as e:
                 last_error = e
                 if attempt < REDIS_RETRY_ATTEMPTS - 1:
@@ -504,6 +591,9 @@ class RedisStateStore(StateStore):
                     error=str(e),
                 )
                 raise
+            else:
+                await self._record_success()
+                return result
 
         # All retries exhausted — count this as one failure.
         await self._record_failure()
@@ -514,7 +604,10 @@ class RedisStateStore(StateStore):
             attempts=REDIS_RETRY_ATTEMPTS,
             error=str(last_error),
         )
-        raise last_error  # type: ignore[misc]
+        # The loop only falls through after a retryable failure, so
+        # last_error is always set here.
+        assert last_error is not None
+        raise last_error
 
     async def start(self) -> None:
         """Connect to Redis with configurable timeouts."""
@@ -526,7 +619,9 @@ class RedisStateStore(StateStore):
             socket_connect_timeout=self._socket_connect_timeout,
         )
         # Test connection with retry
-        await self._execute_with_retry("ping", self._client.ping)
+        await self._execute_with_retry(
+            "ping", cast("Callable[..., Awaitable[bool]]", self._client.ping)
+        )
         parsed = urlparse(self._redis_url)
         logger.info(
             "redis_state_store_connected",
@@ -583,11 +678,12 @@ class RedisStateStore(StateStore):
         full_key = self._make_key(key)
         try:
             result = await self._execute_with_retry("delete", self._client.delete, full_key)
-            return result > 0
         except CircuitBreakerError:
             # Circuit breaker open - return False (graceful degradation)
             logger.warning("redis_delete_circuit_open", key=key[:50])
             return False
+        else:
+            return result > 0
 
     async def exists(self, key: str) -> bool:
         """Check if key exists with retry and circuit breaker."""
@@ -598,11 +694,12 @@ class RedisStateStore(StateStore):
         full_key = self._make_key(key)
         try:
             result = await self._execute_with_retry("exists", self._client.exists, full_key)
-            return result > 0
         except CircuitBreakerError:
             # Circuit breaker open - return False (graceful degradation)
             logger.warning("redis_exists_circuit_open", key=key[:50])
             return False
+        else:
+            return result > 0
 
     async def get_and_delete(self, key: str) -> JsonValue | None:
         """
@@ -624,6 +721,29 @@ class RedisStateStore(StateStore):
         if value is None:
             return None
         return json.loads(value)
+
+    async def increment(self, key: str, ttl_seconds: int = 300) -> int:
+        """
+        Atomically increment an integer counter and return the new value.
+
+        Uses a Lua script so INCR and the TTL-on-creation EXPIRE are atomic
+        across all application instances. The TTL is set only on the first
+        increment; later increments do not refresh the expiry.
+        """
+        _validate_key(key)
+        if not self._client:
+            raise StateStoreNotInitializedError("Redis client not connected. Call start() first.")
+
+        full_key = self._make_key(key)
+        result = await self._execute_with_retry(
+            "increment",
+            self._client.eval,
+            self._LUA_INCR_WITH_TTL_ON_CREATE,
+            1,
+            full_key,
+            ttl_seconds,
+        )
+        return int(result)
 
 
 class RedisRequiredError(BaseError):
@@ -764,7 +884,7 @@ class StateStoreManager:
             ComponentHealth with state store status
         """
         # Import here to avoid circular imports
-        from identity_plan_kit.shared.health import ComponentHealth, HealthStatus  # noqa: PLC0415
+        from identity_plan_kit.shared.health import ComponentHealth, HealthStatus
 
         start = datetime.now(UTC)
 
