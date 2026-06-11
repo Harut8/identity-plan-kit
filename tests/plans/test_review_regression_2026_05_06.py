@@ -244,23 +244,29 @@ class TestNegativeAmountQuotaBypass:
         with pytest.raises(ValidationError, match="positive integer"):
             await repo.record_usage(uuid4(), uuid4(), amount=-5, period=PeriodType.DAILY)
 
-    async def test_atomic_check_and_consume_rejects_zero(self) -> None:
-        repo = UsageRepository(AsyncMock())
-        with pytest.raises(ValidationError, match="positive"):
-            await repo.atomic_check_and_consume(
-                user_plan_id=uuid4(),
-                feature_id=uuid4(),
-                amount=0,
-                limit=100,
-                period=PeriodType.DAILY,
-            )
+    async def test_atomic_check_and_consume_zero_is_readonly_noop(self) -> None:
+        """amount=0 peeks at current usage without touching the counter."""
+        session = AsyncMock()
+        repo = UsageRepository(session)
+        repo.get_current_usage = AsyncMock(return_value=42)  # type: ignore[method-assign]
+
+        result = await repo.atomic_check_and_consume(
+            user_plan_id=uuid4(),
+            feature_id=uuid4(),
+            amount=0,
+            limit=100,
+            period=PeriodType.DAILY,
+        )
+
+        assert result == 42
+        session.execute.assert_not_called()
 
     async def test_atomic_check_and_consume_rejects_negative_when_unlimited(
         self,
     ) -> None:
         """Even with limit=-1 (unlimited) negative amount must not decrement."""
         repo = UsageRepository(AsyncMock())
-        with pytest.raises(ValidationError, match="positive"):
+        with pytest.raises(ValidationError, match="non-negative"):
             await repo.atomic_check_and_consume(
                 user_plan_id=uuid4(),
                 feature_id=uuid4(),
@@ -273,7 +279,7 @@ class TestNegativeAmountQuotaBypass:
         self,
     ) -> None:
         repo = UsageRepository(AsyncMock())
-        with pytest.raises(ValidationError, match="positive"):
+        with pytest.raises(ValidationError, match="non-negative"):
             await repo.atomic_check_and_consume(
                 user_plan_id=uuid4(),
                 feature_id=uuid4(),

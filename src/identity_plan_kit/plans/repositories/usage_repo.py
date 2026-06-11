@@ -150,7 +150,7 @@ class UsageRepository(BaseRepository[FeatureUsageModel, FeatureUsage]):
         Args:
             user_plan_id: User plan UUID
             feature_id: Feature UUID
-            amount: Amount to consume
+            amount: Amount to consume (0 = no-op, returns current usage)
             limit: Usage limit (-1 for unlimited)
             period: Period type
 
@@ -159,12 +159,14 @@ class UsageRepository(BaseRepository[FeatureUsageModel, FeatureUsage]):
 
         Raises:
             QuotaExceededInRepoError: If consumption would exceed limit
-            ValidationError: If amount is not a positive integer
+            ValidationError: If amount is negative
         """
-        # A negative or zero amount would let callers reset their counter
-        # via `feature_usage + amount` and bypass the quota.
-        if amount <= 0:
-            raise ValidationError(message=f"amount must be a positive integer, got {amount}")
+        if amount < 0:
+            raise ValidationError(message=f"amount must be a non-negative integer, got {amount}")
+
+        # amount=0 is a no-op: return current usage without touching the counter.
+        if amount == 0:
+            return await self.get_current_usage(user_plan_id, feature_id, period)
 
         start, end = self._get_period_range(period)
 
