@@ -97,13 +97,15 @@ def requires_any_permission(*permission_codes: str) -> Callable[..., Any]:
         kit = request.app.state.identity_plan_kit
         rbac_service = kit.rbac_service
 
-        for code in permission_codes:
-            if await rbac_service.check_permission(
-                user_id=user.id,
-                role_id=user.role_id,
-                permission_code=code,
-            ):
-                return
+        # Fetch the permission set once (one cache/DB round-trip) and test all
+        # codes in-process, instead of calling check_permission per code which
+        # re-fetches the set on every iteration.
+        permissions = await rbac_service.get_user_permissions(
+            user_id=user.id,
+            role_id=user.role_id,
+        )
+        if any(code in permissions for code in permission_codes):
+            return
 
         raise PermissionDeniedError()
 

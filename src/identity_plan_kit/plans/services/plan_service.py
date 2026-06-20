@@ -1,6 +1,7 @@
 """Plan service for subscription and usage management."""
 
 import asyncio
+import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from datetime import date
@@ -187,6 +188,12 @@ class PlanService:
             redis_url=redis_url,
             require_redis=require_redis,
         )
+        # Features are static reference data read on every gated request. An
+        # in-process TTL cache avoids a DB round-trip per request without the
+        # Redis/stampede machinery the mutable plan/user-plan caches need.
+        self._features_cache_ttl = plan_ttl
+        self._features_cache: list[Feature] | None = None
+        self._features_cached_at = 0.0
         self._state_store_manager = state_store_manager
         self._authorization_callback = authorization_callback
         if self._authorization_callback is None:
@@ -1008,6 +1015,7 @@ class PlanService:
                     started_at=started_at,
                     ends_at=ends_at,
                     custom_limits=custom_limits,
+                    plan_code=plan.code,
                 )
             except ForeignKeyViolationError as e:
                 # Translate technical exception to business exception
@@ -1582,8 +1590,22 @@ class PlanService:
         Returns:
             List of all Feature entities
         """
+        # Serve from the in-process cache while fresh. Skip the cache with an
+        # external session: the caller owns the transaction and may read data
+        # that is never committed.
+        if (
+            session is None
+            and self._features_cache is not None
+            and time.monotonic() - self._features_cached_at < self._features_cache_ttl
+        ):
+            return self._features_cache
+
         async with self._create_uow(session=session, auto_commit=False) as uow:
             features = await uow.plans.get_all_features()
+
+            if session is None:
+                self._features_cache = features
+                self._features_cached_at = time.monotonic()
 
             logger.debug(
                 "all_features_loaded",

@@ -4,6 +4,7 @@ import base64
 import hashlib
 import secrets
 from datetime import UTC, datetime, timedelta
+from functools import lru_cache
 from typing import Any
 
 import jwt
@@ -281,6 +282,18 @@ def _derive_fernet_key(secret_key: str) -> bytes:
     return base64.urlsafe_b64encode(derived)
 
 
+@lru_cache(maxsize=4)
+def _fernet_for_key(secret_key: str) -> Fernet:
+    """Return a Fernet instance for the secret, deriving the key once.
+
+    ``secret_key`` is constant for the process lifetime, so HKDF derivation
+    and Fernet construction are pure functions of it. Memoizing avoids
+    re-running HKDF-SHA256 on every encrypt/decrypt (hot on POST /refresh).
+    ``maxsize=4`` leaves room for a secret-rotation window.
+    """
+    return Fernet(_derive_fernet_key(secret_key))
+
+
 def encrypt_for_cache(data: str, secret_key: str) -> str:
     """
     Encrypt data for safe storage in cache.
@@ -302,8 +315,7 @@ def encrypt_for_cache(data: str, secret_key: str) -> str:
         >>> # Store encrypted in cache
     """
     _validate_secret_key(secret_key)
-    fernet_key = _derive_fernet_key(secret_key)
-    fernet = Fernet(fernet_key)
+    fernet = _fernet_for_key(secret_key)
     encrypted = fernet.encrypt(data.encode())
     return encrypted.decode()
 
@@ -327,8 +339,7 @@ def decrypt_from_cache(encrypted_data: str, secret_key: str) -> str | None:
     """
     try:
         _validate_secret_key(secret_key)
-        fernet_key = _derive_fernet_key(secret_key)
-        fernet = Fernet(fernet_key)
+        fernet = _fernet_for_key(secret_key)
         decrypted = fernet.decrypt(encrypted_data.encode())
         return decrypted.decode()
     except (InvalidToken, ValueError) as e:

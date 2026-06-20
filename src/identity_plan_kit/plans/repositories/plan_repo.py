@@ -434,6 +434,7 @@ class PlanRepository(BaseRepository[PlanModel, Plan]):
         started_at: date | None = None,
         ends_at: date | None = None,
         custom_limits: dict[str, Any] | None = None,
+        plan_code: str | None = None,
     ) -> UserPlan:
         """
         Create a user plan assignment.
@@ -513,9 +514,29 @@ class PlanRepository(BaseRepository[PlanModel, Plan]):
                 plan_id=str(plan_id),
             ) from e
 
-        # Reload with relationships. ``session.refresh(model, ["plan"])`` is
-        # a no-op under ``lazy="noload"`` (the strategy refuses to load), so
-        # we re-fetch with explicit ``selectinload``.
+        logger.info(
+            "user_plan_created",
+            user_id=str(user_id),
+            plan_id=str(plan_id),
+        )
+
+        # The entity only needs the plan's ``code``. When the caller already
+        # has the plan loaded it passes ``plan_code``, letting us build the
+        # entity in-memory and skip the reload round-trip.
+        if plan_code is not None:
+            return UserPlan(
+                id=model.id,
+                user_id=model.user_id,
+                plan_id=model.plan_id,
+                plan_code=plan_code,
+                started_at=model.started_at,
+                ends_at=model.ends_at,
+                custom_limits=model.custom_limits or {},
+            )
+
+        # Fallback: reload with relationships. ``session.refresh(model,
+        # ["plan"])`` is a no-op under ``lazy="noload"`` (the strategy refuses
+        # to load), so we re-fetch with explicit ``selectinload``.
         stmt = (
             select(UserPlanModel)
             .options(selectinload(UserPlanModel.plan))
@@ -523,12 +544,6 @@ class PlanRepository(BaseRepository[PlanModel, Plan]):
         )
         result = await self._session.execute(stmt)
         reloaded = result.scalar_one()
-
-        logger.info(
-            "user_plan_created",
-            user_id=str(user_id),
-            plan_id=str(plan_id),
-        )
 
         return self._user_plan_to_entity(reloaded)
 

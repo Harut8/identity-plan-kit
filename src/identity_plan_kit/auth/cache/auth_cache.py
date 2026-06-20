@@ -672,16 +672,18 @@ class RedisAuthCache(AbstractAuthCache):
         # Wall clock (time.time()) — comparable across processes/hosts.
         timestamp = time.time()
         inv_key = self._make_invalidation_key(user_id)
-        await self._execute_with_retry(
-            "setex",
-            self._client.setex,
-            inv_key,
-            self._ttl_seconds * 2,
-            str(timestamp),
-        )
-
         key = self._make_key(user_id)
-        await self._execute_with_retry("delete", self._client.delete, key)
+        client = self._client
+
+        async def _invalidate_pipe() -> None:
+            # setex (stale-write stamp) + delete (cached value) in one
+            # round-trip. Pipeline preserves order, so the stamp lands first.
+            async with client.pipeline(transaction=False) as pipe:
+                pipe.setex(inv_key, self._ttl_seconds * 2, str(timestamp))
+                pipe.delete(key)
+                await pipe.execute()
+
+        await self._execute_with_retry("invalidate", _invalidate_pipe)
         logger.debug("auth_cache_invalidated", user_id=str(user_id))
 
     async def invalidate_all(self) -> None:

@@ -30,6 +30,25 @@ from identity_plan_kit.auth.domain.entities import User
 pytestmark = pytest.mark.anyio
 
 
+def _install_pipeline(mock_client: AsyncMock) -> MagicMock:
+    """Wire ``mock_client.pipeline()`` to a faithful async-context pipeline.
+
+    invalidate() batches its writes through a Redis pipeline. The queuing
+    methods (setex/delete) are synchronous in redis-py and return the pipeline;
+    only ``execute()`` is awaited. Returns the pipe mock so tests can assert on
+    the queued commands.
+    """
+    pipe = MagicMock()
+    pipe.setex = MagicMock(return_value=pipe)
+    pipe.delete = MagicMock(return_value=pipe)
+    pipe.execute = AsyncMock(return_value=[])
+    cm = MagicMock()
+    cm.__aenter__ = AsyncMock(return_value=pipe)
+    cm.__aexit__ = AsyncMock(return_value=False)
+    mock_client.pipeline = MagicMock(return_value=cm)
+    return pipe
+
+
 def _make_user(user_id=None, display_name="Test User") -> User:
     return User(
         id=user_id or uuid4(),
@@ -146,8 +165,7 @@ class TestInvalidationStoresTimestamp:
             with patch("identity_plan_kit.auth.cache.auth_cache.redis") as mock_redis_mod:
                 mock_client = AsyncMock()
                 mock_redis_mod.from_url.return_value = mock_client
-                mock_client.setex = AsyncMock(return_value=True)
-                mock_client.delete = AsyncMock(return_value=1)
+                pipe = _install_pipeline(mock_client)
 
                 cache = RedisAuthCache(ttl_seconds=60)
                 cache._client = mock_client
@@ -155,8 +173,8 @@ class TestInvalidationStoresTimestamp:
                 user_id = uuid4()
                 await cache.invalidate(user_id)
 
-                # setex should be called for the invalidation timestamp key
-                setex_calls = mock_client.setex.call_args_list
+                # setex should be queued for the invalidation timestamp key
+                setex_calls = pipe.setex.call_args_list
                 assert len(setex_calls) >= 1
 
                 # First setex call is the invalidation timestamp
@@ -308,14 +326,13 @@ class TestAuditFixes2026_06:
         import time
 
         cache, mock_client = self._make_cache()
-        mock_client.setex = AsyncMock(return_value=True)
-        mock_client.delete = AsyncMock(return_value=1)
+        pipe = _install_pipeline(mock_client)
 
         before = time.time()
         await cache.invalidate(uuid4())
         after = time.time()
 
-        stamp = float(mock_client.setex.call_args_list[0][0][2])
+        stamp = float(pipe.setex.call_args_list[0][0][2])
         assert before <= stamp <= after
 
     async def test_response_error_returns_none_and_records_one_failure(self):

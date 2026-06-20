@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import sys
 import time
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
@@ -51,6 +51,24 @@ def _make_cache() -> tuple[RedisPlanCache, AsyncMock]:
     mock_client = AsyncMock()
     cache._client = mock_client  # type: ignore[assignment]
     return cache, mock_client
+
+
+def _install_pipeline(mock_client: AsyncMock) -> MagicMock:
+    """Wire ``mock_client.pipeline()`` to a faithful async-context pipeline.
+
+    invalidate() batches its writes through a Redis pipeline. The queuing
+    methods (setex/delete) are synchronous in redis-py and return the pipeline;
+    only ``execute()`` is awaited. Returns the pipe mock for assertions.
+    """
+    pipe = MagicMock()
+    pipe.setex = MagicMock(return_value=pipe)
+    pipe.delete = MagicMock(return_value=pipe)
+    pipe.execute = AsyncMock(return_value=[])
+    cm = MagicMock()
+    cm.__aenter__ = AsyncMock(return_value=pipe)
+    cm.__aexit__ = AsyncMock(return_value=False)
+    mock_client.pipeline = MagicMock(return_value=cm)
+    return pipe
 
 
 class TestRedisSetAllStaleWritePrevention:
@@ -89,19 +107,18 @@ class TestRedisSetAllStaleWritePrevention:
     async def test_invalidate_bumps_all_plans_invalidation_stamp(self) -> None:
         """invalidate('pro') must also stamp the all-plans invalidation key."""
         cache, mock_client = _make_cache()
-        mock_client.setex = AsyncMock(return_value=True)
-        mock_client.delete = AsyncMock(return_value=1)
+        pipe = _install_pipeline(mock_client)
 
         before = time.time()
         await cache.invalidate("pro")
         after = time.time()
 
-        setex_keys = [call[0][0] for call in mock_client.setex.call_args_list]
+        setex_keys = [call[0][0] for call in pipe.setex.call_args_list]
         assert cache._make_invalidation_key("pro") in setex_keys
         assert cache._make_invalidation_key(ALL_PLANS_KEY) in setex_keys
 
         # Stamps are wall-clock (comparable across hosts), not monotonic
-        for call in mock_client.setex.call_args_list:
+        for call in pipe.setex.call_args_list:
             stamp = float(call[0][2])
             assert before <= stamp <= after
 

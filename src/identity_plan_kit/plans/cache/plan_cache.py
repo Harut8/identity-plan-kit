@@ -805,25 +805,20 @@ class RedisPlanCache(AbstractPlanCache):
         timestamp = time.time()
         inv_key = self._make_invalidation_key(plan_code)
         all_inv_key = self._make_invalidation_key(ALL_PLANS_KEY)
-        await self._execute_with_retry(
-            "setex",
-            self._client.setex,
-            inv_key,
-            self._ttl_seconds * 2,
-            str(timestamp),
-        )
-        await self._execute_with_retry(
-            "setex",
-            self._client.setex,
-            all_inv_key,
-            self._ttl_seconds * 2,
-            str(timestamp),
-        )
-
-        # Delete cached plan and all plans list
         key = self._make_key(plan_code)
         all_key = self._make_key(ALL_PLANS_KEY)
-        await self._execute_with_retry("delete", self._client.delete, key, all_key)
+        client = self._client
+
+        async def _invalidate_pipe() -> None:
+            # Two stale-write stamps + delete of both cached keys in one
+            # round-trip. Pipeline preserves order: stamps land before deletes.
+            async with client.pipeline(transaction=False) as pipe:
+                pipe.setex(inv_key, self._ttl_seconds * 2, str(timestamp))
+                pipe.setex(all_inv_key, self._ttl_seconds * 2, str(timestamp))
+                pipe.delete(key, all_key)
+                await pipe.execute()
+
+        await self._execute_with_retry("invalidate", _invalidate_pipe)
 
         logger.debug("plan_cache_invalidated", plan_code=plan_code)
 
