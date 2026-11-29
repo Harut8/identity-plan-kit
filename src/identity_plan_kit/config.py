@@ -442,11 +442,13 @@ class IdentityPlanKitConfig(BaseSettings):
 
     # Token refresh idempotency
     token_refresh_idempotency_ttl_seconds: int = Field(
-        default=30,
+        default=300,
         ge=5,
-        le=120,
+        le=600,
         description="TTL for token refresh idempotency cache in seconds. "
-        "Allows clients to safely retry refresh requests within this window.",
+        "Allows clients to safely retry refresh requests within this window; "
+        "a rotated refresh token replayed within it is rejected without "
+        "triggering reuse detection (session revoke + account deactivation).",
     )
 
     # Quota consumption idempotency

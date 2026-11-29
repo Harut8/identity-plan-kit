@@ -452,15 +452,26 @@ class TestGracefulShutdownValidation:
 class TestIdempotencyValidation:
     """Test token refresh idempotency configuration."""
 
+    def test_idempotency_ttl_default_is_five_minutes(self, monkeypatch):
+        """Default grace window is 5 minutes."""
+        monkeypatch.delenv("IPK_TOKEN_REFRESH_IDEMPOTENCY_TTL_SECONDS", raising=False)
+        config = create_minimal_config(_env_file=None)
+        assert config.token_refresh_idempotency_ttl_seconds == 300
+
     def test_idempotency_ttl_range(self):
-        """Idempotency TTL must be 5-120 seconds."""
+        """Idempotency TTL must be 5-600 seconds."""
         # Minimum
         config_min = create_minimal_config(token_refresh_idempotency_ttl_seconds=5)
         assert config_min.token_refresh_idempotency_ttl_seconds == 5
 
         # Maximum
-        config_max = create_minimal_config(token_refresh_idempotency_ttl_seconds=120)
-        assert config_max.token_refresh_idempotency_ttl_seconds == 120
+        config_max = create_minimal_config(token_refresh_idempotency_ttl_seconds=600)
+        assert config_max.token_refresh_idempotency_ttl_seconds == 600
+
+    def test_idempotency_ttl_too_high_rejected(self):
+        """Idempotency TTL over 600 seconds is rejected."""
+        with pytest.raises(ValidationError):
+            create_minimal_config(token_refresh_idempotency_ttl_seconds=601)
 
     def test_idempotency_ttl_too_low_rejected(self):
         """Idempotency TTL under 5 seconds is rejected."""

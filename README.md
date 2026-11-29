@@ -560,7 +560,7 @@ All configuration is via environment variables or `IdentityPlanKitConfig`:
 | `IPK_ENABLE_AUTO_CLEANUP` | Auto cleanup expired tokens | `true` |
 | `IPK_CLEANUP_INTERVAL_HOURS` | Cleanup interval in hours | `6.0` |
 | `IPK_DATABASE_STATEMENT_TIMEOUT_MS` | PostgreSQL statement timeout | `30000` |
-| `IPK_TOKEN_REFRESH_IDEMPOTENCY_TTL_SECONDS` | Token refresh idempotency window | `30` |
+| `IPK_TOKEN_REFRESH_IDEMPOTENCY_TTL_SECONDS` | Token refresh idempotency / reuse-detection grace window (5-600) | `300` |
 | `IPK_QUOTA_IDEMPOTENCY_TTL_SECONDS` | Quota consumption idempotency window | `60` |
 | `IPK_REQUIRE_REDIS` | Fail if Redis unavailable | Auto (true in prod) |
 
