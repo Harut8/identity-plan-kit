@@ -5,7 +5,7 @@ import secrets
 from dataclasses import dataclass
 from typing import Any, cast
 
-import httpx
+import httpx2
 from authlib.integrations.httpx_client import AsyncOAuth2Client
 from tenacity import (
     before_sleep_log,
@@ -34,7 +34,7 @@ GOOGLE_USERINFO_URL = "https://www.googleapis.com/oauth2/v3/userinfo"
 
 # HTTP timeout configuration. Connect/pool kept tight; read/write longer to
 # accommodate occasional Google latency on userinfo.
-HTTP_TIMEOUT = httpx.Timeout(
+HTTP_TIMEOUT = httpx2.Timeout(
     connect=5.0,
     read=10.0,
     write=10.0,
@@ -43,11 +43,11 @@ HTTP_TIMEOUT = httpx.Timeout(
 
 # Retry only on transient network errors. HTTP 4xx (bad request) is never retried.
 RETRYABLE_EXCEPTIONS = (
-    httpx.ConnectError,
-    httpx.ConnectTimeout,
-    httpx.ReadTimeout,
-    httpx.WriteTimeout,
-    httpx.PoolTimeout,
+    httpx2.ConnectError,
+    httpx2.ConnectTimeout,
+    httpx2.ReadTimeout,
+    httpx2.WriteTimeout,
+    httpx2.PoolTimeout,
     OSError,
     ConnectionError,
 )
@@ -259,7 +259,7 @@ class GoogleOAuthService:
             try:
                 await self._acquire_semaphore()
                 acquired = True
-                # authlib's AsyncOAuth2Client subclasses httpx.AsyncClient (a real
+                # authlib's AsyncOAuth2Client subclasses httpx2.AsyncClient (a real
                 # async context manager), but its stubs omit __aenter__/__aexit__,
                 # so type checkers misread the `async with` form — manage the
                 # client lifecycle explicitly instead.
@@ -277,13 +277,13 @@ class GoogleOAuthService:
                         )
                         logger.debug("oauth_code_exchanged", provider="google")
                         return dict(token)
-                    except httpx.TimeoutException:
+                    except httpx2.TimeoutException:
                         logger.warning(
                             "oauth_code_exchange_timeout",
                             provider="google",
                         )
                         raise
-                    except httpx.HTTPStatusError as e:
+                    except httpx2.HTTPStatusError as e:
                         if HTTP_CLIENT_ERROR_MIN <= e.response.status_code < HTTP_CLIENT_ERROR_MAX:
                             logger.exception(
                                 "oauth_code_exchange_client_error",
@@ -311,9 +311,9 @@ class GoogleOAuthService:
                             provider="google",
                         ) from e
                 finally:
-                    # cast: authlib's stubs omit the httpx.AsyncClient base
+                    # cast: authlib's stubs omit the httpx2.AsyncClient base
                     # surface entirely (aclose, __aenter__, ...).
-                    await cast("httpx.AsyncClient", client).aclose()
+                    await cast("httpx2.AsyncClient", client).aclose()
             finally:
                 if acquired:
                     self._semaphore.release()
@@ -372,7 +372,7 @@ class GoogleOAuthService:
             try:
                 await self._acquire_semaphore()
                 acquired = True
-                async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
+                async with httpx2.AsyncClient(timeout=HTTP_TIMEOUT) as client:
                     try:
                         response = await client.get(
                             GOOGLE_USERINFO_URL,
@@ -396,14 +396,14 @@ class GoogleOAuthService:
                             family_name=data.get("family_name"),
                             picture=data.get("picture"),
                         )
-                    except httpx.TimeoutException:
+                    except httpx2.TimeoutException:
                         logger.warning(
                             "oauth_user_info_timeout",
                             provider="google",
                         )
                         # Re-raise for retry
                         raise
-                    except httpx.HTTPStatusError as e:
+                    except httpx2.HTTPStatusError as e:
                         # HTTP errors - don't retry 4xx
                         if HTTP_CLIENT_ERROR_MIN <= e.response.status_code < HTTP_CLIENT_ERROR_MAX:
                             logger.exception(

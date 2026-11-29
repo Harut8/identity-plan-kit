@@ -196,14 +196,14 @@ class TestRetryableExceptions:
 
     def test_network_errors_are_retryable(self):
         """Network-related exceptions should be retryable."""
-        import httpx
+        import httpx2
 
         expected_retryable = {
-            httpx.ConnectError,
-            httpx.ConnectTimeout,
-            httpx.ReadTimeout,
-            httpx.WriteTimeout,
-            httpx.PoolTimeout,
+            httpx2.ConnectError,
+            httpx2.ConnectTimeout,
+            httpx2.ReadTimeout,
+            httpx2.WriteTimeout,
+            httpx2.PoolTimeout,
             OSError,
             ConnectionError,
         }
