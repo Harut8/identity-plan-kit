@@ -69,7 +69,7 @@ metrics = [
     "prometheus-client>=0.20.0",
 ]
 admin = [
-    "sqladmin>=0.20.0",
+    "sqladmin>=0.32.0",
 ]
 redis = [
     "redis[hiredis]>=5.0.0",

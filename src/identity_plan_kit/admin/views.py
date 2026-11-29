@@ -10,11 +10,11 @@ Provides pre-configured admin views for all models:
 from __future__ import annotations
 
 import os
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from sqladmin import Admin, ModelView
+from sqladmin.authorization import Action
 from sqlalchemy.exc import IntegrityError
 from starlette.requests import Request
 from wtforms import validators
@@ -37,6 +37,9 @@ from identity_plan_kit.shared.exceptions import BaseError, ValidationError
 from identity_plan_kit.shared.logging import get_logger
 
 logger = get_logger(__name__)
+
+# SQLAdmin actions restricted to superadmin; list/details/export stay open to admins.
+_WRITE_ACTIONS = frozenset({Action.CREATE, Action.EDIT, Action.DELETE, Action.IMPORT})
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
@@ -117,8 +120,9 @@ class BaseAdminView(ModelView):
     The permission checking uses the AdminAuthBackend from the request's
     app state when available.
 
-    Note: UI button visibility is controlled via custom templates that check
-    request.session['admin_role']. This is thread-safe because SQLAdmin
+    UI button visibility is controlled per request via ``has_permission``,
+    which SQLAdmin consults for every create/edit/delete/import button and
+    route. It reads the session on each call, so it is safe even though
     ModelView instances are singletons shared across requests.
     """
 
@@ -159,10 +163,16 @@ class BaseAdminView(ModelView):
 
         Requires an authenticated session. Both superadmin and admin can view;
         write actions are gated by insert_model/update_model/delete_model
-        which call _is_superadmin directly. Templates additionally hide write
-        buttons via is_superadmin_user(request).
+        which call _is_superadmin directly. has_permission additionally hides
+        write buttons and blocks write routes for non-superadmins.
         """
         return bool(request.session.get("admin_authenticated"))
+
+    def has_permission(self, request: Request, action: str, obj: Any | None = None) -> bool:
+        """Only superadmin may create, edit, delete, or import records."""
+        if action in _WRITE_ACTIONS and not self._is_superadmin(request):
+            return False
+        return super().has_permission(request, action, obj)
 
     async def on_model_change(
         self, data: dict[str, Any], model: Any, is_created: bool, request: Request
@@ -1130,19 +1140,16 @@ def setup_admin(
             base_url=base_url,
         )
 
-    # Use bundled templates for role-based permission UI if no custom templates_dir provided.
-    # These templates check is_superadmin_user(request) to hide edit/delete buttons for non-superadmin.
-    if templates_dir is None:
-        templates_dir = str(Path(__file__).parent / "templates")
-
-    # Build kwargs
+    # Build kwargs. Role-based button visibility comes from
+    # BaseAdminView.has_permission, so SQLAdmin's stock templates suffice.
     admin_kwargs: dict[str, Any] = {
         "app": app,
         "engine": engine,
         "title": title,
         "base_url": base_url,
-        "templates_dir": templates_dir,
     }
+    if templates_dir is not None:
+        admin_kwargs["templates_dir"] = templates_dir
     if authentication_backend is not None:
         admin_kwargs["authentication_backend"] = authentication_backend
 
@@ -1163,21 +1170,6 @@ def setup_admin(
         "plan": plan_cache,
         "user_plan": user_plan_cache,
     }
-
-    # Add Jinja2 global function for role-based permission checking in templates.
-    # This is thread-safe because it checks request.session on each call,
-    # unlike modifying ModelView instance attributes which are shared.
-    def is_superadmin_user(request: Request) -> bool:
-        """Check if current user is superadmin (for use in templates)."""
-        if authentication_backend and hasattr(authentication_backend, "is_superadmin"):
-            return authentication_backend.is_superadmin(request)
-        # SECURITY: Deny by default when no auth backend is configured
-        return False
-
-    # Jinja2's Environment.globals is an untyped dict; widen so the checker
-    # accepts adding our template helper.
-    template_globals: dict[str, Any] = admin.templates.env.globals
-    template_globals["is_superadmin_user"] = is_superadmin_user
 
     for view in get_all_admin_views():
         admin.add_view(view)
