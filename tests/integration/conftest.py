@@ -39,7 +39,7 @@ def postgres_container() -> Generator[PostgresContainer, None, None]:
     """Start a PostgreSQL container for the test module."""
     global _container
     if _container is None:
-        _container = PostgresContainer("postgres:15-alpine")
+        _container = PostgresContainer("postgres:17-alpine")
         _container.start()
     yield _container
     # Don't stop here - let module cleanup handle it

@@ -46,7 +46,7 @@ from identity_plan_kit.shared.security import create_access_token
 
 @pytest.fixture(scope="module")
 def postgres_container():
-    container = PostgresContainer("postgres:15-alpine")
+    container = PostgresContainer("postgres:17-alpine")
     container.start()
     yield container
     container.stop()
