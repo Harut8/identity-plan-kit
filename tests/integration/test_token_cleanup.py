@@ -1,8 +1,9 @@
 """Tests for token cleanup operations.
 
 Tests cover:
-- Batch cleanup of expired tokens
-- Batch cleanup of revoked tokens
+- Batch cleanup of expired tokens (revoked ones once they expire)
+- Revoked-but-unexpired tokens kept for theft detection
+- Retention window for expired tokens
 - Cleanup under concurrent access
 - Batch size enforcement
 - has_more indicator accuracy
@@ -18,12 +19,13 @@ from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import select, text
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from identity_plan_kit.auth.models.refresh_token import RefreshTokenModel
 from identity_plan_kit.auth.models.user import UserModel
 from identity_plan_kit.auth.repositories.token_repo import RefreshTokenRepository
+from identity_plan_kit.rbac.models.role import RoleModel
 
 
 pytestmark = pytest.mark.anyio
@@ -40,16 +42,13 @@ async def db_session(db_engine: AsyncEngine):
 @pytest.fixture
 async def test_user(db_session: AsyncSession):
     """Create a test user for token tests."""
-    # Get or create a role first
-    result = await db_session.execute(
-        select(text("id")).select_from(text("roles")).where(text("code = 'user'"))
-    )
-    role_row = result.first()
-
-    if role_row is None:
-        pytest.skip("No 'user' role found - run migrations first")
-
-    role_id = role_row[0]
+    # The test DB is built with create_all (no seed data) and shared across
+    # test modules, so commit a role with a unique code rather than "user",
+    # which other modules create themselves.
+    role = RoleModel(code=f"cleanup_test_{uuid4().hex}", name="Cleanup Test")
+    db_session.add(role)
+    await db_session.commit()
+    role_id = role.id
 
     user = UserModel(
         email=f"cleanup-test-{uuid4()}@example.com",
@@ -94,13 +93,13 @@ class TestTokenCleanupBasic:
         )
         assert result.scalar_one_or_none() is None
 
-    async def test_cleanup_revoked_tokens(
+    async def test_revoked_unexpired_tokens_kept(
         self, db_session: AsyncSession, test_user: UserModel
     ):
-        """Revoked tokens are cleaned up."""
+        """Revoked tokens are kept until they expire: refresh needs the row to
+        detect reuse of a rotated token (theft detection)."""
         repo = RefreshTokenRepository(db_session)
 
-        # Create revoked token (not expired)
         revoked_token = RefreshTokenModel(
             user_id=test_user.id,
             token_hash=f"revoked_{uuid4().hex}",
@@ -109,16 +108,37 @@ class TestTokenCleanupBasic:
         )
         db_session.add(revoked_token)
         await db_session.commit()
+        token_id = revoked_token.id
 
-        # Cleanup should delete it
-        deleted = await repo.cleanup_expired(batch_size=100)
+        await repo.cleanup_expired(batch_size=100)
         await db_session.commit()
 
-        assert deleted >= 1
-
-        # Verify token is gone
         result = await db_session.execute(
-            select(RefreshTokenModel).where(RefreshTokenModel.id == revoked_token.id)
+            select(RefreshTokenModel).where(RefreshTokenModel.id == token_id)
+        )
+        assert result.scalar_one_or_none() is not None
+
+    async def test_revoked_and_expired_tokens_cleaned(
+        self, db_session: AsyncSession, test_user: UserModel
+    ):
+        """A revoked token is deleted once it has expired too."""
+        repo = RefreshTokenRepository(db_session)
+
+        token = RefreshTokenModel(
+            user_id=test_user.id,
+            token_hash=f"revoked_expired_{uuid4().hex}",
+            expires_at=datetime.now(UTC) - timedelta(days=1),
+            revoked_at=datetime.now(UTC) - timedelta(days=2),
+        )
+        db_session.add(token)
+        await db_session.commit()
+        token_id = token.id
+
+        await repo.cleanup_expired(batch_size=100)
+        await db_session.commit()
+
+        result = await db_session.execute(
+            select(RefreshTokenModel).where(RefreshTokenModel.id == token_id)
         )
         assert result.scalar_one_or_none() is None
 
@@ -390,17 +410,14 @@ class TestCleanupEdgeCases:
     async def test_cleanup_mixed_expired_and_revoked(
         self, db_session: AsyncSession, test_user: UserModel
     ):
-        """Cleanup handles mix of expired and revoked tokens."""
+        """Expired tokens are cleaned; revoked-but-unexpired ones are kept."""
         repo = RefreshTokenRepository(db_session)
 
-        # Create expired token
         expired = RefreshTokenModel(
             user_id=test_user.id,
             token_hash=f"mixed_expired_{uuid4().hex}",
             expires_at=datetime.now(UTC) - timedelta(days=1),
         )
-
-        # Create revoked token
         revoked = RefreshTokenModel(
             user_id=test_user.id,
             token_hash=f"mixed_revoked_{uuid4().hex}",
@@ -410,12 +427,66 @@ class TestCleanupEdgeCases:
 
         db_session.add_all([expired, revoked])
         await db_session.commit()
+        expired_id, revoked_id = expired.id, revoked.id
 
-        deleted = await repo.cleanup_expired(batch_size=100)
+        await repo.cleanup_expired(batch_size=100)
         await db_session.commit()
 
-        # Both should be cleaned
-        assert deleted >= 2
+        result = await db_session.execute(
+            select(RefreshTokenModel.id).where(
+                RefreshTokenModel.id.in_([expired_id, revoked_id])
+            )
+        )
+        assert set(result.scalars().all()) == {revoked_id}
+
+
+class TestCleanupRetention:
+    """Expired tokens are kept for the retention window."""
+
+    async def test_expired_within_retention_kept(
+        self, db_session: AsyncSession, test_user: UserModel
+    ):
+        repo = RefreshTokenRepository(db_session)
+
+        token = RefreshTokenModel(
+            user_id=test_user.id,
+            token_hash=f"within_retention_{uuid4().hex}",
+            expires_at=datetime.now(UTC) - timedelta(days=2),
+            revoked_at=datetime.now(UTC) - timedelta(days=3),
+        )
+        db_session.add(token)
+        await db_session.commit()
+        token_id = token.id
+
+        await repo.cleanup_expired(batch_size=100, retention=timedelta(days=7))
+        await db_session.commit()
+
+        result = await db_session.execute(
+            select(RefreshTokenModel).where(RefreshTokenModel.id == token_id)
+        )
+        assert result.scalar_one_or_none() is not None
+
+    async def test_expired_past_retention_cleaned(
+        self, db_session: AsyncSession, test_user: UserModel
+    ):
+        repo = RefreshTokenRepository(db_session)
+
+        token = RefreshTokenModel(
+            user_id=test_user.id,
+            token_hash=f"past_retention_{uuid4().hex}",
+            expires_at=datetime.now(UTC) - timedelta(days=8),
+        )
+        db_session.add(token)
+        await db_session.commit()
+        token_id = token.id
+
+        await repo.cleanup_expired(batch_size=100, retention=timedelta(days=7))
+        await db_session.commit()
+
+        result = await db_session.execute(
+            select(RefreshTokenModel).where(RefreshTokenModel.id == token_id)
+        )
+        assert result.scalar_one_or_none() is None
 
 
 class TestCleanupPerformance:

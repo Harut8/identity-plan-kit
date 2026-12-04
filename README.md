@@ -29,7 +29,7 @@ Modern FastAPI library for authentication, RBAC, subscription plans, and usage t
 | **Permission Infrastructure** | `check_permission()`, `require_permission()` methods |
 | **Atomic Quota Checking** | Race-condition safe quota consumption (TOCTOU protected) |
 | **Account Lockout** | Brute-force protection with configurable thresholds |
-| **Token Cleanup** | Automatic expired token removal |
+| **Token Cleanup** | `kit.cleanup_expired_tokens()` + `CleanupScheduler` (you start it). Deletes tokens `token_cleanup_retention_days` after expiry; revoked tokens are kept until then so reuse is still detected |
 | **Health Checks** | Kubernetes-ready `/health/live` and `/health/ready` probes |
 | **Graceful Shutdown** | Request draining before shutdown |
 | **Database Migrations** | All tables created via `ipk db upgrade` |
@@ -481,8 +481,12 @@ ipk db stamp head
 ### Custom Cleanup Schedule
 
 ```python
-# Create a cleanup scheduler for expired tokens
-scheduler = kit.create_cleanup_scheduler()
+from identity_plan_kit.shared import create_cleanup_scheduler_for_kit
+
+# Nothing cleans tokens automatically: start a scheduler (or call
+# kit.cleanup_expired_tokens() from your own cron / job runner).
+# With several worker processes, prefer one external scheduled job.
+scheduler = create_cleanup_scheduler_for_kit(kit)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -557,8 +561,9 @@ All configuration is via environment variables or `IdentityPlanKitConfig`:
 | `IPK_REFRESH_TOKEN_EXPIRE_DAYS` | Refresh token TTL | `30` |
 | `IPK_ENABLE_METRICS` | Enable Prometheus metrics endpoint | `false` |
 | `IPK_METRICS_PATH` | Path for metrics endpoint | `/metrics` |
-| `IPK_ENABLE_AUTO_CLEANUP` | Auto cleanup expired tokens | `true` |
-| `IPK_CLEANUP_INTERVAL_HOURS` | Cleanup interval in hours | `6.0` |
+| `IPK_TOKEN_CLEANUP_INTERVAL_HOURS` | Interval used by `create_cleanup_scheduler_for_kit` | `6` |
+| `IPK_TOKEN_CLEANUP_BATCH_SIZE` | Rows deleted per cleanup batch | `1000` |
+| `IPK_TOKEN_CLEANUP_RETENTION_DAYS` | Days to keep a token after it expires (revoked ones too) | `7` |
 | `IPK_DATABASE_STATEMENT_TIMEOUT_MS` | PostgreSQL statement timeout | `30000` |
 | `IPK_TOKEN_REFRESH_IDEMPOTENCY_TTL_SECONDS` | Token refresh idempotency / reuse-detection grace window (5-600) | `300` |
 | `IPK_QUOTA_IDEMPOTENCY_TTL_SECONDS` | Quota consumption idempotency window | `60` |

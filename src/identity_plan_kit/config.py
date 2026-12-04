@@ -444,6 +444,16 @@ class IdentityPlanKitConfig(BaseSettings):
         le=100000,
         description="Number of expired token rows deleted per cleanup batch.",
     )
+    token_cleanup_retention_days: int = Field(
+        default=7,
+        ge=0,
+        le=365,
+        description=(
+            "Days to keep a refresh token after it expires before cleanup deletes it. "
+            "Revoked tokens are kept until then too, so reusing a rotated token "
+            "still triggers theft detection."
+        ),
+    )
 
     # Token refresh idempotency
     token_refresh_idempotency_ttl_seconds: int = Field(

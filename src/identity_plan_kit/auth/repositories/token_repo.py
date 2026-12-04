@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, TypeVar, cast
 from uuid import UUID
 
@@ -169,9 +169,20 @@ class RefreshTokenRepository(BaseRepository[M, E]):
 
         return count
 
-    async def cleanup_expired(self, batch_size: int = 1000) -> int:
+    async def cleanup_expired(
+        self,
+        batch_size: int = 1000,
+        retention: timedelta = timedelta(0),
+    ) -> int:
         """
-        Delete expired and revoked tokens in batches.
+        Delete tokens that expired more than ``retention`` ago, in batches.
+
+        Revoked tokens are deleted only once they have expired too: refresh
+        looks revoked rows up to detect reuse of a rotated token (theft
+        detection), so deleting them earlier turns a reuse into a plain
+        "token not found" with no security response. ``retention`` keeps
+        expired rows a while longer, because refresh skips the JWT ``exp``
+        check so a stolen-and-expired token still triggers that response.
 
         Uses FOR UPDATE SKIP LOCKED to allow concurrent cleanup operations
         to process different batches without conflicts.
@@ -180,10 +191,7 @@ class RefreshTokenRepository(BaseRepository[M, E]):
 
         select_stmt = (
             select(self._model_class.id)
-            .where(
-                (self._model_class.expires_at < datetime.now(UTC))
-                | (self._model_class.revoked_at.is_not(None))
-            )
+            .where(self._model_class.expires_at < datetime.now(UTC) - retention)
             .limit(batch_size)
             .with_for_update(skip_locked=True)
         )

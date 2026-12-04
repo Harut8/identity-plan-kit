@@ -2,6 +2,7 @@
 
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from datetime import timedelta
 from importlib.metadata import PackageNotFoundError, version
 
 from fastapi import APIRouter, FastAPI
@@ -760,10 +761,14 @@ class IdentityPlanKit:
 
     async def cleanup_expired_tokens(self, batch_size: int = 1000) -> int:
         """
-        Clean up expired and revoked refresh tokens.
+        Delete refresh tokens that expired more than
+        ``token_cleanup_retention_days`` ago (revoked ones included).
 
-        This function is designed to be called by your own scheduling mechanism.
-        You can use any scheduler you prefer: APScheduler, Celery, cron, etc.
+        Revoked tokens that have not expired yet are kept: refresh needs them
+        to detect reuse of a rotated token (theft detection).
+
+        Nothing calls this automatically: schedule it yourself (APScheduler,
+        Celery, cron, a DBOS scheduled workflow, or ``CleanupScheduler``).
 
         Args:
             batch_size: Maximum tokens to delete per call (default: 1000)
@@ -809,12 +814,17 @@ class IdentityPlanKit:
         # Import here to avoid circular imports at module level
         from identity_plan_kit.auth.uow import AuthUnitOfWork
 
+        retention_days = self._config.token_cleanup_retention_days
         async with AuthUnitOfWork(self._session_factory) as uow:
-            count: int = await uow.tokens.cleanup_expired(batch_size=batch_size)
+            count: int = await uow.tokens.cleanup_expired(
+                batch_size=batch_size,
+                retention=timedelta(days=retention_days),
+            )
             logger.info(
                 "expired_tokens_cleaned",
                 count=count,
                 batch_size=batch_size,
+                retention_days=retention_days,
             )
 
             # Record metrics if enabled

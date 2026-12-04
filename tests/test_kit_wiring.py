@@ -318,3 +318,29 @@ def test_kit_leaves_logging_alone_when_host_owns_it() -> None:
     with patch("identity_plan_kit.kit.configure_logging") as configure:
         _make_kit(configure_logging=False)
     configure.assert_not_called()
+
+
+# =============================================================================
+# Token cleanup — revoked tokens survive until expiry + retention
+# =============================================================================
+
+
+async def test_cleanup_expired_tokens_passes_configured_retention() -> None:
+    from datetime import timedelta
+
+    kit = _make_kit(token_cleanup_retention_days=10)
+    uow = MagicMock()
+    uow.tokens.cleanup_expired = AsyncMock(return_value=3)
+    uow_cm = MagicMock()
+    uow_cm.__aenter__ = AsyncMock(return_value=uow)
+    uow_cm.__aexit__ = AsyncMock(return_value=False)
+
+    with patch("identity_plan_kit.auth.uow.AuthUnitOfWork", return_value=uow_cm):
+        deleted = await kit.cleanup_expired_tokens(batch_size=50)
+
+    assert deleted == 3
+    uow.tokens.cleanup_expired.assert_awaited_once_with(batch_size=50, retention=timedelta(days=10))
+
+
+def test_token_cleanup_retention_defaults_to_seven_days() -> None:
+    assert _make_config().token_cleanup_retention_days == 7
