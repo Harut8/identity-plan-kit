@@ -72,7 +72,8 @@ class TestRedisStaleWritePrevention:
     async def test_stale_write_rejected_after_key_invalidation(self, redis_cache, sample_plan):
         """Test that stale writes are rejected after key-specific invalidation."""
         # Get timestamp before invalidation
-        old_ts = time.time()
+        # Strictly earlier: back-to-back time.time() calls can return the same value.
+        old_ts = time.time() - 1.0
 
         # Invalidate the plan
         await redis_cache.invalidate("test")
@@ -112,7 +113,8 @@ class TestRedisStaleWritePrevention:
     async def test_stale_write_rejected_after_global_invalidation(self, redis_cache, sample_plan):
         """Test that stale writes are rejected after invalidate_all()."""
         # Get timestamp before global invalidation
-        old_ts = time.time()
+        # Strictly earlier: back-to-back time.time() calls can return the same value.
+        old_ts = time.time() - 1.0
 
         # Global invalidation
         await redis_cache.invalidate_all()
@@ -152,7 +154,8 @@ class TestRedisStaleWritePrevention:
     async def test_key_specific_vs_global_invalidation_precedence(self, redis_cache, sample_plan):
         """Test that both key-specific and global invalidation are checked."""
         # Get old timestamp
-        old_ts = time.time()
+        # Strictly earlier: back-to-back time.time() calls can return the same value.
+        old_ts = time.time() - 1.0
 
         # Key-specific invalidation
         await redis_cache.invalidate("test")
