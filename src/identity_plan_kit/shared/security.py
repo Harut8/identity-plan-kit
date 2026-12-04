@@ -7,18 +7,20 @@ from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 from typing import Any
 
+import bcrypt
 import jwt
 from cryptography.fernet import Fernet, InvalidToken
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
-from passlib.context import CryptContext
 
 from identity_plan_kit.shared.logging import get_logger
 
 logger = get_logger(__name__)
 
-# Password hashing context (for future password auth support)
-pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+# bcrypt reads only the first 72 bytes of a password. passlib (used before 1.3.0)
+# truncated silently; bcrypt>=5 raises instead. Truncating here keeps hashes stored
+# by earlier releases verifiable.
+_BCRYPT_MAX_PASSWORD_BYTES = 72
 
 
 # Minimum secret key length for security
@@ -232,7 +234,7 @@ def hash_password(password: str) -> str:
     Returns:
         Hashed password string
     """
-    return pwd_context.hash(password)
+    return bcrypt.hashpw(_bcrypt_input(password), bcrypt.gensalt()).decode("ascii")
 
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
@@ -246,7 +248,11 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
     Returns:
         True if password matches
     """
-    return pwd_context.verify(plain_password, hashed_password)
+    return bcrypt.checkpw(_bcrypt_input(plain_password), hashed_password.encode("utf-8"))
+
+
+def _bcrypt_input(password: str) -> bytes:
+    return password.encode("utf-8")[:_BCRYPT_MAX_PASSWORD_BYTES]
 
 
 # =============================================================================

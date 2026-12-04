@@ -286,7 +286,7 @@ class AdminAuthBackend(AuthenticationBackend):
                     )
                     return False
 
-                # Verify password using shared security utilities (bcrypt via passlib)
+                # Verify password using shared security utilities (bcrypt)
                 return verify_password(password, user.password_hash)
 
         except Exception as e:

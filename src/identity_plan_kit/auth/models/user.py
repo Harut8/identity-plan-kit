@@ -39,7 +39,7 @@ class UserModel(BaseModel):
     )
     # Password hash for optional password authentication (e.g., admin users).
     # Nullable because OAuth-only users don't have passwords.
-    # Uses bcrypt via passlib - hash is ~60 chars but we use 255 for safety.
+    # Uses bcrypt - hash is ~60 chars but we use 255 for safety.
     password_hash: Mapped[str | None] = mapped_column(
         String(255),
         nullable=True,
