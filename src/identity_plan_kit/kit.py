@@ -196,12 +196,14 @@ class IdentityPlanKit:
         self._plans_router: APIRouter | None = None
         self._health_checker: HealthChecker | None = None
 
-        # Configure logging based on environment (config.log_level overrides default)
-        log_level = config.log_level or ("DEBUG" if config.is_development else "INFO")
-        configure_logging(
-            environment=config.environment,
-            log_level=log_level,
-        )
+        # Configure logging based on environment (config.log_level overrides default),
+        # unless the host app owns logging (configure_logging=False).
+        if config.configure_logging:
+            log_level = config.log_level or ("DEBUG" if config.is_development else "INFO")
+            configure_logging(
+                environment=config.environment,
+                log_level=log_level,
+            )
 
         # CONSTRUCT-at-init, CONNECT-at-startup:
         # Everything consumed at setup() time (router build, middleware/route

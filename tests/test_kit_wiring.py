@@ -301,3 +301,20 @@ class TestSeedRequiredDefaults:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+# =============================================================================
+# Logging ownership — a host app that configures logging keeps its setup
+# =============================================================================
+
+
+def test_kit_configures_logging_by_default() -> None:
+    with patch("identity_plan_kit.kit.configure_logging") as configure:
+        _make_kit()
+    configure.assert_called_once()
+
+
+def test_kit_leaves_logging_alone_when_host_owns_it() -> None:
+    with patch("identity_plan_kit.kit.configure_logging") as configure:
+        _make_kit(configure_logging=False)
+    configure.assert_not_called()

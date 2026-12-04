@@ -167,6 +167,11 @@ class IdentityPlanKitConfig(BaseSettings):
         description="Log level override. If not set, defaults to DEBUG in development "
         "and INFO in other environments.",
     )
+    configure_logging: bool = Field(
+        default=True,
+        description="Configure structlog and stdlib logging globally on init. Set False "
+        "when the host app configures logging itself, so the kit does not replace it.",
+    )
 
     # Database
     database_url: str = Field(
