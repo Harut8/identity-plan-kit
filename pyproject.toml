@@ -87,6 +87,10 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["src/identity_plan_kit"]
 
+# Internal files stay out of the public sdist (security audit, agent configs).
+[tool.hatch.build.targets.sdist]
+exclude = [".claude", ".serena", ".mcp.json", "AUDIT_REPORT.md"]
+
 # Ship alembic migrations and config INSIDE the installed package, not at
 # site-packages root. The previous mapping ("alembic" -> "alembic") collided
 # with the Alembic library directory and made `ipk db upgrade` unable to
