@@ -2,6 +2,7 @@
 
 from collections.abc import Callable, Coroutine
 from typing import Annotated, Any
+from uuid import UUID
 
 from fastapi import Cookie, Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -138,6 +139,51 @@ async def get_optional_user(
             has_token=bool(token),
         )
         raise
+
+
+async def get_logout_user_id(
+    request: Request,
+    credentials: Annotated[
+        HTTPAuthorizationCredentials | None,
+        Depends(bearer_scheme),
+    ] = None,
+    access_token: Annotated[str | None, Cookie(alias="access_token")] = None,
+    refresh_token: Annotated[str | None, Cookie(alias="refresh_token")] = None,
+) -> UUID:
+    """Who is logging out.
+
+    The access token's user, like ``CurrentUser``. When the access token is
+    missing, expired or invalid, the owner of a live refresh cookie instead: an
+    idle user's access token has expired, the refresh cookie is httponly so the
+    client cannot drop it, and logout must still end that session. An inactive
+    user's valid access token stays a 403; no usable credential is a 401.
+    """
+    auth_service = request.app.state.identity_plan_kit.auth_service
+
+    token = _extract_token(credentials, access_token)
+    if token:
+        try:
+            user = await auth_service.get_user_from_token(token)
+        except UserInactiveError:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="User account is inactive",
+            ) from None
+        except (TokenExpiredError, TokenInvalidError, AuthError, UserNotFoundError):
+            pass
+        else:
+            return user.id
+
+    if refresh_token:
+        owner = await auth_service.get_refresh_token_owner(refresh_token)
+        if owner is not None:
+            return owner
+
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Not authenticated",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
 
 
 # Type aliases for dependency injection.

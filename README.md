@@ -402,7 +402,7 @@ Your app will have these endpoints automatically:
 - `GET /auth/google` - Start Google OAuth flow
 - `GET /auth/google/callback` - OAuth callback
 - `POST /auth/refresh` - Refresh access token
-- `POST /auth/logout` - Logout
+- `POST /auth/logout` - Logout (`?everywhere=true` for every device). Works with the access token, or with only the refresh cookie once the access token has expired; always clears both cookies
 - `GET /health` - Full health check
 - `GET /health/live` - Liveness probe
 - `GET /health/ready` - Readiness probe

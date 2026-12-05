@@ -646,6 +646,25 @@ class AuthService:
 
         return user, access_token, new_refresh_token
 
+    async def get_refresh_token_owner(self, refresh_token: str) -> UUID | None:
+        """Owner of a live (signed, unexpired, unrevoked) refresh token, else None.
+
+        Lets logout end a session whose access token already expired: the
+        refresh cookie is httponly, so the client cannot drop it itself.
+        """
+        try:
+            payload = decode_token(refresh_token, self._secret_key, self._algorithm)
+        except (TokenExpiredError, TokenInvalidError):
+            return None
+        if payload.get("type") != "refresh":
+            return None
+
+        async with self._create_uow(auto_commit=False) as uow:
+            stored = await uow.tokens.get_by_hash(hash_token(refresh_token))
+        if stored is None or stored.is_expired:
+            return None
+        return stored.user_id
+
     async def logout(
         self,
         user_id: UUID,
@@ -741,6 +760,17 @@ class AuthService:
         metadata: dict | None | UnsetType = UNSET,
     ) -> User:
         """Update user profile (display_name, picture_url, metadata)."""
+        if display_name is not None:
+            display_name = display_name.strip()
+            if not display_name:
+                raise ValidationError("Display name cannot be blank")
+
+        # Same whitelist as the Google sign-in path: apps render this as
+        # <img src> or proxy it, so a javascript:/data:/http: or internal URL
+        # is an XSS / SSRF vector.
+        if isinstance(picture_url, str) and not _is_safe_picture_url(picture_url):
+            raise ValidationError("Picture URL must be an https:// URL")
+
         if metadata is not UNSET and metadata is not None:
             self._validate_metadata(metadata)
 

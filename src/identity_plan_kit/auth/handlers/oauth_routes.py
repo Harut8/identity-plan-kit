@@ -5,11 +5,12 @@ import re
 import secrets
 from typing import Annotated
 from urllib.parse import urlparse
+from uuid import UUID
 
-from fastapi import APIRouter, Cookie, HTTPException, Query, Request, Response, status
+from fastapi import APIRouter, Cookie, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import RedirectResponse
 
-from identity_plan_kit.auth.dependencies import CurrentUser
+from identity_plan_kit.auth.dependencies import CurrentUser, get_logout_user_id
 from identity_plan_kit.auth.dto.requests import UpdateProfileRequest
 from identity_plan_kit.auth.dto.responses import (
     AuthURLResponse,
@@ -303,19 +304,19 @@ def create_auth_router(config: IdentityPlanKitConfig) -> APIRouter:
     async def logout(
         request: Request,
         response: Response,
-        user: CurrentUser,
+        user_id: Annotated[UUID, Depends(get_logout_user_id)],
         everywhere: bool = False,
         refresh_token: Annotated[
             str | None,
             Cookie(alias="refresh_token"),
         ] = None,
     ) -> None:
-        """Logout user."""
+        """Logout user (works with only the refresh cookie once the access token expired)."""
         kit = request.app.state.identity_plan_kit
         auth_service = kit.auth_service
 
         await auth_service.logout(
-            user_id=user.id,
+            user_id=user_id,
             refresh_token=refresh_token,
             everywhere=everywhere,
         )

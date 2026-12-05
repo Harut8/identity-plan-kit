@@ -32,6 +32,7 @@ from fastapi import FastAPI, Request, Response
 from testcontainers.postgres import PostgresContainer
 
 from identity_plan_kit import IdentityPlanKit
+from identity_plan_kit.auth.domain.exceptions import TokenInvalidError
 from identity_plan_kit.auth.dependencies import CurrentUser
 from identity_plan_kit.config import IdentityPlanKitConfig
 from identity_plan_kit.plans.dependencies import FeatureUsage, requires_plan
@@ -727,6 +728,55 @@ class TestUpdateProfile:
         assert resp.status_code == 200
         assert resp.json()["data"]["metadata"] == {}
 
+    async def test_update_returns_role_code(self, client: AsyncClient, seed_data):
+        """Regression: the PATCH response carried roleCode=null (role not reloaded)."""
+        me = await client.get("/auth/me", headers=_auth(seed_data["user_id"]))
+        resp = await client.patch(
+            "/auth/profile",
+            json={"displayName": "Role Kept"},
+            headers=_auth(seed_data["user_id"]),
+        )
+        assert resp.status_code == 200
+        assert resp.json()["data"]["roleCode"] is not None
+        assert resp.json()["data"]["roleCode"] == me.json()["data"]["roleCode"]
+
+    async def test_update_display_name_is_trimmed(self, client: AsyncClient, seed_data):
+        resp = await client.patch(
+            "/auth/profile",
+            json={"displayName": "  Trimmed Name  "},
+            headers=_auth(seed_data["user_id"]),
+        )
+        assert resp.status_code == 200
+        assert resp.json()["data"]["displayName"] == "Trimmed Name"
+
+    async def test_blank_display_name_rejected(self, client: AsyncClient, seed_data):
+        resp = await client.patch(
+            "/auth/profile",
+            json={"displayName": "   "},
+            headers=_auth(seed_data["user_id"]),
+        )
+        assert resp.status_code == 422
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "javascript:alert(1)",
+            "data:image/svg+xml;base64,PHN2Zz4=",
+            "http://169.254.169.254/latest/meta-data/",
+            "https:///no-host",
+        ],
+    )
+    async def test_unsafe_picture_url_rejected(self, client: AsyncClient, seed_data, url: str):
+        """Regression: sign-in dropped unsafe picture URLs but PATCH stored them."""
+        resp = await client.patch(
+            "/auth/profile",
+            json={"pictureUrl": url},
+            headers=_auth(seed_data["user_id"]),
+        )
+        assert resp.status_code == 422
+        me = await client.get("/auth/me", headers=_auth(seed_data["user_id"]))
+        assert me.json()["data"]["pictureUrl"] != url
+
     async def test_update_all_fields(self, client: AsyncClient, seed_data):
         resp = await client.patch(
             "/auth/profile",
@@ -995,10 +1045,67 @@ class TestLogout:
         resp = await client.post("/auth/logout", headers=_auth(seed_data["inactive_user_id"]))
         assert resp.status_code == 403
 
-    async def test_logout_expired_token_401(self, client: AsyncClient, seed_data):
+    async def test_logout_expired_token_without_refresh_cookie_401(
+        self, client: AsyncClient, seed_data
+    ):
         token = _make_token(seed_data["user_id"], expired=True)
         resp = await client.post("/auth/logout", headers={"Authorization": f"Bearer {token}"})
         assert resp.status_code == 401
+
+    @staticmethod
+    async def _issue_refresh(kit: IdentityPlanKit, user_id: UUID) -> str:
+        service = kit.auth_service
+        async with service._create_uow() as uow:
+            user = await uow.users.get_by_id(user_id)
+            assert user is not None
+            _, refresh = await service._create_and_store_tokens(user=user, token_repo=uow.tokens)
+        return refresh
+
+    async def test_logout_with_expired_access_and_refresh_cookie_ends_session(
+        self, client: AsyncClient, kit: IdentityPlanKit, seed_data
+    ):
+        """Regression: an idle user (access token expired) could not log out —
+        401, cookies kept, and the httponly refresh cookie stayed valid."""
+        refresh = await self._issue_refresh(kit, seed_data["user_id"])
+        expired = _make_token(seed_data["user_id"], expired=True)
+
+        resp = await client.post(
+            "/auth/logout",
+            headers={"Authorization": f"Bearer {expired}", "Cookie": f"refresh_token={refresh}"},
+        )
+
+        assert resp.status_code == 204
+        cleared = " ".join(resp.headers.get_list("set-cookie"))
+        assert "access_token=" in cleared and "refresh_token=" in cleared
+        assert await kit.auth_service.get_refresh_token_owner(refresh) is None
+        with pytest.raises(TokenInvalidError):
+            await kit.auth_service.refresh_tokens(refresh)
+
+    async def test_logout_with_only_refresh_cookie_everywhere(
+        self, client: AsyncClient, kit: IdentityPlanKit, seed_data
+    ):
+        current = await self._issue_refresh(kit, seed_data["user_id"])
+        other_device = await self._issue_refresh(kit, seed_data["user_id"])
+
+        resp = await client.post(
+            "/auth/logout",
+            params={"everywhere": "true"},
+            headers={"Cookie": f"refresh_token={current}"},
+        )
+
+        assert resp.status_code == 204
+        assert await kit.auth_service.get_refresh_token_owner(current) is None
+        assert await kit.auth_service.get_refresh_token_owner(other_device) is None
+
+    async def test_logout_with_dead_refresh_cookie_401(
+        self, client: AsyncClient, kit: IdentityPlanKit, seed_data
+    ):
+        refresh = await self._issue_refresh(kit, seed_data["user_id"])
+        await kit.auth_service.logout(seed_data["user_id"], refresh_token=refresh)
+
+        for cookie in (refresh, "garbage", _make_token(seed_data["user_id"])):  # revoked / junk / access
+            resp = await client.post("/auth/logout", headers={"Cookie": f"refresh_token={cookie}"})
+            assert resp.status_code == 401
 
 
 # =============================================================================

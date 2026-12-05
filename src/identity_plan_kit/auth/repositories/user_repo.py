@@ -216,7 +216,16 @@ class UserRepository(BaseRepository[M, E]):
         options = [selectinload(self._model_class.role)]
         if load_providers:
             options.append(selectinload(self._model_class.providers))
-        stmt = select(self._model_class).options(*options).where(self._model_class.id == model_id)
+        # populate_existing: when the caller already loaded this row in the
+        # session (update/update_profile do, FOR UPDATE), the identity map hands
+        # back that instance with ``role`` already "loaded" as None by noload,
+        # and selectinload would leave it alone. Overwrite it.
+        stmt = (
+            select(self._model_class)
+            .options(*options)
+            .where(self._model_class.id == model_id)
+            .execution_options(populate_existing=True)
+        )
         result = await self._session.execute(stmt)
         return result.scalar_one()
 
