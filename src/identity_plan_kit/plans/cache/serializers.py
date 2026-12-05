@@ -7,7 +7,7 @@ to prevent inconsistencies between plan_cache and user_plan_cache.
 from datetime import date
 from uuid import UUID
 
-from identity_plan_kit.plans.domain.entities import PeriodType, Plan, PlanLimit, UserPlan
+from identity_plan_kit.plans.domain.entities import Plan, PlanLimit, UserPlan, parse_period
 
 
 def plan_to_dict(plan: Plan) -> dict:
@@ -41,7 +41,7 @@ def dict_to_plan(data: dict) -> Plan:
             feature_id=UUID(limit_data["feature_id"]),
             feature_code=limit_data["feature_code"],
             limit=limit_data["limit"],
-            period=PeriodType(limit_data["period"]) if limit_data["period"] else None,
+            period=parse_period(limit_data["period"]),
         )
     return Plan(
         id=UUID(data["id"]),

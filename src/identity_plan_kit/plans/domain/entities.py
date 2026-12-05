@@ -8,10 +8,21 @@ from uuid import UUID
 
 
 class PeriodType(str, Enum):
-    """Usage period type."""
+    """Usage period type. ``None`` (NULL in the DB) means lifetime: never resets."""
 
     DAILY = "daily"
     MONTHLY = "monthly"
+
+
+def parse_period(value: str | None) -> PeriodType | None:
+    """Stored period -> PeriodType; empty, NULL or "lifetime" mean lifetime (None).
+
+    Admin forms before 1.4.2 could save the literal "lifetime", so it is accepted
+    here instead of raising ValueError on every read of that plan.
+    """
+    if not value or value == "lifetime":
+        return None
+    return PeriodType(value)
 
 
 @dataclass

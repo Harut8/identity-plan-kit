@@ -818,11 +818,13 @@ class PlanLimitAdmin(_PlanCachesInvalidationMixin, BaseAdminView, model=PlanLimi
         },
     }
 
+    # Lifetime (never resets) is stored as NULL: PeriodType only has daily/monthly,
+    # so a literal "lifetime" value would break every later read of the plan.
     form_choices = {
         "period": [
             ("daily", "Daily"),
             ("monthly", "Monthly"),
-            ("lifetime", "Lifetime"),
+            ("", "Lifetime (never resets)"),
         ]
     }
 
@@ -831,6 +833,7 @@ class PlanLimitAdmin(_PlanCachesInvalidationMixin, BaseAdminView, model=PlanLimi
         "plan": {"validators": [validators.DataRequired()]},
         "feature": {"validators": [validators.DataRequired()]},
         "feature_limit": {"validators": [validators.DataRequired()]},
+        "period": {"filters": [lambda value: value or None]},
     }
 
     column_formatters = {

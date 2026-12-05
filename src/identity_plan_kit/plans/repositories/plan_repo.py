@@ -13,10 +13,10 @@ from sqlalchemy.orm import selectinload
 
 from identity_plan_kit.plans.domain.entities import (
     Feature,
-    PeriodType,
     Plan,
     PlanLimit,
     UserPlan,
+    parse_period,
 )
 from identity_plan_kit.plans.domain.exceptions import (
     ForeignKeyViolationError,
@@ -417,7 +417,7 @@ class PlanRepository(BaseRepository[PlanModel, Plan]):
                 "Ensure selectinload(PlanLimitModel.feature) is used in the query."
             )
 
-        period = PeriodType(model.period) if model.period else None
+        period = parse_period(model.period)
         return PlanLimit(
             id=model.id,
             plan_id=model.plan_id,
