@@ -167,3 +167,6 @@ Thumbs.db
 
 # uv
 .uv/
+
+# Serena (code navigation): local, per-developer state
+.serena/
