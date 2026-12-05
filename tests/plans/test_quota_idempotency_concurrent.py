@@ -321,6 +321,7 @@ class TestIdempotencyCacheResilience:
         failing_store = AsyncMock()
         failing_store.get = AsyncMock(return_value=None)  # Read works
         failing_store.set = AsyncMock(side_effect=Exception("Redis down"))
+        failing_store.increment = AsyncMock(return_value=1)  # this request claims the key
 
         manager = MagicMock(spec=StateStoreManager)
         manager.is_initialized = True
@@ -411,3 +412,86 @@ class TestIdempotencyWithDisabledTTL:
 
         # Both should have consumed
         assert mock_uow.usage.atomic_check_and_consume.call_count == 2
+
+
+class TestInFlightDuplicates:
+    """Duplicates that arrive while the first request is still charging (double-click, proxy retry).
+
+    The cases above serialize because their mock never awaits; these give the
+    charge real I/O so every duplicate is in flight at the same time.
+    """
+
+    async def _fire(self, service: PlanService, mock_uow: AsyncMock, n: int) -> list:
+        async def one():
+            return await service.check_and_consume_quota(
+                user_id=TEST_USER_ID,
+                feature_code="api_calls",
+                amount=10,
+                idempotency_key="double-click",
+            )
+
+        # One patch around all of them: per-coroutine patches would undo each other.
+        with patch.object(service, "_create_uow", return_value=mock_uow):
+            return await asyncio.gather(*[one() for _ in range(n)], return_exceptions=True)
+
+    async def test_in_flight_duplicates_are_charged_once(
+        self,
+        mock_config: IdentityPlanKitConfig,
+        state_store_manager: StateStoreManager,
+    ):
+        async def slow_charge(*args, **kwargs):
+            await asyncio.sleep(0.05)
+            return 10
+
+        service, mock_uow = _create_service_with_state_store(
+            mock_config, state_store_manager, atomic_consume_side_effect=slow_charge
+        )
+
+        results = await self._fire(service, mock_uow, 8)
+
+        assert all(isinstance(r, UsageInfo) for r in results), results
+        assert {r.used for r in results} == {10}
+        assert mock_uow.usage.atomic_check_and_consume.call_count == 1
+
+    async def test_a_failed_first_attempt_frees_the_key_for_the_waiters(
+        self,
+        mock_config: IdentityPlanKitConfig,
+        state_store_manager: StateStoreManager,
+    ):
+        from identity_plan_kit.plans.repositories.usage_repo import QuotaExceededInRepoError
+
+        async def over_quota(*args, **kwargs):
+            await asyncio.sleep(0.05)
+            raise QuotaExceededInRepoError(current_usage=100, limit=100, requested=10)
+
+        service, mock_uow = _create_service_with_state_store(
+            mock_config, state_store_manager, atomic_consume_side_effect=over_quota
+        )
+
+        results = await self._fire(service, mock_uow, 4)
+
+        # Each waiter retries the charge itself and gets the real answer, not a timeout.
+        assert all(isinstance(r, QuotaExceededError) for r in results), results
+
+    async def test_a_key_stuck_in_flight_answers_409_instead_of_charging_again(
+        self,
+        mock_config: IdentityPlanKitConfig,
+        state_store_manager: StateStoreManager,
+    ):
+        from identity_plan_kit.plans.domain.exceptions import IdempotencyKeyInProgressError
+        from identity_plan_kit.plans.services import plan_service as plan_service_module
+
+        service, mock_uow = _create_service_with_state_store(mock_config, state_store_manager)
+        # A first attempt that is still running (or whose process died mid-charge).
+        lock_key = (
+            f"{plan_service_module.QUOTA_IDEMPOTENCY_PREFIX}{TEST_USER_ID}:api_calls:10:double-click"
+            f"{plan_service_module.QUOTA_IDEMPOTENCY_IN_FLIGHT_SUFFIX}"
+        )
+        await state_store_manager.store.increment(lock_key, ttl_seconds=60)
+
+        with patch.object(plan_service_module, "QUOTA_IDEMPOTENCY_WAIT_SECONDS", 0.2):
+            results = await self._fire(service, mock_uow, 1)
+
+        assert isinstance(results[0], IdempotencyKeyInProgressError), results
+        assert results[0].status_code == 409
+        assert mock_uow.usage.atomic_check_and_consume.call_count == 0

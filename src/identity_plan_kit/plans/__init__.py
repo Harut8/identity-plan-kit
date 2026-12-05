@@ -10,6 +10,7 @@ from identity_plan_kit.plans.domain.entities import Feature, Plan, PlanLimit, Us
 from identity_plan_kit.plans.domain.exceptions import (
     FeatureNotAvailableError,
     FeatureNotFoundError,
+    IdempotencyKeyInProgressError,
     InvalidCustomLimitsError,
     InvalidPlanDatesError,
     PlanAssignmentError,
@@ -33,6 +34,7 @@ __all__ = [
     "FeatureNotFoundError",
     # Dependencies
     "FeatureUsage",
+    "IdempotencyKeyInProgressError",
     "InvalidCustomLimitsError",
     "InvalidPlanDatesError",
     "Plan",

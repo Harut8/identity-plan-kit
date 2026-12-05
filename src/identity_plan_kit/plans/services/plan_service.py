@@ -19,6 +19,7 @@ from identity_plan_kit.plans.domain.exceptions import (
     FeatureNotAvailableError,
     FeatureNotFoundError,
     ForeignKeyViolationError,
+    IdempotencyKeyInProgressError,
     InvalidCustomLimitsError,
     InvalidPlanDatesError,
     PlanAuthorizationError,
@@ -41,6 +42,13 @@ AuthorizationCallback = Callable[[str, UUID, dict[str, Any] | None], Awaitable[b
 
 # Prefix for quota idempotency keys in state store
 QUOTA_IDEMPOTENCY_PREFIX = "quota_idem:"
+# Claim held by the one request charging for an idempotency key.
+QUOTA_IDEMPOTENCY_IN_FLIGHT_SUFFIX = ":in_flight"
+# Outlives any charge (UoW timeouts) and frees the key of an owner that crashed.
+QUOTA_IDEMPOTENCY_IN_FLIGHT_TTL_SECONDS = 30
+# How long a duplicate waits for the owner's result before answering 409.
+QUOTA_IDEMPOTENCY_WAIT_SECONDS = 10.0
+QUOTA_IDEMPOTENCY_POLL_SECONDS = 0.05
 
 # Bound on per-key fetch lock dicts to prevent unbounded growth under
 # high-cardinality user_id / plan_code traffic.
@@ -578,164 +586,228 @@ class PlanService:
                     exc_info=True,
                 )
 
-        # Check user plan cache first
-        cached_user_plan = await self._user_plan_cache.get(user_id)
-        user_plan: UserPlan | None = None
-        plan: Plan | None = None
-
-        if cached_user_plan is not None:
-            user_plan, plan = cached_user_plan
-            logger.debug(
-                "user_plan_cache_hit",
-                user_id=str(user_id),
-                plan_code=user_plan.plan_code,
+        # Exactly one in-flight request charges for a key. Duplicates that arrive
+        # while it runs (double-click, proxy retry) wait for its result instead of
+        # all missing the cache above and charging again.
+        in_flight_key: str | None = None
+        if cache_key and idem_store is not None:
+            usage_from_owner, in_flight_key = await self._claim_idempotency_key(
+                idem_store, cache_key, feature_code
             )
-
-        # Captured on cache-miss path so we can populate the cache after the UoW
-        # commits (cache-standards.md: writes happen outside the transaction).
-        plan_to_cache: tuple[UserPlan, Plan, float] | None = None
+            if usage_from_owner is not None:
+                return usage_from_owner
 
         try:
-            async with self._create_uow(session=session) as uow:
-                # If not in cache, fetch from database
-                if user_plan is None or plan is None:
-                    fetch_ts = self._user_plan_cache.get_fetch_timestamp()
-                    plan_result = await uow.plans.get_user_active_plan_with_details(user_id)
-                    if plan_result is None:
-                        raise UserPlanNotFoundError()
+            # Check user plan cache first
+            cached_user_plan = await self._user_plan_cache.get(user_id)
+            user_plan: UserPlan | None = None
+            plan: Plan | None = None
 
-                    user_plan, plan = plan_result
-                    plan_to_cache = (user_plan, plan, fetch_ts)
+            if cached_user_plan is not None:
+                user_plan, plan = cached_user_plan
+                logger.debug(
+                    "user_plan_cache_hit",
+                    user_id=str(user_id),
+                    plan_code=user_plan.plan_code,
+                )
 
-                if user_plan.is_expired:
-                    # Cache invalidation is deferred to the except branch
-                    # below so it happens after the UoW exits — writes
-                    # (including invalidations) must happen outside the
-                    # transaction per cache-standards.md.
-                    raise PlanExpiredError()  # noqa: TRY301
+            # Captured on cache-miss path so we can populate the cache after the UoW
+            # commits (cache-standards.md: writes happen outside the transaction).
+            plan_to_cache: tuple[UserPlan, Plan, float] | None = None
 
-                # Extract limit from already-loaded plan (no extra query needed)
-                limit = plan.get_feature_limit(feature_code)
-                if limit is None:
-                    raise FeatureNotAvailableError(feature_code, user_plan.plan_code)
+            try:
+                async with self._create_uow(session=session) as uow:
+                    # If not in cache, fetch from database
+                    if user_plan is None or plan is None:
+                        fetch_ts = self._user_plan_cache.get_fetch_timestamp()
+                        plan_result = await uow.plans.get_user_active_plan_with_details(user_id)
+                        if plan_result is None:
+                            raise UserPlanNotFoundError()
 
-                # Check for custom limit override
-                custom_limit = user_plan.get_custom_limit(feature_code)
-                effective_limit = custom_limit if custom_limit is not None else limit.limit
+                        user_plan, plan = plan_result
+                        plan_to_cache = (user_plan, plan, fetch_ts)
 
-                # Atomic check-and-consume (fixes TOCTOU race condition)
-                try:
-                    new_usage = await uow.usage.atomic_check_and_consume(
-                        user_plan_id=user_plan.id,
-                        feature_id=limit.feature_id,
-                        amount=amount,
-                        limit=effective_limit,
-                        period=limit.period,
-                    )
-                except QuotaExceededInRepoError as e:
-                    logger.warning(
-                        "quota_exceeded",
-                        user_id=str(user_id),
-                        feature=feature_code,
-                        used=e.current_usage,
-                        limit=e.limit,
-                        requested=e.requested,
-                    )
-                    raise QuotaExceededError(
+                    if user_plan.is_expired:
+                        # Cache invalidation is deferred to the except branch
+                        # below so it happens after the UoW exits — writes
+                        # (including invalidations) must happen outside the
+                        # transaction per cache-standards.md.
+                        raise PlanExpiredError()  # noqa: TRY301
+
+                    # Extract limit from already-loaded plan (no extra query needed)
+                    limit = plan.get_feature_limit(feature_code)
+                    if limit is None:
+                        raise FeatureNotAvailableError(feature_code, user_plan.plan_code)
+
+                    # Check for custom limit override
+                    custom_limit = user_plan.get_custom_limit(feature_code)
+                    effective_limit = custom_limit if custom_limit is not None else limit.limit
+
+                    # Atomic check-and-consume (fixes TOCTOU race condition)
+                    try:
+                        new_usage = await uow.usage.atomic_check_and_consume(
+                            user_plan_id=user_plan.id,
+                            feature_id=limit.feature_id,
+                            amount=amount,
+                            limit=effective_limit,
+                            period=limit.period,
+                        )
+                    except QuotaExceededInRepoError as e:
+                        logger.warning(
+                            "quota_exceeded",
+                            user_id=str(user_id),
+                            feature=feature_code,
+                            used=e.current_usage,
+                            limit=e.limit,
+                            requested=e.requested,
+                        )
+                        raise QuotaExceededError(
+                            feature_code=feature_code,
+                            limit=e.limit,
+                            used=e.current_usage,
+                            period=limit.period.value if limit.period else None,
+                        ) from e
+
+                    # UoW commits automatically
+                    if effective_limit == -1:
+                        logger.debug(
+                            "quota_consumed_unlimited",
+                            user_id=str(user_id),
+                            feature=feature_code,
+                            amount=amount,
+                        )
+                        remaining = -1
+                    else:
+                        logger.info(
+                            "quota_consumed",
+                            user_id=str(user_id),
+                            feature=feature_code,
+                            amount=amount,
+                            used=new_usage,
+                            limit=effective_limit,
+                        )
+                        remaining = effective_limit - new_usage
+
+                    usage_info = UsageInfo(
                         feature_code=feature_code,
-                        limit=e.limit,
-                        used=e.current_usage,
-                        period=limit.period.value if limit.period else None,
-                    ) from e
-
-                # UoW commits automatically
-                if effective_limit == -1:
-                    logger.debug(
-                        "quota_consumed_unlimited",
-                        user_id=str(user_id),
-                        feature=feature_code,
-                        amount=amount,
-                    )
-                    remaining = -1
-                else:
-                    logger.info(
-                        "quota_consumed",
-                        user_id=str(user_id),
-                        feature=feature_code,
-                        amount=amount,
                         used=new_usage,
                         limit=effective_limit,
+                        period=limit.period.value if limit.period else None,
+                        remaining=remaining,
                     )
-                    remaining = effective_limit - new_usage
+            except PlanExpiredError:
+                # Cache invalidation happens AFTER the UoW exits and rolls back.
+                # The cache layer rejects stale writes via fetch-timestamp guards,
+                # so this can't be observed by other coroutines mid-rollback.
+                await self._user_plan_cache.invalidate(user_id)
+                raise
 
-                usage_info = UsageInfo(
-                    feature_code=feature_code,
-                    used=new_usage,
-                    limit=effective_limit,
-                    period=limit.period.value if limit.period else None,
-                    remaining=remaining,
-                )
-        except PlanExpiredError:
-            # Cache invalidation happens AFTER the UoW exits and rolls back.
-            # The cache layer rejects stale writes via fetch-timestamp guards,
-            # so this can't be observed by other coroutines mid-rollback.
-            await self._user_plan_cache.invalidate(user_id)
-            raise
+            # Populate the user-plan cache after UoW commit. Writing inside the
+            # UoW would expose pre-commit data to other readers if the commit
+            # later rolled back. Skip with an external session: the caller owns
+            # the transaction, so nothing has committed yet and we could be
+            # caching data the caller still rolls back.
+            if plan_to_cache is not None and session is None:
+                cached_user_plan, cached_plan, cached_fetch_ts = plan_to_cache
+                try:
+                    await self._user_plan_cache.set(
+                        user_id,
+                        cached_user_plan,
+                        cached_plan,
+                        fetched_at=cached_fetch_ts,
+                    )
+                except Exception:
+                    logger.warning(
+                        "user_plan_cache_set_failed",
+                        user_id=str(user_id),
+                        exc_info=True,
+                    )
 
-        # Populate the user-plan cache after UoW commit. Writing inside the
-        # UoW would expose pre-commit data to other readers if the commit
-        # later rolled back. Skip with an external session: the caller owns
-        # the transaction, so nothing has committed yet and we could be
-        # caching data the caller still rolls back.
-        if plan_to_cache is not None and session is None:
-            cached_user_plan, cached_plan, cached_fetch_ts = plan_to_cache
-            try:
-                await self._user_plan_cache.set(
-                    user_id,
-                    cached_user_plan,
-                    cached_plan,
-                    fetched_at=cached_fetch_ts,
-                )
-            except Exception:
-                logger.warning(
-                    "user_plan_cache_set_failed",
-                    user_id=str(user_id),
-                    exc_info=True,
-                )
-
-        # Cache idempotency result AFTER UoW commit. If we wrote inside the
-        # UoW and the commit later failed, retries would return a phantom
-        # successful UsageInfo without the quota having actually been
-        # consumed.
-        if cache_key and idem_store is not None:
-            try:
-                await idem_store.set(
-                    cache_key,
-                    {
-                        "feature_code": usage_info.feature_code,
-                        "used": usage_info.used,
-                        "limit": usage_info.limit,
-                        "period": usage_info.period,
-                        "remaining": usage_info.remaining,
-                    },
-                    ttl_seconds=self._config.quota_idempotency_ttl_seconds,
-                )
-                logger.debug(
-                    "quota_idempotency_cached",
-                    idempotency_key=idempotency_key,
-                    user_id=str(user_id),
-                    feature=feature_code,
-                    ttl=self._config.quota_idempotency_ttl_seconds,
-                )
-            except Exception:
-                # State store errors should not fail the operation
-                logger.warning(
-                    "quota_idempotency_cache_write_error",
-                    idempotency_key=idempotency_key,
-                    exc_info=True,
-                )
+            # Cache idempotency result AFTER UoW commit. If we wrote inside the
+            # UoW and the commit later failed, retries would return a phantom
+            # successful UsageInfo without the quota having actually been
+            # consumed.
+            if cache_key and idem_store is not None:
+                try:
+                    await idem_store.set(
+                        cache_key,
+                        {
+                            "feature_code": usage_info.feature_code,
+                            "used": usage_info.used,
+                            "limit": usage_info.limit,
+                            "period": usage_info.period,
+                            "remaining": usage_info.remaining,
+                        },
+                        ttl_seconds=self._config.quota_idempotency_ttl_seconds,
+                    )
+                    logger.debug(
+                        "quota_idempotency_cached",
+                        idempotency_key=idempotency_key,
+                        user_id=str(user_id),
+                        feature=feature_code,
+                        ttl=self._config.quota_idempotency_ttl_seconds,
+                    )
+                except Exception:
+                    # State store errors should not fail the operation
+                    logger.warning(
+                        "quota_idempotency_cache_write_error",
+                        idempotency_key=idempotency_key,
+                        exc_info=True,
+                    )
+        finally:
+            if in_flight_key and idem_store is not None:
+                try:
+                    await idem_store.delete(in_flight_key)
+                except Exception:
+                    # The claim expires on its own TTL.
+                    logger.warning("quota_idempotency_release_error", exc_info=True)
 
         return usage_info
+
+    async def _claim_idempotency_key(
+        self, store: StateStore, cache_key: str, feature_code: str
+    ) -> tuple[UsageInfo | None, str | None]:
+        """Become the one request that charges for ``cache_key``, or wait for its result.
+
+        Returns ``(result, None)`` when another request already charged, or
+        ``(None, in_flight_key)`` when this request must charge and then release
+        the claim. Raises ``IdempotencyKeyInProgressError`` when the owner neither
+        finishes nor fails within ``QUOTA_IDEMPOTENCY_WAIT_SECONDS``.
+        """
+
+        async def owner_result() -> UsageInfo | None:
+            cached = await store.get(cache_key)
+            if isinstance(cached, dict) and cached.get("feature_code") == feature_code:
+                return _usage_info_from_cached(cached, feature_code)
+            return None
+
+        in_flight_key = f"{cache_key}{QUOTA_IDEMPOTENCY_IN_FLIGHT_SUFFIX}"
+        deadline = time.monotonic() + QUOTA_IDEMPOTENCY_WAIT_SECONDS
+        while True:
+            try:
+                claimed = (
+                    await store.increment(
+                        in_flight_key, ttl_seconds=QUOTA_IDEMPOTENCY_IN_FLIGHT_TTL_SECONDS
+                    )
+                    == 1
+                )
+                # Re-read after claiming too: the owner may have finished and
+                # released between this request's first cache read and its claim.
+                result = await owner_result()
+                if claimed and result is not None:
+                    await store.delete(in_flight_key)
+            except Exception:
+                # Same policy as a failed cache read: never block the charge on
+                # a state-store outage.
+                logger.warning("quota_idempotency_claim_error", exc_info=True)
+                return None, None
+            if result is not None:
+                return result, None
+            if claimed:
+                return None, in_flight_key
+            if time.monotonic() >= deadline:
+                raise IdempotencyKeyInProgressError()
+            await asyncio.sleep(QUOTA_IDEMPOTENCY_POLL_SECONDS)
 
     async def get_usage_info(
         self,

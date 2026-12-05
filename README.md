@@ -200,6 +200,12 @@ result = await kit.plan_service.check_and_consume_quota(
 )
 ```
 
+Duplicates that arrive while the first request is still charging (a double-click,
+a proxy retry) wait for its result and return it, so one key is charged once even
+when the requests run at the same time. If the first request fails, the next
+duplicate charges for real. A duplicate still waiting after 10 s gets
+`IdempotencyKeyInProgressError` (409 `IDEMPOTENCY_KEY_IN_PROGRESS`): retry it.
+
 ---
 
 ## Installation

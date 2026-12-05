@@ -137,6 +137,14 @@ class QuotaExceededError(RateLimitError):
         return self.limit - self.used
 
 
+class IdempotencyKeyInProgressError(BaseError):
+    """A charge with this idempotency key is still running; retry shortly for its result."""
+
+    code = "IDEMPOTENCY_KEY_IN_PROGRESS"
+    message = "A request with this idempotency key is still being processed"
+    status_code = 409
+
+
 class InvalidPlanDatesError(PlanError):
     """Invalid plan date range."""
 
