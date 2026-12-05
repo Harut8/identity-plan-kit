@@ -52,6 +52,10 @@ class RefreshTokenModel(BaseModel):
         DateTime(timezone=True),
         nullable=True,
     )
+    revoked_reason: Mapped[str | None] = mapped_column(
+        String(32),
+        nullable=True,
+    )
     user_agent: Mapped[str | None] = mapped_column(
         Text,
         nullable=True,

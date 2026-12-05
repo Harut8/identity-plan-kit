@@ -1,0 +1,281 @@
+"""End-to-end refresh-token reuse detection against a real database.
+
+Drives the real ``AuthService`` (real UoW, repositories, Postgres) through
+every way a refresh token gets revoked, then replays it, and checks whether
+the account is deactivated.
+
+Regression for the prod incident (2026-11-29 → 2026-12-05): a theft response
+revoked every session of a user; days later an idle phone refreshed with its
+bulk-revoked token, which looked like a replayed rotated token, and the
+(reactivated) user was deactivated again. Only a replayed ROTATED token may
+escalate; every other revoked token must end the session quietly — without
+relying on Redis state.
+"""
+
+from __future__ import annotations
+
+from collections.abc import AsyncGenerator
+from datetime import UTC, datetime, timedelta
+from unittest.mock import patch
+from uuid import UUID, uuid4
+
+import pytest
+from sqlalchemy import select, text, update
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from identity_plan_kit.auth.domain.entities import TokenRevokeReason
+from identity_plan_kit.auth.domain.exceptions import TokenInvalidError, UserInactiveError
+from identity_plan_kit.auth.models.refresh_token import RefreshTokenModel
+from identity_plan_kit.auth.models.user import UserModel
+from identity_plan_kit.auth.services.auth_service import AuthService
+from identity_plan_kit.config import IdentityPlanKitConfig
+from identity_plan_kit.rbac.models.role import RoleModel
+from identity_plan_kit.shared.security import hash_token
+from identity_plan_kit.shared.state_store import InMemoryStateStore
+
+pytest.importorskip("testcontainers")
+
+
+class _Env:
+    """Real service + user + a swappable state store (simulates TTL expiry)."""
+
+    def __init__(
+        self,
+        service: AuthService,
+        session_factory: async_sessionmaker[AsyncSession],
+        user_id: UUID,
+    ) -> None:
+        self.service = service
+        self.session_factory = session_factory
+        self.user_id = user_id
+        self.store = InMemoryStateStore()
+
+    def forget_cache(self) -> None:
+        """Drop all state-store entries (idempotency cache expired / Redis lost)."""
+        self.store = InMemoryStateStore()
+
+    async def login(self, device: str) -> str:
+        """Issue a fresh session for a device; returns its refresh token."""
+        async with self.service._create_uow() as uow:
+            user = await uow.users.get_by_id(self.user_id)
+            assert user is not None
+            _, refresh = await self.service._create_and_store_tokens(
+                user=user, token_repo=uow.tokens, user_agent=device
+            )
+        return refresh
+
+    async def refresh(self, token: str) -> str:
+        _, _, new_refresh = await self.service.refresh_tokens(token)
+        return new_refresh
+
+    async def age_revocation(self, token: str, days: int = 6) -> None:
+        """Move a token's revocation into the past, beyond the grace window."""
+        async with self.session_factory() as session, session.begin():
+            await session.execute(
+                update(RefreshTokenModel)
+                .where(RefreshTokenModel.token_hash == hash_token(token))
+                .values(revoked_at=datetime.now(UTC) - timedelta(days=days))
+            )
+
+    async def token_row(self, token: str) -> RefreshTokenModel:
+        async with self.session_factory() as session:
+            row = await session.scalar(
+                select(RefreshTokenModel).where(RefreshTokenModel.token_hash == hash_token(token))
+            )
+            assert row is not None
+            return row
+
+    async def is_active(self) -> bool:
+        async with self.session_factory() as session:
+            return bool(
+                await session.scalar(
+                    select(UserModel.is_active).where(UserModel.id == self.user_id)
+                )
+            )
+
+    async def reactivate(self) -> None:
+        async with self.session_factory() as session, session.begin():
+            await session.execute(
+                update(UserModel).where(UserModel.id == self.user_id).values(is_active=True)
+            )
+
+
+@pytest.fixture
+async def env(
+    session_factory: async_sessionmaker[AsyncSession],
+    database_url: str,
+) -> AsyncGenerator[_Env, None]:
+    suffix = uuid4().hex[:10]
+    async with session_factory() as session, session.begin():
+        role = RoleModel(code=f"reuse_{suffix}", name="Reuse Test")
+        session.add(role)
+        await session.flush()
+        user = UserModel(
+            email=f"reuse_{suffix}@example.com",
+            role_id=role.id,
+            display_name="Reuse Test",
+            is_active=True,
+            is_verified=True,
+        )
+        session.add(user)
+        await session.flush()
+        user_id, role_id = user.id, role.id
+
+    config = IdentityPlanKitConfig(
+        database_url=database_url,
+        secret_key="test-secret-key-that-is-at-least-32-characters-long",
+        google_client_id="test-client-id",
+        google_client_secret="test-client-secret",
+        google_redirect_uri="http://localhost/callback",
+    )
+    environment = _Env(AuthService(config, session_factory), session_factory, user_id)
+
+    with patch(
+        "identity_plan_kit.auth.services.auth_service.get_state_store",
+        side_effect=lambda: environment.store,
+    ):
+        yield environment
+
+    async with session_factory() as session, session.begin():
+        await session.execute(text("DELETE FROM users WHERE id = :id").bindparams(id=user_id))
+        await session.execute(text("DELETE FROM roles WHERE id = :id").bindparams(id=role_id))
+
+
+class TestRotationRecordsReason:
+    async def test_rotation_marks_old_token_rotated(self, env: _Env) -> None:
+        old = await env.login("mac")
+        new = await env.refresh(old)
+
+        old_row = await env.token_row(old)
+        assert old_row.revoked_at is not None
+        assert old_row.revoked_reason == TokenRevokeReason.ROTATED
+        assert (await env.token_row(new)).revoked_at is None
+
+    async def test_logout_marks_token_logout(self, env: _Env) -> None:
+        token = await env.login("mac")
+        await env.service.logout(env.user_id, refresh_token=token)
+
+        assert (await env.token_row(token)).revoked_reason == TokenRevokeReason.LOGOUT
+
+    async def test_logout_everywhere_marks_all_tokens(self, env: _Env) -> None:
+        mac = await env.login("mac")
+        phone = await env.login("phone")
+        await env.service.logout(env.user_id, everywhere=True)
+
+        for token in (mac, phone):
+            assert (await env.token_row(token)).revoked_reason == TokenRevokeReason.LOGOUT_ALL
+
+
+class TestRealTheftStillEscalates:
+    async def test_replayed_rotated_token_deactivates_and_revokes_all(self, env: _Env) -> None:
+        phone = await env.login("phone")
+        stolen = await env.login("mac")
+        await env.refresh(stolen)  # legit client rotates; attacker keeps the old one
+        await env.age_revocation(stolen, days=1)
+        env.forget_cache()
+
+        with pytest.raises(TokenInvalidError, match="account secured"):
+            await env.refresh(stolen)
+
+        assert await env.is_active() is False
+        phone_row = await env.token_row(phone)
+        assert phone_row.revoked_reason == TokenRevokeReason.REUSE_DETECTED
+
+    async def test_retry_within_grace_window_is_not_theft(self, env: _Env) -> None:
+        token = await env.login("mac")
+        await env.refresh(token)
+        env.forget_cache()  # idempotency entry missing, revocation still recent
+
+        with pytest.raises(TokenInvalidError, match="already been used"):
+            await env.refresh(token)
+
+        assert await env.is_active() is True
+
+
+class TestIntentionalRevocationEndsSession:
+    async def test_incident_idle_device_after_theft_response(self, env: _Env) -> None:
+        """11-29 theft response → reactivation → 12-05 idle phone refresh."""
+        phone = await env.login("phone")
+        mac = await env.login("mac")
+        await env.refresh(mac)
+        await env.age_revocation(mac, days=1)
+        env.forget_cache()
+        with pytest.raises(TokenInvalidError):
+            await env.refresh(mac)  # first (false-positive) theft response
+        assert await env.is_active() is False
+
+        await env.reactivate()  # admin restores the account
+        await env.age_revocation(phone, days=6)  # phone idles for 6 days
+        env.forget_cache()
+
+        with pytest.raises(TokenInvalidError, match="Session ended"):
+            await env.refresh(phone)
+
+        assert await env.is_active() is True
+
+    async def test_stale_tab_after_logout(self, env: _Env) -> None:
+        token = await env.login("mac")
+        await env.service.logout(env.user_id, refresh_token=token)
+        await env.age_revocation(token)
+        env.forget_cache()
+
+        with pytest.raises(TokenInvalidError, match="Session ended"):
+            await env.refresh(token)
+
+        assert await env.is_active() is True
+
+    async def test_other_device_after_logout_everywhere_without_redis(self, env: _Env) -> None:
+        """No state-store data at all (Redis flushed/evicted) — DB alone decides."""
+        await env.login("mac")
+        phone = await env.login("phone")
+        await env.service.logout(env.user_id, everywhere=True)
+        await env.age_revocation(phone)
+        env.forget_cache()
+
+        with pytest.raises(TokenInvalidError, match="Session ended"):
+            await env.refresh(phone)
+
+        assert await env.is_active() is True
+
+    async def test_legacy_row_without_reason(self, env: _Env) -> None:
+        """Rows revoked before the migration have NULL reason → ended session."""
+        token = await env.login("phone")
+        async with env.session_factory() as session, session.begin():
+            await session.execute(
+                update(RefreshTokenModel)
+                .where(RefreshTokenModel.token_hash == hash_token(token))
+                .values(
+                    revoked_at=datetime.now(UTC) - timedelta(days=6),
+                    revoked_reason=None,
+                )
+            )
+
+        with pytest.raises(TokenInvalidError, match="Session ended"):
+            await env.refresh(token)
+
+        assert await env.is_active() is True
+
+    async def test_session_ended_does_not_touch_other_live_sessions(self, env: _Env) -> None:
+        stale = await env.login("old-tab")
+        live = await env.login("mac")
+        await env.service.logout(env.user_id, refresh_token=stale)
+        await env.age_revocation(stale)
+        env.forget_cache()
+
+        with pytest.raises(TokenInvalidError, match="Session ended"):
+            await env.refresh(stale)
+
+        # The live session keeps working.
+        assert await env.refresh(live)
+
+
+class TestInactiveUser:
+    async def test_deactivated_user_cannot_rotate(self, env: _Env) -> None:
+        token = await env.login("mac")
+        async with env.session_factory() as session, session.begin():
+            await session.execute(
+                update(UserModel).where(UserModel.id == env.user_id).values(is_active=False)
+            )
+
+        with pytest.raises(UserInactiveError):
+            await env.refresh(token)

@@ -18,7 +18,7 @@ from uuid import UUID
 
 import pytest
 
-from identity_plan_kit.auth.domain.entities import RefreshToken, User
+from identity_plan_kit.auth.domain.entities import RefreshToken, TokenRevokeReason, User
 from identity_plan_kit.auth.domain.exceptions import (
     TokenExpiredError,
     TokenInvalidError,
@@ -500,6 +500,7 @@ class TestTokenTheftDetection:
             expires_at=datetime.now(UTC) + timedelta(days=30),
             created_at=datetime.now(UTC) - timedelta(hours=1),
             revoked_at=datetime.now(UTC) - timedelta(minutes=30),  # Already revoked!
+            revoked_reason=TokenRevokeReason.ROTATED,
         )
 
         active_user = User(
@@ -536,7 +537,9 @@ class TestTokenTheftDetection:
                 await service.refresh_tokens(refresh_token)
 
         # Verify security response
-        mock_uow.tokens.revoke_all_for_user.assert_called_once_with(mock_user.id)
+        mock_uow.tokens.revoke_all_for_user.assert_called_once_with(
+            mock_user.id, TokenRevokeReason.REUSE_DETECTED
+        )
         mock_uow.users.deactivate.assert_called_once_with(
             mock_user.id, reason="token_theft_suspected"
         )

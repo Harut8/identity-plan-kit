@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from enum import StrEnum
 from typing import Any, ClassVar
 from uuid import UUID
 
@@ -100,6 +101,19 @@ class UserProvider:
             raise ValueError(f"Invalid provider code: {self.code}")
 
 
+class TokenRevokeReason(StrEnum):
+    """Why a refresh token was revoked.
+
+    Only ``ROTATED`` tokens signal theft when replayed: every other reason
+    means the session was ended on purpose, so a replay is a stale client.
+    """
+
+    ROTATED = "rotated"
+    LOGOUT = "logout"
+    LOGOUT_ALL = "logout_all"
+    REUSE_DETECTED = "reuse_detected"
+
+
 @dataclass
 class RefreshToken:
     """
@@ -114,6 +128,7 @@ class RefreshToken:
     expires_at: datetime
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     revoked_at: datetime | None = None
+    revoked_reason: str | None = None
     user_agent: str | None = None
     ip_address: str | None = None
 

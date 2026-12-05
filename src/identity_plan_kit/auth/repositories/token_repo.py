@@ -9,7 +9,7 @@ from uuid import UUID
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from identity_plan_kit.auth.domain.entities import RefreshToken
+from identity_plan_kit.auth.domain.entities import RefreshToken, TokenRevokeReason
 from identity_plan_kit.auth.models.refresh_token import RefreshTokenModel
 from identity_plan_kit.shared.logging import get_logger
 from identity_plan_kit.shared.repository import BaseRepository, affected_rows
@@ -135,19 +135,19 @@ class RefreshTokenRepository(BaseRepository[M, E]):
 
         return self._to_entity(model)
 
-    async def revoke(self, token_id: UUID) -> None:
+    async def revoke(self, token_id: UUID, reason: TokenRevokeReason) -> None:
         """Revoke a refresh token."""
         stmt = (
             update(self._model_class)
             .where(self._model_class.id == token_id)
-            .values(revoked_at=datetime.now(UTC))
+            .values(revoked_at=datetime.now(UTC), revoked_reason=reason)
         )
         await self._session.execute(stmt)
         await self._session.flush()
 
-        logger.info("refresh_token_revoked", token_id=str(token_id))
+        logger.info("refresh_token_revoked", token_id=str(token_id), reason=reason)
 
-    async def revoke_all_for_user(self, user_id: UUID) -> int:
+    async def revoke_all_for_user(self, user_id: UUID, reason: TokenRevokeReason) -> int:
         """Revoke all refresh tokens for a user."""
         stmt = (
             update(self._model_class)
@@ -155,7 +155,7 @@ class RefreshTokenRepository(BaseRepository[M, E]):
                 self._model_class.user_id == user_id,
                 self._model_class.revoked_at.is_(None),
             )
-            .values(revoked_at=datetime.now(UTC))
+            .values(revoked_at=datetime.now(UTC), revoked_reason=reason)
         )
         result = await self._session.execute(stmt)
         await self._session.flush()

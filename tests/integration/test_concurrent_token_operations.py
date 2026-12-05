@@ -23,6 +23,7 @@ from sqlalchemy.ext.asyncio import (
     async_sessionmaker,
 )
 
+from identity_plan_kit.auth.domain.entities import TokenRevokeReason
 from identity_plan_kit.auth.models.refresh_token import RefreshTokenModel
 from identity_plan_kit.auth.models.user import UserModel
 from identity_plan_kit.auth.repositories.token_repo import RefreshTokenRepository
@@ -92,7 +93,7 @@ class TestConcurrentTokenRefresh:
             async with session_factory() as session:
                 async with session.begin():
                     repo = RefreshTokenRepository(session)
-                    return await repo.revoke_all_for_user(user_id)
+                    return await repo.revoke_all_for_user(user_id, TokenRevokeReason.LOGOUT_ALL)
 
         # Fire 10 concurrent revoke_all requests
         tasks = [revoke_all() for _ in range(10)]
@@ -154,7 +155,7 @@ class TestConcurrentTokenRefresh:
             async with session_factory() as session:
                 async with session.begin():
                     repo = RefreshTokenRepository(session)
-                    await repo.revoke(token_id)
+                    await repo.revoke(token_id, TokenRevokeReason.LOGOUT)
                     return True
 
         # Fire concurrent revocation requests
@@ -427,7 +428,7 @@ class TestTokenRevocationAndLookupRace:
             async with session_factory() as session:
                 async with session.begin():
                     repo = RefreshTokenRepository(session)
-                    count = await repo.revoke_all_for_user(user_id)
+                    count = await repo.revoke_all_for_user(user_id, TokenRevokeReason.LOGOUT_ALL)
                     async with results_lock:
                         revoke_results.append(count)
 

@@ -79,12 +79,19 @@ IPK_REQUIRE_REDIS=true  # Fail-fast if Redis unavailable
 
 ### Token Theft Protection
 
-When a refresh token is used **after being revoked**, IPK assumes token theft:
+When a **rotated** refresh token is replayed after the concurrency grace window
+(`token_refresh_idempotency_ttl_seconds`), IPK assumes token theft:
 1. ALL tokens for that user are revoked
 2. User account is **automatically deactivated**
 3. User must contact support to reactivate
 
 This is intentional security behavior, not a bug.
+
+Tokens revoked on purpose — logout, "log out everywhere", or a previous theft
+response — are recorded with a `revoked_reason`. Replaying one of those (a stale
+tab, an idle device) only returns `401 Session ended`; it never deactivates the
+account. Tokens revoked before migration `008_token_revoked_reason` have no
+reason and are treated the same way.
 
 ### Webhook Idempotency (NOT Auto-Handled)
 

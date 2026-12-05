@@ -13,7 +13,7 @@ from uuid import UUID
 
 import pytest
 
-from identity_plan_kit.auth.domain.entities import RefreshToken, User
+from identity_plan_kit.auth.domain.entities import RefreshToken, TokenRevokeReason, User
 from identity_plan_kit.auth.domain.exceptions import (
     MetadataValidationError,
     TokenExpiredError,
@@ -229,7 +229,7 @@ class TestRefreshTokens:
         assert new_refresh != refresh_token  # Token rotated
 
         # Verify old token was revoked
-        mock_uow.tokens.revoke.assert_called_once_with(stored_token.id)
+        mock_uow.tokens.revoke.assert_called_once_with(stored_token.id, TokenRevokeReason.ROTATED)
 
         # Verify idempotency cache was set
         mock_state_store.set.assert_called_once()
@@ -355,6 +355,7 @@ class TestRefreshTokens:
             expires_at=datetime.now(UTC) + timedelta(days=30),
             created_at=datetime.now(UTC) - timedelta(hours=1),
             revoked_at=datetime.now(UTC) - timedelta(minutes=30),  # Already revoked!
+            revoked_reason=TokenRevokeReason.ROTATED,
         )
 
         # Active user that should be deactivated
@@ -392,7 +393,9 @@ class TestRefreshTokens:
                 await service.refresh_tokens(refresh_token)
 
         # Verify all tokens were revoked
-        mock_uow.tokens.revoke_all_for_user.assert_called_once_with(mock_user.id)
+        mock_uow.tokens.revoke_all_for_user.assert_called_once_with(
+            mock_user.id, TokenRevokeReason.REUSE_DETECTED
+        )
 
         # Verify user was deactivated (P1 security fix)
         mock_uow.users.deactivate.assert_called_once_with(
@@ -472,7 +475,7 @@ class TestLogout:
         with patch.object(service, "_create_uow", return_value=mock_uow):
             await service.logout(mock_user.id, refresh_token=refresh_token)
 
-        mock_uow.tokens.revoke.assert_called_once_with(stored_token.id)
+        mock_uow.tokens.revoke.assert_called_once_with(stored_token.id, TokenRevokeReason.LOGOUT)
 
     async def test_logout_all_sessions(
         self,
@@ -491,7 +494,9 @@ class TestLogout:
         with patch.object(service, "_create_uow", return_value=mock_uow):
             await service.logout(mock_user.id, everywhere=True)
 
-        mock_uow.tokens.revoke_all_for_user.assert_called_once_with(mock_user.id)
+        mock_uow.tokens.revoke_all_for_user.assert_called_once_with(
+            mock_user.id, TokenRevokeReason.LOGOUT_ALL
+        )
 
     async def test_logout_with_nonexistent_token(
         self,

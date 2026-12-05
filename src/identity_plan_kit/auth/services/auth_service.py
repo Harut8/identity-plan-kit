@@ -13,7 +13,7 @@ from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from identity_plan_kit.auth.cache.auth_cache import AbstractAuthCache
-from identity_plan_kit.auth.domain.entities import User
+from identity_plan_kit.auth.domain.entities import TokenRevokeReason, User
 from identity_plan_kit.auth.domain.exceptions import (
     MetadataValidationError,
     OAuthError,
@@ -76,20 +76,6 @@ def _cached_str(payload: dict[str, object], key: str) -> str | None:
 
 # Key prefix for refresh idempotency tracking
 REFRESH_IDEMPOTENCY_PREFIX = "token_refresh:"
-
-# Key prefix for logout tombstones. Set by ``logout()``; checked by
-# ``refresh_tokens()`` before firing the reuse-detection branch so a stale
-# multi-tab refresh that arrives *after* a legitimate logout is rejected as
-# "session ended" instead of being escalated to suspected theft (which would
-# deactivate the user's account).
-LOGOUT_TOMBSTONE_PREFIX = "logout_tombstone:"
-
-# Key prefix for per-user logout tombstones. Set by ``logout(everywhere=True)``
-# (which revokes every token but cannot enumerate token hashes — only hashes are
-# stored); checked in the revoked-token branch of ``refresh_tokens()`` so a
-# stale tab's silent refresh after "log out everywhere" is rejected as
-# "session ended" instead of escalating to theft detection.
-LOGOUT_TOMBSTONE_USER_PREFIX = "logout_tombstone_user:"
 
 # Minimum password length for security (module-level constant per conventions).
 MIN_PASSWORD_LENGTH = 8
@@ -522,47 +508,19 @@ class AuthService:
                             )
                             return user, retry_access, retry_refresh
 
-                # Logout tombstone check — distinguish "user explicitly
-                # logged out" from "attacker replayed a rotated token".
-                # Without this, a stale tab calling refresh after the user
-                # clicked logout would trigger reuse detection and deactivate
-                # the account. Tombstone set in ``logout()``.
-                tombstone_key = f"{LOGOUT_TOMBSTONE_PREFIX}{token_hash}"
-                try:
-                    tombstone = await state_store.get(tombstone_key)
-                except Exception:
-                    tombstone = None
-                if tombstone is not None:
+                # Only a replayed ROTATED token can signal theft. A token
+                # revoked by logout, "log out everywhere" or an earlier
+                # reuse response is a stale client whose session was ended
+                # on purpose — escalating would deactivate a legitimate user
+                # on every idle device. NULL = revoked before the reason was
+                # recorded; treated as an ended session.
+                if stored_token.revoked_reason != TokenRevokeReason.ROTATED:
                     logger.info(
-                        "refresh_token_used_after_logout",
+                        "refresh_token_used_after_session_end",
                         user_id=str(stored_token.user_id),
+                        revoked_reason=stored_token.revoked_reason,
                     )
                     raise TokenInvalidError("Session ended")
-
-                # Per-user logout tombstone — "log out everywhere" revokes all
-                # tokens but cannot write per-token tombstones (only hashes are
-                # stored). A token revoked at-or-after the user-level logout
-                # was revoked BY that logout, so a stale tab replaying it is a
-                # session-ended case, not theft.
-                user_tombstone_key = f"{LOGOUT_TOMBSTONE_USER_PREFIX}{stored_token.user_id}"
-                try:
-                    user_tombstone = await state_store.get(user_tombstone_key)
-                except Exception:
-                    user_tombstone = None
-                if isinstance(user_tombstone, dict) and stored_token.revoked_at is not None:
-                    logged_out_at: datetime | None = None
-                    raw_logged_out_at = user_tombstone.get("logged_out_at")
-                    if isinstance(raw_logged_out_at, str):
-                        try:
-                            logged_out_at = datetime.fromisoformat(raw_logged_out_at)
-                        except ValueError:
-                            logged_out_at = None
-                    if logged_out_at is not None and stored_token.revoked_at >= logged_out_at:
-                        logger.info(
-                            "refresh_token_used_after_logout_everywhere",
-                            user_id=str(stored_token.user_id),
-                        )
-                        raise TokenInvalidError("Session ended")
 
                 # Concurrency grace window: two in-flight refreshes with the
                 # same token can race — the loser blocks on FOR UPDATE, wakes
@@ -598,7 +556,9 @@ class AuthService:
                     original_user_agent=stored_token.user_agent,
                 )
 
-                await uow.tokens.revoke_all_for_user(stored_token.user_id)
+                await uow.tokens.revoke_all_for_user(
+                    stored_token.user_id, TokenRevokeReason.REUSE_DETECTED
+                )
                 victim = await uow.users.get_by_id(stored_token.user_id, for_update=True)
                 if victim and victim.is_active:
                     await uow.users.deactivate(
@@ -627,7 +587,7 @@ class AuthService:
                 if not user.is_active:
                     raise UserInactiveError()
 
-                await uow.tokens.revoke(stored_token.id)
+                await uow.tokens.revoke(stored_token.id, TokenRevokeReason.ROTATED)
 
                 access_token, new_refresh_token = await self._create_and_store_tokens(
                     user=user,
@@ -695,76 +655,31 @@ class AuthService:
     ) -> None:
         """Logout user by revoking tokens."""
         tokens_revoked = 0
-        state_store = get_state_store()
 
         async with self._create_uow() as uow:
             if everywhere:
-                # Capture the logout timestamp BEFORE revoking so every token
-                # revoked by this logout has revoked_at >= logged_out_at —
-                # the comparison refresh_tokens() uses to distinguish
-                # "session ended" from "rotated token replayed" (theft).
-                logged_out_at = datetime.now(UTC)
-                tokens_revoked = await uow.tokens.revoke_all_for_user(user_id)
+                tokens_revoked = await uow.tokens.revoke_all_for_user(
+                    user_id, TokenRevokeReason.LOGOUT_ALL
+                )
                 logger.info(
                     "user_logged_out_everywhere",
                     user_id=str(user_id),
                     tokens_revoked=tokens_revoked,
                 )
-
-                # Per-user logout tombstone — token hashes can't be enumerated
-                # back into per-token tombstones, so a stale tab's silent
-                # refresh would otherwise trip reuse detection and deactivate
-                # the account. Best-effort, like the per-token tombstone below.
-                user_tombstone_key = f"{LOGOUT_TOMBSTONE_USER_PREFIX}{user_id}"
-                try:
-                    await state_store.set(
-                        user_tombstone_key,
-                        {"logged_out_at": logged_out_at.isoformat()},
-                        ttl_seconds=self._config.refresh_token_expire_days * 86400,
-                    )
-                except Exception:
-                    logger.warning(
-                        "logout_tombstone_set_failed",
-                        user_id=str(user_id),
-                        exc_info=True,
-                    )
             elif refresh_token:
                 token_hash = hash_token(refresh_token)
                 stored_token = await uow.tokens.get_by_hash(token_hash)
                 if stored_token:
-                    await uow.tokens.revoke(stored_token.id)
+                    await uow.tokens.revoke(stored_token.id, TokenRevokeReason.LOGOUT)
                     tokens_revoked = 1
                     logger.info("user_logged_out", user_id=str(user_id))
 
                     # NOTE: no idempotency-cache delete here. Rotation keys the
                     # idempotency entry by the PREVIOUS token's hash, which
-                    # cannot be derived from the cookie's (rotated) token —
-                    # deleting f"{REFRESH_IDEMPOTENCY_PREFIX}{token_hash}"
-                    # removed a never-populated key. The refresh idempotency-hit
-                    # path instead verifies the cached token's DB row is still
-                    # live before returning cached tokens.
-
-                    # Write a logout tombstone keyed by this token's hash so
-                    # ``refresh_tokens()`` can distinguish a logout-revoked
-                    # token from a rotation-revoked-and-replayed token (i.e.
-                    # suspected theft). TTL bounded by the refresh token's
-                    # natural lifetime — past that point the JWT is moot.
-                    tombstone_key = f"{LOGOUT_TOMBSTONE_PREFIX}{token_hash}"
-                    try:
-                        await state_store.set(
-                            tombstone_key,
-                            {"reason": "logout"},
-                            ttl_seconds=self._config.refresh_token_expire_days * 86400,
-                        )
-                    except Exception:
-                        # Tombstone is best-effort — if the state store is
-                        # down, we fall back to the previous behaviour (a
-                        # stale refresh after logout may trip theft detection).
-                        logger.warning(
-                            "logout_tombstone_set_failed",
-                            user_id=str(user_id),
-                            exc_info=True,
-                        )
+                    # cannot be derived from the cookie's (rotated) token.
+                    # The refresh idempotency-hit path instead verifies the
+                    # cached token's DB row is still live before returning
+                    # cached tokens.
 
         # Cache invalidation happens AFTER commit.
         if self._auth_cache:

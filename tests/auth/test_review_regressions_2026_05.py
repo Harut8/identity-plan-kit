@@ -20,7 +20,7 @@ from identity_plan_kit.auth.cache.auth_cache import (
     InMemoryAuthCache,
     RedisRequiredError,
 )
-from identity_plan_kit.auth.domain.entities import RefreshToken, User, UserProvider
+from identity_plan_kit.auth.domain.entities import RefreshToken, TokenRevokeReason, User, UserProvider
 from identity_plan_kit.auth.domain.exceptions import (
     TokenInvalidError,
 )
@@ -572,6 +572,7 @@ class TestTokenTheftDeactivationPersisted:
             expires_at=datetime.now(UTC) + timedelta(days=30),
             created_at=datetime.now(UTC) - timedelta(hours=1),
             revoked_at=datetime.now(UTC) - timedelta(minutes=10),
+            revoked_reason=TokenRevokeReason.ROTATED,
         )
 
         events: list[str] = []

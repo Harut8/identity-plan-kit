@@ -4,7 +4,8 @@ Regression tests for the auth-module audit fixes (2026-06-10).
 Covers:
 - F1: OAuth account takeover via unverified provider email
 - F2: Concurrent duplicate refresh must not trip theft detection (grace window)
-- F3: logout(everywhere=True) writes a per-user tombstone consulted on refresh
+- F3: only a replayed ROTATED token escalates; logout / bulk-revoked tokens
+      end the session instead (revoked_reason column)
 - F4: refresh cookie path must reach both /refresh and /logout
 - F5: refresh idempotency-hit path verifies the cached token's DB row;
       logout no longer deletes a never-populated idempotency key
@@ -18,17 +19,13 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from identity_plan_kit.auth.domain.entities import RefreshToken, User
+from identity_plan_kit.auth.domain.entities import RefreshToken, TokenRevokeReason, User
 from identity_plan_kit.auth.domain.exceptions import OAuthError, TokenInvalidError
 from identity_plan_kit.auth.handlers.oauth_routes import (
     _clear_auth_cookies,
     _set_auth_cookies,
 )
-from identity_plan_kit.auth.services.auth_service import (
-    LOGOUT_TOMBSTONE_PREFIX,
-    LOGOUT_TOMBSTONE_USER_PREFIX,
-    AuthService,
-)
+from identity_plan_kit.auth.services.auth_service import AuthService
 from identity_plan_kit.config import IdentityPlanKitConfig
 from identity_plan_kit.shared.security import create_refresh_token, encrypt_for_cache
 
@@ -198,6 +195,7 @@ class TestConcurrentRefreshGraceWindow:
             expires_at=datetime.now(UTC) + timedelta(days=30),
             created_at=datetime.now(UTC) - timedelta(hours=1),
             revoked_at=datetime.now(UTC) - timedelta(seconds=5),
+            revoked_reason=TokenRevokeReason.ROTATED,
         )
 
         mock_uow = _mock_uow()
@@ -238,6 +236,7 @@ class TestConcurrentRefreshGraceWindow:
             expires_at=datetime.now(UTC) + timedelta(days=30),
             created_at=datetime.now(UTC) - timedelta(hours=1),
             revoked_at=datetime.now(UTC) - timedelta(minutes=30),
+            revoked_reason=TokenRevokeReason.ROTATED,
         )
 
         mock_uow = _mock_uow()
@@ -261,91 +260,65 @@ class TestConcurrentRefreshGraceWindow:
         ):
             await service.refresh_tokens(refresh_tok)
 
-        mock_uow.tokens.revoke_all_for_user.assert_called_once_with(mock_user.id)
+        mock_uow.tokens.revoke_all_for_user.assert_called_once_with(
+            mock_user.id, TokenRevokeReason.REUSE_DETECTED
+        )
         mock_uow.users.deactivate.assert_called_once()
 
 
 # =============================================================================
-# F3 — logout(everywhere=True) tombstone prevents post-logout theft escalation
+# F3 — only a replayed ROTATED token escalates to theft detection
 # =============================================================================
 
 
-class TestLogoutEverywhereTombstone:
-    """Stale-tab refresh after 'log out everywhere' must not deactivate the user."""
+class TestRevokedReasonGatesTheftDetection:
+    """Tokens revoked on purpose end the session; they never deactivate the user."""
 
-    async def test_logout_everywhere_writes_user_tombstone(
+    async def test_logout_everywhere_records_reason(
         self,
         mock_config: IdentityPlanKitConfig,
         mock_user: User,
     ) -> None:
         mock_uow = _mock_uow()
         mock_uow.tokens.revoke_all_for_user = AsyncMock(return_value=3)
-
-        mock_state_store = AsyncMock()
         service = AuthService(mock_config, MagicMock())
 
-        with (
-            patch.object(service, "_create_uow", return_value=mock_uow),
-            patch(
-                "identity_plan_kit.auth.services.auth_service.get_state_store",
-                return_value=mock_state_store,
-            ),
-        ):
+        with patch.object(service, "_create_uow", return_value=mock_uow):
             await service.logout(user_id=mock_user.id, everywhere=True)
 
-        mock_state_store.set.assert_called_once()
-        call = mock_state_store.set.call_args
-        key, value = call.args[0], call.args[1]
-        assert key == f"{LOGOUT_TOMBSTONE_USER_PREFIX}{mock_user.id}"
-        assert "logged_out_at" in value
-        # TTL bounded by the refresh token's natural lifetime (config-driven).
-        assert call.kwargs["ttl_seconds"] == mock_config.refresh_token_expire_days * 86400
-        # The logout timestamp must NOT be after the tokens' revoked_at —
-        # it is captured before revoke_all so revoked_at >= logged_out_at.
-        logged_out_at = datetime.fromisoformat(value["logged_out_at"])
-        assert logged_out_at <= datetime.now(UTC)
+        mock_uow.tokens.revoke_all_for_user.assert_called_once_with(
+            mock_user.id, TokenRevokeReason.LOGOUT_ALL
+        )
 
-    async def test_logout_everywhere_is_best_effort_on_store_failure(
+    @pytest.mark.parametrize(
+        "reason",
+        [
+            TokenRevokeReason.LOGOUT,
+            TokenRevokeReason.LOGOUT_ALL,
+            # An idle device whose token was revoked by an earlier reuse
+            # response must not deactivate the (reactivated) user again.
+            TokenRevokeReason.REUSE_DETECTED,
+            # Revoked before the column existed — reason unknown.
+            None,
+        ],
+    )
+    async def test_non_rotated_revoked_token_ends_session(
         self,
         mock_config: IdentityPlanKitConfig,
         mock_user: User,
-    ) -> None:
-        mock_uow = _mock_uow()
-        mock_uow.tokens.revoke_all_for_user = AsyncMock(return_value=1)
-
-        mock_state_store = AsyncMock()
-        mock_state_store.set = AsyncMock(side_effect=RuntimeError("redis down"))
-
-        service = AuthService(mock_config, MagicMock())
-
-        with (
-            patch.object(service, "_create_uow", return_value=mock_uow),
-            patch(
-                "identity_plan_kit.auth.services.auth_service.get_state_store",
-                return_value=mock_state_store,
-            ),
-        ):
-            # Must not propagate the state-store failure.
-            await service.logout(user_id=mock_user.id, everywhere=True)
-
-        mock_uow.tokens.revoke_all_for_user.assert_called_once_with(mock_user.id)
-
-    async def test_refresh_after_logout_everywhere_raises_session_ended(
-        self,
-        mock_config: IdentityPlanKitConfig,
-        mock_user: User,
+        reason: TokenRevokeReason | None,
     ) -> None:
         refresh_tok, token_hash = _make_refresh_token(mock_config, mock_user)
 
-        logged_out_at = datetime.now(UTC) - timedelta(minutes=10)
-        # Token revoked BY that logout (revoked_at >= logged_out_at).
+        # Revoked days ago — far outside the concurrency grace window.
         revoked = RefreshToken(
             id=uuid4(),
             user_id=mock_user.id,
             token_hash=token_hash,
             expires_at=datetime.now(UTC) + timedelta(days=30),
-            created_at=datetime.now(UTC) - timedelta(hours=1),
-            revoked_at=logged_out_at + timedelta(seconds=1),
+            created_at=datetime.now(UTC) - timedelta(days=10),
+            revoked_at=datetime.now(UTC) - timedelta(days=6),
+            revoked_reason=reason,
         )
 
         mock_uow = _mock_uow()
@@ -353,13 +326,8 @@ class TestLogoutEverywhereTombstone:
         mock_uow.tokens.revoke_all_for_user = AsyncMock()
         mock_uow.users.deactivate = AsyncMock()
 
-        async def get_side_effect(key: str):
-            if key.startswith(LOGOUT_TOMBSTONE_USER_PREFIX):
-                return {"logged_out_at": logged_out_at.isoformat()}
-            return None
-
         mock_state_store = AsyncMock()
-        mock_state_store.get = AsyncMock(side_effect=get_side_effect)
+        mock_state_store.get = AsyncMock(return_value=None)
 
         service = AuthService(mock_config, MagicMock())
 
@@ -373,56 +341,8 @@ class TestLogoutEverywhereTombstone:
         ):
             await service.refresh_tokens(refresh_tok)
 
-        # No theft escalation: account stays active, other tokens untouched.
         mock_uow.tokens.revoke_all_for_user.assert_not_called()
         mock_uow.users.deactivate.assert_not_called()
-
-    async def test_token_revoked_before_logout_still_escalates(
-        self,
-        mock_config: IdentityPlanKitConfig,
-        mock_user: User,
-    ) -> None:
-        """A token rotated away BEFORE the logout and replayed after is theft."""
-        refresh_tok, token_hash = _make_refresh_token(mock_config, mock_user)
-
-        logged_out_at = datetime.now(UTC) - timedelta(minutes=5)
-        revoked = RefreshToken(
-            id=uuid4(),
-            user_id=mock_user.id,
-            token_hash=token_hash,
-            expires_at=datetime.now(UTC) + timedelta(days=30),
-            created_at=datetime.now(UTC) - timedelta(hours=1),
-            revoked_at=logged_out_at - timedelta(minutes=15),
-        )
-
-        mock_uow = _mock_uow()
-        mock_uow.tokens.get_by_hash_any = AsyncMock(return_value=revoked)
-        mock_uow.tokens.revoke_all_for_user = AsyncMock()
-        mock_uow.users.get_by_id = AsyncMock(return_value=mock_user)
-        mock_uow.users.deactivate = AsyncMock()
-
-        async def get_side_effect(key: str):
-            if key.startswith(LOGOUT_TOMBSTONE_USER_PREFIX):
-                return {"logged_out_at": logged_out_at.isoformat()}
-            return None
-
-        mock_state_store = AsyncMock()
-        mock_state_store.get = AsyncMock(side_effect=get_side_effect)
-
-        service = AuthService(mock_config, MagicMock())
-
-        with (
-            patch.object(service, "_create_uow", return_value=mock_uow),
-            patch(
-                "identity_plan_kit.auth.services.auth_service.get_state_store",
-                return_value=mock_state_store,
-            ),
-            pytest.raises(TokenInvalidError),
-        ):
-            await service.refresh_tokens(refresh_tok)
-
-        mock_uow.tokens.revoke_all_for_user.assert_called_once_with(mock_user.id)
-        mock_uow.users.deactivate.assert_called_once()
 
 
 # =============================================================================
@@ -623,9 +543,6 @@ class TestIdempotencyHitVerifiesDbRow:
         ):
             await service.logout(mock_user.id, refresh_token=refresh_tok)
 
-        mock_uow.tokens.revoke.assert_called_once_with(stored_token.id)
-        # No wrong-key delete...
+        mock_uow.tokens.revoke.assert_called_once_with(stored_token.id, TokenRevokeReason.LOGOUT)
+        # No wrong-key delete.
         mock_state_store.delete.assert_not_called()
-        # ...but the per-token logout tombstone is still written.
-        tombstone_call = mock_state_store.set.call_args
-        assert tombstone_call.args[0] == f"{LOGOUT_TOMBSTONE_PREFIX}{token_hash}"

@@ -13,6 +13,7 @@ from uuid import UUID
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from identity_plan_kit.auth.domain.entities import TokenRevokeReason
 from identity_plan_kit.auth.repositories.token_repo import RefreshTokenRepository
 
 
@@ -93,12 +94,17 @@ class TestTokenRepositoryIntegration:
         token_before = await repo.get_by_hash("revoke_hash")
         assert token_before is not None
 
-        await repo.revoke(token_id)
+        await repo.revoke(token_id, TokenRevokeReason.LOGOUT)
 
         # Verify token is no longer retrievable after revoke
         # (get_by_hash filters out revoked tokens for security)
         token_after = await repo.get_by_hash("revoke_hash")
         assert token_after is None
+
+        # The reason is persisted so refresh can tell logout from rotation.
+        revoked = await repo.get_by_hash_any("revoke_hash")
+        assert revoked is not None
+        assert revoked.revoked_reason == TokenRevokeReason.LOGOUT
 
     async def test_revoke_all_for_user(
         self,
@@ -115,7 +121,7 @@ class TestTokenRepositoryIntegration:
         await create_test_refresh_token(user_id, token_hash="bulk_hash_3")
 
         repo = RefreshTokenRepository(db_session)
-        count = await repo.revoke_all_for_user(user_id)
+        count = await repo.revoke_all_for_user(user_id, TokenRevokeReason.LOGOUT_ALL)
 
         assert count == 3
 
