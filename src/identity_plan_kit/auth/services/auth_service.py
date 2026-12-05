@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
+import time
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 from typing import TYPE_CHECKING
@@ -56,7 +58,7 @@ from identity_plan_kit.shared.security import (
     hash_token,
     verify_password,
 )
-from identity_plan_kit.shared.state_store import get_state_store
+from identity_plan_kit.shared.state_store import StateStore, get_state_store
 
 if TYPE_CHECKING:
     from identity_plan_kit.registry import ExtensionConfig
@@ -76,6 +78,10 @@ def _cached_str(payload: dict[str, object], key: str) -> str | None:
 
 # Key prefix for refresh idempotency tracking
 REFRESH_IDEMPOTENCY_PREFIX = "token_refresh:"
+# A concurrent refresh that loses the row lock waits this long for the winner's
+# post-commit idempotency write, then gets the winner's tokens (not a 401).
+REFRESH_CONCURRENT_WAIT_SECONDS = 2.0
+REFRESH_CONCURRENT_POLL_SECONDS = 0.05
 
 # Minimum password length for security (module-level constant per conventions).
 MIN_PASSWORD_LENGTH = 8
@@ -412,53 +418,7 @@ class AuthService:
         # token and trigger the theft-detection branch against a legitimate retry.
         cached_result = await state_store.get(idempotency_key)
         if cached_result is not None and isinstance(cached_result, dict):
-            cached_user_id_str = _cached_str(cached_result, "user_id")
-            logger.debug("token_refresh_idempotency_hit", user_id=cached_user_id_str)
-
-            encrypted_access = _cached_str(cached_result, "access_token_enc")
-            encrypted_refresh = _cached_str(cached_result, "refresh_token_enc")
-
-            if not (cached_user_id_str and encrypted_access and encrypted_refresh):
-                logger.warning(
-                    "token_refresh_idempotency_cache_malformed",
-                    user_id=cached_user_id_str,
-                )
-                await state_store.delete(idempotency_key)
-                raise TokenInvalidError("Session expired, please log in again")
-
-            cached_access = decrypt_from_cache(encrypted_access, self._secret_key)
-            cached_refresh = decrypt_from_cache(encrypted_refresh, self._secret_key)
-            if not (cached_access and cached_refresh):
-                logger.warning(
-                    "token_refresh_idempotency_decryption_failed",
-                    user_id=cached_user_id_str,
-                )
-                await state_store.delete(idempotency_key)
-                raise TokenInvalidError("Session expired, please log in again")
-
-            # Verify the user is still valid before returning cached tokens,
-            # and verify the cached refresh token's DB row still exists and is
-            # unrevoked. Without the row check, an idempotency entry that
-            # outlives a logout (the entry is keyed by the OLD token's hash,
-            # which logout cannot compute from the rotated cookie token) would
-            # hand out a working token pair after the session ended.
-            async with self._create_uow(auto_commit=False) as uow:
-                user = await uow.users.get_by_id(UUID(cached_user_id_str))
-                if user is None:
-                    raise UserNotFoundError()
-                if not user.is_active:
-                    raise UserInactiveError()
-                # get_by_hash only returns non-revoked rows, so None covers
-                # both "deleted" and "revoked" (incl. logout + revoke-all).
-                cached_row = await uow.tokens.get_by_hash(hash_token(cached_refresh))
-            if cached_row is None:
-                logger.warning(
-                    "token_refresh_idempotency_cached_token_revoked",
-                    user_id=cached_user_id_str,
-                )
-                await state_store.delete(idempotency_key)
-                raise TokenInvalidError("Session expired, please log in again")
-            return user, cached_access, cached_refresh
+            return await self._serve_cached_refresh(cached_result, idempotency_key, state_store)
 
         # Step 2: rotation / theft-detection branch. We must persist the
         # deactivation BEFORE raising — letting the UoW commit guarantees this.
@@ -468,6 +428,7 @@ class AuthService:
         rotation_user: User | None = None
         rotation_access: str | None = None
         rotation_refresh: str | None = None
+        concurrent_retry = False
 
         async with self._create_uow() as uow:
             # Use get_by_hash_any so revoked tokens are observable here —
@@ -527,8 +488,8 @@ class AuthService:
                 # after the winner's commit, sees the just-revoked row, and can
                 # re-check the idempotency key BEFORE the winner's post-commit
                 # write lands. A token revoked within the idempotency TTL is a
-                # benign concurrent retry, not theft — reject it without the
-                # revoke-all/deactivate escalation.
+                # benign concurrent retry, not theft: no escalation, and once
+                # the lock is released it waits for the winner's tokens.
                 grace_window = timedelta(seconds=self._config.token_refresh_idempotency_ttl_seconds)
                 if (
                     stored_token.revoked_at is not None
@@ -538,38 +499,39 @@ class AuthService:
                         "refresh_token_concurrent_retry_within_grace",
                         user_id=str(stored_token.user_id),
                     )
-                    raise TokenInvalidError("Token has already been used")
+                    concurrent_retry = True
 
-                logger.critical(
-                    "refresh_token_reuse_detected",
-                    user_id=str(stored_token.user_id),
-                    original_ip=stored_token.ip_address,
-                    original_user_agent=stored_token.user_agent,
-                    current_ip=ip_address,
-                    current_user_agent=user_agent,
-                )
-                audit_token_reuse_detected(
-                    user_id=stored_token.user_id,
-                    ip_address=ip_address,
-                    user_agent=user_agent,
-                    original_ip=stored_token.ip_address,
-                    original_user_agent=stored_token.user_agent,
-                )
-
-                await uow.tokens.revoke_all_for_user(
-                    stored_token.user_id, TokenRevokeReason.REUSE_DETECTED
-                )
-                victim = await uow.users.get_by_id(stored_token.user_id, for_update=True)
-                if victim and victim.is_active:
-                    await uow.users.deactivate(
-                        stored_token.user_id,
-                        reason="token_theft_suspected",
+                if not concurrent_retry:
+                    logger.critical(
+                        "refresh_token_reuse_detected",
+                        user_id=str(stored_token.user_id),
+                        original_ip=stored_token.ip_address,
+                        original_user_agent=stored_token.user_agent,
+                        current_ip=ip_address,
+                        current_user_agent=user_agent,
                     )
-                    deactivated_user_id = stored_token.user_id
-                    audit_user_deactivated(
+                    audit_token_reuse_detected(
                         user_id=stored_token.user_id,
-                        reason="Automatic deactivation due to refresh token reuse (potential theft)",
+                        ip_address=ip_address,
+                        user_agent=user_agent,
+                        original_ip=stored_token.ip_address,
+                        original_user_agent=stored_token.user_agent,
                     )
+
+                    await uow.tokens.revoke_all_for_user(
+                        stored_token.user_id, TokenRevokeReason.REUSE_DETECTED
+                    )
+                    victim = await uow.users.get_by_id(stored_token.user_id, for_update=True)
+                    if victim and victim.is_active:
+                        await uow.users.deactivate(
+                            stored_token.user_id,
+                            reason="token_theft_suspected",
+                        )
+                        deactivated_user_id = stored_token.user_id
+                        audit_user_deactivated(
+                            user_id=stored_token.user_id,
+                            reason="Automatic deactivation due to refresh token reuse (potential theft)",
+                        )
                 # Fall through — UoW commits the revocation/deactivation, then
                 # we invalidate cache and raise outside the block.
             else:
@@ -604,6 +566,10 @@ class AuthService:
                 rotation_user = user
                 rotation_access = access_token
                 rotation_refresh = new_refresh_token
+
+        if concurrent_retry:
+            # Outside the transaction, so the row lock is released while we wait.
+            return await self._await_concurrent_refresh(idempotency_key, state_store)
 
         # After UoW commit — handle the security response if applicable.
         if deactivated_user_id is not None:
@@ -645,6 +611,82 @@ class AuthService:
             )
 
         return user, access_token, new_refresh_token
+
+    async def _serve_cached_refresh(
+        self,
+        cached_result: dict[str, object],
+        idempotency_key: str,
+        state_store: StateStore,
+    ) -> tuple[User, str, str]:
+        """Return the token pair an earlier refresh of the same token issued."""
+        cached_user_id_str = _cached_str(cached_result, "user_id")
+        logger.debug("token_refresh_idempotency_hit", user_id=cached_user_id_str)
+
+        encrypted_access = _cached_str(cached_result, "access_token_enc")
+        encrypted_refresh = _cached_str(cached_result, "refresh_token_enc")
+
+        if not (cached_user_id_str and encrypted_access and encrypted_refresh):
+            logger.warning(
+                "token_refresh_idempotency_cache_malformed",
+                user_id=cached_user_id_str,
+            )
+            await state_store.delete(idempotency_key)
+            raise TokenInvalidError("Session expired, please log in again")
+
+        cached_access = decrypt_from_cache(encrypted_access, self._secret_key)
+        cached_refresh = decrypt_from_cache(encrypted_refresh, self._secret_key)
+        if not (cached_access and cached_refresh):
+            logger.warning(
+                "token_refresh_idempotency_decryption_failed",
+                user_id=cached_user_id_str,
+            )
+            await state_store.delete(idempotency_key)
+            raise TokenInvalidError("Session expired, please log in again")
+
+        # Verify the user is still valid before returning cached tokens,
+        # and verify the cached refresh token's DB row still exists and is
+        # unrevoked. Without the row check, an idempotency entry that
+        # outlives a logout (the entry is keyed by the OLD token's hash,
+        # which logout cannot compute from the rotated cookie token) would
+        # hand out a working token pair after the session ended.
+        async with self._create_uow(auto_commit=False) as uow:
+            user = await uow.users.get_by_id(UUID(cached_user_id_str))
+            if user is None:
+                raise UserNotFoundError()
+            if not user.is_active:
+                raise UserInactiveError()
+            # get_by_hash only returns non-revoked rows, so None covers
+            # both "deleted" and "revoked" (incl. logout + revoke-all).
+            cached_row = await uow.tokens.get_by_hash(hash_token(cached_refresh))
+        if cached_row is None:
+            logger.warning(
+                "token_refresh_idempotency_cached_token_revoked",
+                user_id=cached_user_id_str,
+            )
+            await state_store.delete(idempotency_key)
+            raise TokenInvalidError("Session expired, please log in again")
+        return user, cached_access, cached_refresh
+
+    async def _await_concurrent_refresh(
+        self,
+        idempotency_key: str,
+        state_store: StateStore,
+    ) -> tuple[User, str, str]:
+        """Wait for a concurrent refresh of the same token, then share its result.
+
+        Many tabs refresh with one cookie at once: the winner rotates and
+        commits, then writes the idempotency entry. A loser that saw the
+        revoked row in between would otherwise get a 401, which logs the
+        browser out of every tab.
+        """
+        deadline = time.monotonic() + REFRESH_CONCURRENT_WAIT_SECONDS
+        while True:
+            cached_result = await state_store.get(idempotency_key)
+            if cached_result is not None and isinstance(cached_result, dict):
+                return await self._serve_cached_refresh(cached_result, idempotency_key, state_store)
+            if time.monotonic() >= deadline:
+                raise TokenInvalidError("Token has already been used")
+            await asyncio.sleep(REFRESH_CONCURRENT_POLL_SECONDS)
 
     async def get_refresh_token_owner(self, refresh_token: str) -> UUID | None:
         """Owner of a live (signed, unexpired, unrevoked) refresh token, else None.

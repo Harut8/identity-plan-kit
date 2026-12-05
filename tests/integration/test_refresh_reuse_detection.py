@@ -14,6 +14,7 @@ relying on Redis state.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
@@ -34,6 +35,8 @@ from identity_plan_kit.shared.security import hash_token
 from identity_plan_kit.shared.state_store import InMemoryStateStore
 
 pytest.importorskip("testcontainers")
+
+AUTH_SERVICE = "identity_plan_kit.auth.services.auth_service"
 
 
 class _Env:
@@ -186,10 +189,32 @@ class TestRealTheftStillEscalates:
         await env.refresh(token)
         env.forget_cache()  # idempotency entry missing, revocation still recent
 
-        with pytest.raises(TokenInvalidError, match="already been used"):
+        with (
+            patch(f"{AUTH_SERVICE}.REFRESH_CONCURRENT_WAIT_SECONDS", 0.2),
+            pytest.raises(TokenInvalidError, match="already been used"),
+        ):
             await env.refresh(token)
 
         assert await env.is_active() is True
+
+
+class TestConcurrentTabs:
+    async def test_tabs_refreshing_at_once_all_get_the_winners_tokens(self, env: _Env) -> None:
+        """The winner commits, then writes the cache: losers in that gap must not get a 401."""
+        token = await env.login("mac")
+        real_set = env.store.set
+
+        async def slow_set(*args: object, **kwargs: object) -> None:
+            await asyncio.sleep(0.3)  # widen the commit → cache-write gap
+            await real_set(*args, **kwargs)  # type: ignore[arg-type]
+
+        with patch.object(env.store, "set", slow_set):
+            results = await asyncio.gather(*(env.refresh(token) for _ in range(5)), return_exceptions=True)
+
+        assert all(isinstance(r, str) for r in results), results
+        assert len(set(results)) == 1  # one rotation, shared by every tab
+        assert await env.is_active() is True
+        assert (await env.token_row(results[0])).revoked_at is None
 
 
 class TestIntentionalRevocationEndsSession:

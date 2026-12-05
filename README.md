@@ -87,6 +87,10 @@ When a **rotated** refresh token is replayed after the concurrency grace window
 
 This is intentional security behavior, not a bug.
 
+Many tabs refreshing with the same cookie at once all get the same new token
+pair: one request rotates, the others wait (up to 2 s) for its result instead of
+getting a 401 that would log the browser out of every tab.
+
 Tokens revoked on purpose — logout, "log out everywhere", or a previous theft
 response — are recorded with a `revoked_reason`. Replaying one of those (a stale
 tab, an idle device) only returns `401 Session ended`; it never deactivates the
