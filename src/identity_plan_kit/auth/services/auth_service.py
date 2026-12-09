@@ -49,6 +49,7 @@ from identity_plan_kit.shared.exceptions import ValidationError
 from identity_plan_kit.shared.lockout import AccountLockedError, LockoutConfig, LockoutManager
 from identity_plan_kit.shared.logging import get_logger
 from identity_plan_kit.shared.security import (
+    BCRYPT_MAX_PASSWORD_BYTES,
     create_access_token,
     create_refresh_token,
     decode_token,
@@ -954,6 +955,11 @@ class AuthService:
         if len(password) < MIN_PASSWORD_LENGTH:
             raise PasswordValidationError(
                 f"Password must be at least {MIN_PASSWORD_LENGTH} characters"
+            )
+
+        if len(password.encode("utf-8")) > BCRYPT_MAX_PASSWORD_BYTES:
+            raise PasswordValidationError(
+                f"Password must be at most {BCRYPT_MAX_PASSWORD_BYTES} bytes"
             )
 
         if not _PASSWORD_UPPER_RE.search(password):

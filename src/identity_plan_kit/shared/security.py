@@ -18,9 +18,10 @@ from identity_plan_kit.shared.logging import get_logger
 logger = get_logger(__name__)
 
 # bcrypt reads only the first 72 bytes of a password. passlib (used before 1.3.0)
-# truncated silently; bcrypt>=5 raises instead. Truncating here keeps hashes stored
-# by earlier releases verifiable.
-_BCRYPT_MAX_PASSWORD_BYTES = 72
+# truncated silently; bcrypt>=5 raises instead. New passwords longer than this are
+# rejected (hash_password); verify_password still truncates so hashes stored by
+# earlier releases from longer passwords stay verifiable.
+BCRYPT_MAX_PASSWORD_BYTES = 72
 
 
 # Minimum secret key length for security
@@ -233,8 +234,14 @@ def hash_password(password: str) -> str:
 
     Returns:
         Hashed password string
+
+    Raises:
+        ValueError: If the password is longer than 72 bytes in UTF-8
     """
-    return bcrypt.hashpw(_bcrypt_input(password), bcrypt.gensalt()).decode("ascii")
+    encoded = password.encode("utf-8")
+    if len(encoded) > BCRYPT_MAX_PASSWORD_BYTES:
+        raise ValueError(f"Password must be at most {BCRYPT_MAX_PASSWORD_BYTES} bytes")
+    return bcrypt.hashpw(encoded, bcrypt.gensalt()).decode("ascii")
 
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
@@ -252,7 +259,8 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
 
 
 def _bcrypt_input(password: str) -> bytes:
-    return password.encode("utf-8")[:_BCRYPT_MAX_PASSWORD_BYTES]
+    # Verify only: legacy hashes were made from the first 72 bytes.
+    return password.encode("utf-8")[:BCRYPT_MAX_PASSWORD_BYTES]
 
 
 # =============================================================================
