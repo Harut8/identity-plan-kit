@@ -64,6 +64,7 @@ class RefreshTokenRepository(BaseRepository[M, E]):
         expires_at: datetime,
         user_agent: str | None = None,
         ip_address: str | None = None,
+        family_id: UUID | None = None,
         **extra_fields: object,
     ) -> E:
         """Create a new refresh token."""
@@ -73,6 +74,7 @@ class RefreshTokenRepository(BaseRepository[M, E]):
             expires_at=expires_at,
             user_agent=user_agent,
             ip_address=ip_address,
+            family_id=family_id,
             **extra_fields,
         )
         self._session.add(model)
@@ -146,6 +148,28 @@ class RefreshTokenRepository(BaseRepository[M, E]):
         await self._session.flush()
 
         logger.info("refresh_token_revoked", token_id=str(token_id), reason=reason)
+
+    async def revoke_family(self, family_id: UUID, reason: TokenRevokeReason) -> int:
+        """Revoke every live token of one session (all rotated from one sign-in)."""
+        stmt = (
+            update(self._model_class)
+            .where(
+                self._model_class.family_id == family_id,
+                self._model_class.revoked_at.is_(None),
+            )
+            .values(revoked_at=datetime.now(UTC), revoked_reason=reason)
+        )
+        result = await self._session.execute(stmt)
+        await self._session.flush()
+
+        count = affected_rows(result)
+        logger.info(
+            "refresh_token_family_revoked",
+            family_id=str(family_id),
+            count=count,
+        )
+
+        return count
 
     async def revoke_all_for_user(self, user_id: UUID, reason: TokenRevokeReason) -> int:
         """Revoke all refresh tokens for a user."""

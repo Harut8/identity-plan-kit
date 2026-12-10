@@ -468,7 +468,7 @@ class TestDeletedUserHandling:
 class TestTokenTheftDetection:
     """Tests for token theft detection and response."""
 
-    async def test_revoked_token_reuse_deactivates_user(
+    async def test_revoked_token_reuse_ends_session_keeps_account(
         self,
         mock_config: IdentityPlanKitConfig,
         mock_user: User,
@@ -501,6 +501,7 @@ class TestTokenTheftDetection:
             created_at=datetime.now(UTC) - timedelta(hours=1),
             revoked_at=datetime.now(UTC) - timedelta(minutes=30),  # Already revoked!
             revoked_reason=TokenRevokeReason.ROTATED,
+            family_id=UUID("11111111-2222-3333-4444-555555555555"),
         )
 
         active_user = User(
@@ -516,6 +517,7 @@ class TestTokenTheftDetection:
         mock_uow.__aenter__ = AsyncMock(return_value=mock_uow)
         mock_uow.__aexit__ = AsyncMock(return_value=None)
         mock_uow.tokens.get_by_hash_any = AsyncMock(return_value=revoked_token)
+        mock_uow.tokens.revoke_family = AsyncMock(return_value=1)
         mock_uow.tokens.revoke_all_for_user = AsyncMock()
         mock_uow.users.get_by_id = AsyncMock(return_value=active_user)
         mock_uow.users.deactivate = AsyncMock()
@@ -536,13 +538,12 @@ class TestTokenTheftDetection:
             with pytest.raises(TokenInvalidError, match="revoked"):
                 await service.refresh_tokens(refresh_token)
 
-        # Verify security response
-        mock_uow.tokens.revoke_all_for_user.assert_called_once_with(
-            mock_user.id, TokenRevokeReason.REUSE_DETECTED
+        # Security response: the session's family is revoked, account untouched
+        mock_uow.tokens.revoke_family.assert_called_once_with(
+            revoked_token.family_id, TokenRevokeReason.REUSE_DETECTED
         )
-        mock_uow.users.deactivate.assert_called_once_with(
-            mock_user.id, reason="token_theft_suspected"
-        )
+        mock_uow.tokens.revoke_all_for_user.assert_not_called()
+        mock_uow.users.deactivate.assert_not_called()
 
 
 class TestTokenHashSecurity:

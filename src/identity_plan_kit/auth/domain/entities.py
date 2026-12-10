@@ -131,6 +131,7 @@ class RefreshToken:
     revoked_reason: str | None = None
     user_agent: str | None = None
     ip_address: str | None = None
+    family_id: UUID | None = None
 
     @property
     def is_expired(self) -> bool:

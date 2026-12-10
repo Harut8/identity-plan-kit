@@ -32,6 +32,7 @@ class RefreshTokenModel(BaseModel):
         ),
         Index("ix_refresh_tokens_expires_at", "expires_at"),
         Index("ix_refresh_tokens_cleanup", "expires_at", "revoked_at"),
+        Index("ix_refresh_tokens_family_id", "family_id"),
     )
 
     user_id: Mapped[UUID] = mapped_column(
@@ -54,6 +55,12 @@ class RefreshTokenModel(BaseModel):
     )
     revoked_reason: Mapped[str | None] = mapped_column(
         String(32),
+        nullable=True,
+    )
+    # Every token rotated from one sign-in shares the sign-in's family_id, so
+    # reuse of a rotated token can end that one session. NULL = issued before
+    # the column existed.
+    family_id: Mapped[UUID | None] = mapped_column(
         nullable=True,
     )
     user_agent: Mapped[str | None] = mapped_column(

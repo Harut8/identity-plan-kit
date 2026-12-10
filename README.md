@@ -23,7 +23,7 @@ Modern FastAPI library for authentication, RBAC, subscription plans, and usage t
 |---------|-------------|
 | **Google OAuth Authentication** | Complete OAuth 2.0 flow with CSRF protection |
 | **JWT Token Management** | Access/refresh token generation, validation, and rotation |
-| **Token Theft Detection** | Automatic account deactivation when revoked token is reused |
+| **Token Theft Detection** | Ends the session (token family) when a rotated refresh token is reused |
 | **Default Roles** | Pre-configured `admin` and `user` roles |
 | **Default Plans** | Pre-configured `free` and `pro` plans |
 | **Permission Infrastructure** | `check_permission()`, `require_permission()` methods |
@@ -80,12 +80,19 @@ IPK_REQUIRE_REDIS=true  # Fail-fast if Redis unavailable
 ### Token Theft Protection
 
 When a **rotated** refresh token is replayed after the concurrency grace window
-(`token_refresh_idempotency_ttl_seconds`), IPK assumes token theft:
-1. ALL tokens for that user are revoked
-2. User account is **automatically deactivated**
-3. User must contact support to reactivate
+(`token_refresh_idempotency_ttl_seconds`), IPK treats it as possible theft:
+1. Every token of that session (its *token family*: all tokens rotated from one
+   sign-in, linked by `refresh_tokens.family_id`) is revoked, so whoever holds
+   one — attacker or real client — is signed out
+2. The user's other sessions (other devices) keep working
+3. The account stays **active**: the user signs in again; a critical
+   `refresh_token_reuse_detected` log and audit event are emitted
 
-This is intentional security behavior, not a bug.
+The account is not deactivated because a browser that never received a
+refresh response (closed tab, dropped network, proxy 502) replays a rotated
+token exactly like a thief would. Tokens issued before migration
+`009_token_family_id` have no family; reuse of one ends all of the user's
+sessions instead.
 
 Many tabs refreshing with the same cookie at once all get the same new token
 pair: one request rotates, the others wait (up to 2 s) for its result instead of
@@ -93,8 +100,8 @@ getting a 401 that would log the browser out of every tab.
 
 Tokens revoked on purpose — logout, "log out everywhere", or a previous theft
 response — are recorded with a `revoked_reason`. Replaying one of those (a stale
-tab, an idle device) only returns `401 Session ended`; it never deactivates the
-account. Tokens revoked before migration `008_token_revoked_reason` have no
+tab, an idle device) only returns `401 Session ended` and revokes nothing
+else. Tokens revoked before migration `008_token_revoked_reason` have no
 reason and are treated the same way.
 
 ### Webhook Idempotency (NOT Auto-Handled)

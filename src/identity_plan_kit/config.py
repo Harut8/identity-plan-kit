@@ -463,7 +463,7 @@ class IdentityPlanKitConfig(BaseSettings):
         description="TTL for token refresh idempotency cache in seconds. "
         "Allows clients to safely retry refresh requests within this window; "
         "a rotated refresh token replayed within it is rejected without "
-        "triggering reuse detection (session revoke + account deactivation).",
+        "triggering reuse detection (the session's token family is revoked).",
     )
 
     # Quota consumption idempotency

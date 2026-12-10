@@ -33,7 +33,6 @@ from identity_plan_kit.shared.audit import (
     audit_token_refreshed,
     audit_token_reuse_detected,
     audit_user_authenticated,
-    audit_user_deactivated,
     audit_user_logout,
     audit_user_registered,
 )
@@ -60,6 +59,7 @@ from identity_plan_kit.shared.security import (
     verify_password,
 )
 from identity_plan_kit.shared.state_store import StateStore, get_state_store
+from identity_plan_kit.shared.uuid7 import uuid7
 
 if TYPE_CHECKING:
     from identity_plan_kit.registry import ExtensionConfig
@@ -422,10 +422,10 @@ class AuthService:
             return await self._serve_cached_refresh(cached_result, idempotency_key, state_store)
 
         # Step 2: rotation / theft-detection branch. We must persist the
-        # deactivation BEFORE raising — letting the UoW commit guarantees this.
-        # If we raised inside the UoW, rollback would silently discard the
-        # security response.
-        deactivated_user_id: UUID | None = None
+        # session revocation BEFORE raising — letting the UoW commit guarantees
+        # this. If we raised inside the UoW, rollback would silently discard
+        # the security response.
+        reuse_detected = False
         rotation_user: User | None = None
         rotation_access: str | None = None
         rotation_refresh: str | None = None
@@ -519,22 +519,24 @@ class AuthService:
                         original_user_agent=stored_token.user_agent,
                     )
 
-                    await uow.tokens.revoke_all_for_user(
-                        stored_token.user_id, TokenRevokeReason.REUSE_DETECTED
-                    )
-                    victim = await uow.users.get_by_id(stored_token.user_id, for_update=True)
-                    if victim and victim.is_active:
-                        await uow.users.deactivate(
-                            stored_token.user_id,
-                            reason="token_theft_suspected",
+                    # End the session the replayed token belongs to: the
+                    # thief and the real client both lose it, and the real
+                    # user signs in again. The account stays active — a lost
+                    # refresh response replays a rotated token too, so this
+                    # signal cannot justify locking anyone out. Tokens issued
+                    # before family_id existed have no family: end every
+                    # session of the user instead.
+                    if stored_token.family_id is not None:
+                        await uow.tokens.revoke_family(
+                            stored_token.family_id, TokenRevokeReason.REUSE_DETECTED
                         )
-                        deactivated_user_id = stored_token.user_id
-                        audit_user_deactivated(
-                            user_id=stored_token.user_id,
-                            reason="Automatic deactivation due to refresh token reuse (potential theft)",
+                    else:
+                        await uow.tokens.revoke_all_for_user(
+                            stored_token.user_id, TokenRevokeReason.REUSE_DETECTED
                         )
-                # Fall through — UoW commits the revocation/deactivation, then
-                # we invalidate cache and raise outside the block.
+                    reuse_detected = True
+                # Fall through — UoW commits the revocation, then we raise
+                # outside the block.
             else:
                 if stored_token.is_expired:
                     logger.warning(
@@ -557,6 +559,9 @@ class AuthService:
                     token_repo=uow.tokens,
                     user_agent=user_agent,
                     ip_address=ip_address,
+                    # Legacy tokens without a family start one rooted at
+                    # their own id.
+                    family_id=stored_token.family_id or stored_token.id,
                 )
                 logger.info("tokens_refreshed", user_id=str(user.id))
                 audit_token_refreshed(
@@ -572,17 +577,9 @@ class AuthService:
             # Outside the transaction, so the row lock is released while we wait.
             return await self._await_concurrent_refresh(idempotency_key, state_store)
 
-        # After UoW commit — handle the security response if applicable.
-        if deactivated_user_id is not None:
-            if self._auth_cache:
-                try:
-                    await self._auth_cache.invalidate(deactivated_user_id)
-                except Exception:
-                    logger.warning(
-                        "auth_cache_invalidate_failed_on_deactivation",
-                        user_id=str(deactivated_user_id),
-                    )
-            raise TokenInvalidError("Token has been revoked - account secured")
+        # After UoW commit — the session revocation is persisted.
+        if reuse_detected:
+            raise TokenInvalidError("Token has been revoked - session secured")
 
         # Defensive guard — should never trigger, all branches above raise or
         # set the rotation_* locals.
@@ -764,8 +761,14 @@ class AuthService:
         token_repo: RefreshTokenRepository,
         user_agent: str | None = None,
         ip_address: str | None = None,
+        family_id: UUID | None = None,
     ) -> tuple[str, str]:
-        """Create access and refresh tokens for user and persist the refresh hash."""
+        """
+        Create access and refresh tokens for user and persist the refresh hash.
+
+        ``family_id`` links a rotated token to its sign-in; omit it on sign-in
+        to start a new family.
+        """
         access_token = create_access_token(
             data={"sub": str(user.id)},
             secret_key=self._secret_key,
@@ -787,6 +790,7 @@ class AuthService:
             expires_at=expires_at,
             user_agent=user_agent,
             ip_address=ip_address,
+            family_id=family_id or uuid7(),
         )
 
         return access_token, refresh_token

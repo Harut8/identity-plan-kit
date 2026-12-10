@@ -338,7 +338,7 @@ class TestRefreshTokens:
         mock_config: IdentityPlanKitConfig,
         mock_user: User,
     ):
-        """Revoked token reuse triggers account deactivation (token theft detection)."""
+        """Rotated token reuse revokes its session family; the account stays active."""
         secret = mock_config.secret_key.get_secret_value()
         refresh_token, token_hash = create_refresh_token(
             data={"sub": str(mock_user.id)},
@@ -356,9 +356,10 @@ class TestRefreshTokens:
             created_at=datetime.now(UTC) - timedelta(hours=1),
             revoked_at=datetime.now(UTC) - timedelta(minutes=30),  # Already revoked!
             revoked_reason=TokenRevokeReason.ROTATED,
+            family_id=UUID("11111111-2222-3333-4444-555555555555"),
         )
 
-        # Active user that should be deactivated
+        # Active user that must stay active
         active_user = User(
             id=mock_user.id,
             email=mock_user.email,
@@ -372,6 +373,7 @@ class TestRefreshTokens:
         mock_uow.__aenter__ = AsyncMock(return_value=mock_uow)
         mock_uow.__aexit__ = AsyncMock(return_value=None)
         mock_uow.tokens.get_by_hash_any = AsyncMock(return_value=revoked_token)
+        mock_uow.tokens.revoke_family = AsyncMock(return_value=2)
         mock_uow.tokens.revoke_all_for_user = AsyncMock()
         mock_uow.users.get_by_id = AsyncMock(return_value=active_user)
         mock_uow.users.deactivate = AsyncMock()
@@ -389,18 +391,15 @@ class TestRefreshTokens:
                 return_value=mock_state_store,
             ),
         ):
-            with pytest.raises(TokenInvalidError, match="revoked"):
+            with pytest.raises(TokenInvalidError, match="session secured"):
                 await service.refresh_tokens(refresh_token)
 
-        # Verify all tokens were revoked
-        mock_uow.tokens.revoke_all_for_user.assert_called_once_with(
-            mock_user.id, TokenRevokeReason.REUSE_DETECTED
+        # Only the replayed token's session is revoked
+        mock_uow.tokens.revoke_family.assert_called_once_with(
+            revoked_token.family_id, TokenRevokeReason.REUSE_DETECTED
         )
-
-        # Verify user was deactivated (P1 security fix)
-        mock_uow.users.deactivate.assert_called_once_with(
-            mock_user.id, reason="token_theft_suspected"
-        )
+        mock_uow.tokens.revoke_all_for_user.assert_not_called()
+        mock_uow.users.deactivate.assert_not_called()
 
     async def test_token_not_found_raises_error(
         self,

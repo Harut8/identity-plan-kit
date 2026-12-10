@@ -8,7 +8,7 @@ Tests cover:
 """
 
 from datetime import UTC, datetime, timedelta
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -134,6 +134,61 @@ class TestTokenRepositoryIntegration:
         assert token1 is None
         assert token2 is None
         assert token3 is None
+
+    async def test_revoke_family_touches_only_live_tokens_of_that_family(
+        self,
+        db_session: AsyncSession,
+        create_test_user,
+    ):
+        """revoke_family ends one session; other families and revoked rows are kept."""
+        user_id = await create_test_user("familyuser@example.com")
+        repo = RefreshTokenRepository(db_session)
+        expires_at = datetime.now(UTC) + timedelta(days=30)
+        family, other_family = uuid4(), uuid4()
+
+        rotated = await repo.create(
+            user_id=user_id, token_hash="fam_rotated", expires_at=expires_at, family_id=family
+        )
+        await repo.revoke(rotated.id, TokenRevokeReason.ROTATED)
+        await repo.create(
+            user_id=user_id, token_hash="fam_live", expires_at=expires_at, family_id=family
+        )
+        await repo.create(
+            user_id=user_id, token_hash="other_live", expires_at=expires_at, family_id=other_family
+        )
+        await repo.create(user_id=user_id, token_hash="legacy_live", expires_at=expires_at)
+
+        count = await repo.revoke_family(family, TokenRevokeReason.REUSE_DETECTED)
+
+        assert count == 1
+        live = await repo.get_by_hash_any("fam_live")
+        assert live is not None
+        assert live.revoked_reason == TokenRevokeReason.REUSE_DETECTED
+        still_rotated = await repo.get_by_hash_any("fam_rotated")
+        assert still_rotated is not None
+        assert still_rotated.revoked_reason == TokenRevokeReason.ROTATED
+        assert await repo.get_by_hash("other_live") is not None
+        assert await repo.get_by_hash("legacy_live") is not None
+
+    async def test_create_persists_family_id(
+        self,
+        db_session: AsyncSession,
+        create_test_user,
+    ):
+        user_id = await create_test_user("familycreate@example.com")
+        repo = RefreshTokenRepository(db_session)
+        family = uuid4()
+
+        await repo.create(
+            user_id=user_id,
+            token_hash="fam_create",
+            expires_at=datetime.now(UTC) + timedelta(days=30),
+            family_id=family,
+        )
+
+        token = await repo.get_by_hash("fam_create")
+        assert token is not None
+        assert token.family_id == family
 
     async def test_get_by_hash_not_found(
         self,

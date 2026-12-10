@@ -588,14 +588,13 @@ class TestTokenTheftDeactivationPersisted:
 
         mock_uow.__aexit__ = AsyncMock(side_effect=aexit)
         mock_uow.tokens.get_by_hash_any = AsyncMock(return_value=revoked)
-        mock_uow.tokens.revoke_all_for_user = AsyncMock(return_value=2)
+        async def revoke_all(*args, **kwargs):
+            events.append("revoke_all")
+            return 2
+
+        mock_uow.tokens.revoke_all_for_user = AsyncMock(side_effect=revoke_all)
         mock_uow.users.get_by_id = AsyncMock(return_value=mock_user)
-
-        async def deactivate(*args, **kwargs):
-            events.append("deactivate")
-            return True
-
-        mock_uow.users.deactivate = AsyncMock(side_effect=deactivate)
+        mock_uow.users.deactivate = AsyncMock()
 
         mock_state_store = AsyncMock()
         mock_state_store.get = AsyncMock(return_value=None)
@@ -612,12 +611,12 @@ class TestTokenTheftDeactivationPersisted:
         ):
             await service.refresh_tokens(refresh_tok)
 
-        # 1) Deactivation was called.
-        assert "deactivate" in events
-        # 2) UoW exited CLEANLY (no exception inside), so the deactivation
-        #    actually committed. Previous buggy code raised TokenInvalidError
-        #    inside the UoW, causing rollback and silently losing the
-        #    deactivation.
+        # 1) The session revocation ran; the account was not deactivated.
+        assert "revoke_all" in events
+        mock_uow.users.deactivate.assert_not_called()
+        # 2) UoW exited CLEANLY (no exception inside), so the revocation
+        #    actually committed. Raising TokenInvalidError inside the UoW
+        #    would roll back and silently lose the security response.
         assert "uow_exit:clean" in events
 
 

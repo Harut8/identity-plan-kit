@@ -1,8 +1,10 @@
 """End-to-end refresh-token reuse detection against a real database.
 
 Drives the real ``AuthService`` (real UoW, repositories, Postgres) through
-every way a refresh token gets revoked, then replays it, and checks whether
-the account is deactivated.
+every way a refresh token gets revoked, then replays it, and checks which
+sessions end. Reuse detection never deactivates the account: it revokes the
+replayed token's family (one sign-in's session), or every session for a token
+issued before ``family_id`` existed.
 
 Regression for the prod incident (2026-11-29 → 2026-12-05): a theft response
 revoked every session of a user; days later an idle phone refreshed with its
@@ -88,18 +90,24 @@ class _Env:
             assert row is not None
             return row
 
+    async def family_of(self, token: str) -> UUID | None:
+        return (await self.token_row(token)).family_id
+
+    async def make_legacy(self, token: str) -> None:
+        """Strip the family, as for a token issued before migration 009."""
+        async with self.session_factory() as session, session.begin():
+            await session.execute(
+                update(RefreshTokenModel)
+                .where(RefreshTokenModel.token_hash == hash_token(token))
+                .values(family_id=None)
+            )
+
     async def is_active(self) -> bool:
         async with self.session_factory() as session:
             return bool(
                 await session.scalar(
                     select(UserModel.is_active).where(UserModel.id == self.user_id)
                 )
-            )
-
-    async def reactivate(self) -> None:
-        async with self.session_factory() as session, session.begin():
-            await session.execute(
-                update(UserModel).where(UserModel.id == self.user_id).values(is_active=True)
             )
 
 
@@ -169,20 +177,109 @@ class TestRotationRecordsReason:
             assert (await env.token_row(token)).revoked_reason == TokenRevokeReason.LOGOUT_ALL
 
 
-class TestRealTheftStillEscalates:
-    async def test_replayed_rotated_token_deactivates_and_revokes_all(self, env: _Env) -> None:
+class TestTokenFamilies:
+    async def test_login_starts_a_family_and_rotation_keeps_it(self, env: _Env) -> None:
+        first = await env.login("mac")
+        family = await env.family_of(first)
+        assert family is not None
+
+        second = await env.refresh(first)
+        third = await env.refresh(second)
+
+        assert await env.family_of(second) == family
+        assert await env.family_of(third) == family
+
+    async def test_each_sign_in_gets_its_own_family(self, env: _Env) -> None:
+        mac = await env.login("mac")
+        phone = await env.login("phone")
+
+        assert await env.family_of(mac) != await env.family_of(phone)
+
+    async def test_rotating_a_legacy_token_roots_a_family_at_its_id(self, env: _Env) -> None:
+        legacy = await env.login("phone")
+        await env.make_legacy(legacy)
+
+        child = await env.refresh(legacy)
+
+        assert await env.family_of(child) == (await env.token_row(legacy)).id
+
+
+class TestReuseEndsOnlyThatSession:
+    async def test_replayed_rotated_token_revokes_its_family_only(self, env: _Env) -> None:
         phone = await env.login("phone")
         stolen = await env.login("mac")
-        await env.refresh(stolen)  # legit client rotates; attacker keeps the old one
+        legit = await env.refresh(stolen)  # real client rotates; attacker keeps the old one
         await env.age_revocation(stolen, days=1)
         env.forget_cache()
 
-        with pytest.raises(TokenInvalidError, match="account secured"):
+        with pytest.raises(TokenInvalidError, match="session secured"):
             await env.refresh(stolen)
 
-        assert await env.is_active() is False
-        phone_row = await env.token_row(phone)
-        assert phone_row.revoked_reason == TokenRevokeReason.REUSE_DETECTED
+        assert await env.is_active() is True
+        legit_row = await env.token_row(legit)
+        assert legit_row.revoked_reason == TokenRevokeReason.REUSE_DETECTED
+        assert (await env.token_row(phone)).revoked_at is None
+        assert await env.refresh(phone)  # other device keeps working
+
+    async def test_lost_refresh_response_signs_out_that_browser_only(self, env: _Env) -> None:
+        """The server rotated, the Set-Cookie never arrived, the browser replays later."""
+        laptop = await env.login("laptop")
+        browser_cookie = await env.login("mobile-browser")
+        await env.refresh(browser_cookie)  # response lost: cookie still holds the old token
+        await env.age_revocation(browser_cookie, days=2)
+        env.forget_cache()
+
+        with pytest.raises(TokenInvalidError):
+            await env.refresh(browser_cookie)
+
+        assert await env.is_active() is True
+        assert await env.refresh(laptop)
+        assert await env.login("mobile-browser")  # signing in again works
+
+    async def test_thief_cannot_use_the_rotated_successor_after_detection(self, env: _Env) -> None:
+        """Whichever side held the newest token loses it once reuse is seen."""
+        stolen = await env.login("mac")
+        successor = await env.refresh(stolen)
+        await env.age_revocation(stolen, days=1)
+        env.forget_cache()
+
+        with pytest.raises(TokenInvalidError):
+            await env.refresh(stolen)
+        with pytest.raises(TokenInvalidError, match="Session ended"):
+            await env.refresh(successor)
+
+        assert await env.is_active() is True
+
+    async def test_repeated_replays_stay_harmless(self, env: _Env) -> None:
+        phone = await env.login("phone")
+        stolen = await env.login("mac")
+        await env.refresh(stolen)
+        await env.age_revocation(stolen, days=1)
+        env.forget_cache()
+
+        for _ in range(3):
+            with pytest.raises(TokenInvalidError):
+                await env.refresh(stolen)
+            env.forget_cache()
+
+        assert await env.is_active() is True
+        assert (await env.token_row(phone)).revoked_at is None
+
+    async def test_reuse_deep_in_a_rotation_chain_revokes_the_whole_chain(self, env: _Env) -> None:
+        t1 = await env.login("mac")
+        t2 = await env.refresh(t1)
+        t3 = await env.refresh(t2)
+        t4 = await env.refresh(t3)
+        await env.age_revocation(t2, days=1)
+        env.forget_cache()
+
+        with pytest.raises(TokenInvalidError, match="session secured"):
+            await env.refresh(t2)
+
+        assert (await env.token_row(t4)).revoked_reason == TokenRevokeReason.REUSE_DETECTED
+        # Rows already revoked keep their original reason.
+        assert (await env.token_row(t1)).revoked_reason == TokenRevokeReason.ROTATED
+        assert await env.is_active() is True
 
     async def test_retry_within_grace_window_is_not_theft(self, env: _Env) -> None:
         token = await env.login("mac")
@@ -195,6 +292,38 @@ class TestRealTheftStillEscalates:
         ):
             await env.refresh(token)
 
+        assert await env.is_active() is True
+
+
+class TestLegacyTokensWithoutFamily:
+    async def test_replayed_legacy_token_ends_every_session(self, env: _Env) -> None:
+        phone = await env.login("phone")
+        legacy = await env.login("mac")
+        await env.make_legacy(legacy)
+        await env.refresh(legacy)
+        await env.age_revocation(legacy, days=1)
+        env.forget_cache()
+
+        with pytest.raises(TokenInvalidError, match="session secured"):
+            await env.refresh(legacy)
+
+        assert await env.is_active() is True
+        assert (await env.token_row(phone)).revoked_reason == TokenRevokeReason.REUSE_DETECTED
+
+    async def test_replayed_child_of_legacy_token_revokes_its_family_only(self, env: _Env) -> None:
+        phone = await env.login("phone")
+        legacy = await env.login("mac")
+        await env.make_legacy(legacy)
+        child = await env.refresh(legacy)
+        grandchild = await env.refresh(child)
+        await env.age_revocation(child, days=1)
+        env.forget_cache()
+
+        with pytest.raises(TokenInvalidError, match="session secured"):
+            await env.refresh(child)
+
+        assert (await env.token_row(grandchild)).revoked_reason == TokenRevokeReason.REUSE_DETECTED
+        assert (await env.token_row(phone)).revoked_at is None
         assert await env.is_active() is True
 
 
@@ -219,18 +348,33 @@ class TestConcurrentTabs:
 
 class TestIntentionalRevocationEndsSession:
     async def test_incident_idle_device_after_theft_response(self, env: _Env) -> None:
-        """11-29 theft response → reactivation → 12-05 idle phone refresh."""
+        """11-29 theft response on the mac → 12-05 idle phone refresh keeps working."""
         phone = await env.login("phone")
         mac = await env.login("mac")
         await env.refresh(mac)
         await env.age_revocation(mac, days=1)
         env.forget_cache()
         with pytest.raises(TokenInvalidError):
-            await env.refresh(mac)  # first (false-positive) theft response
-        assert await env.is_active() is False
+            await env.refresh(mac)  # (false-positive) theft response
+        assert await env.is_active() is True
 
-        await env.reactivate()  # admin restores the account
-        await env.age_revocation(phone, days=6)  # phone idles for 6 days
+        env.forget_cache()  # phone idles for 6 days
+
+        assert await env.refresh(phone)
+        assert await env.is_active() is True
+
+    async def test_idle_device_after_legacy_theft_response(self, env: _Env) -> None:
+        """Legacy reuse revoked every session; the idle phone then just ends quietly."""
+        phone = await env.login("phone")
+        mac = await env.login("mac")
+        await env.make_legacy(mac)
+        await env.refresh(mac)
+        await env.age_revocation(mac, days=1)
+        env.forget_cache()
+        with pytest.raises(TokenInvalidError):
+            await env.refresh(mac)
+
+        await env.age_revocation(phone, days=6)
         env.forget_cache()
 
         with pytest.raises(TokenInvalidError, match="Session ended"):

@@ -519,6 +519,7 @@ class RefreshTokenAdmin(BaseAdminView, model=RefreshTokenModel):
         RefreshTokenModel.user,
         RefreshTokenModel.expires_at,
         RefreshTokenModel.revoked_at,
+        RefreshTokenModel.revoked_reason,
         RefreshTokenModel.created_at,
         RefreshTokenModel.ip_address,
     ]
@@ -535,6 +536,8 @@ class RefreshTokenAdmin(BaseAdminView, model=RefreshTokenModel):
         RefreshTokenModel.expires_at,
         RefreshTokenModel.created_at,
         RefreshTokenModel.revoked_at,
+        RefreshTokenModel.revoked_reason,
+        RefreshTokenModel.family_id,
         RefreshTokenModel.user_agent,
         RefreshTokenModel.ip_address,
     ]

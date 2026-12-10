@@ -260,10 +260,12 @@ class TestConcurrentRefreshGraceWindow:
         ):
             await service.refresh_tokens(refresh_tok)
 
+        # Legacy token (no family_id): every session of the user ends, but
+        # the account is never deactivated.
         mock_uow.tokens.revoke_all_for_user.assert_called_once_with(
             mock_user.id, TokenRevokeReason.REUSE_DETECTED
         )
-        mock_uow.users.deactivate.assert_called_once()
+        mock_uow.users.deactivate.assert_not_called()
 
 
 # =============================================================================
