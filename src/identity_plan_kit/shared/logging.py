@@ -1,19 +1,31 @@
 """Structured logging configuration using structlog."""
 
+import json
 import logging
 import sys
+from datetime import date, datetime, time
+from enum import Enum
 from typing import cast
 
-import orjson
 import structlog
 from structlog.types import Processor
 
 from identity_plan_kit.config import Environment
 
 
-def _orjson_dumps(obj: object, **_kwargs: object) -> str:
-    """Serialize to JSON using orjson for better performance."""
-    return orjson.dumps(obj, option=orjson.OPT_UTC_Z).decode("utf-8")
+def _json_default(obj: object) -> object:
+    """Render non-JSON types as the previous orjson serializer did (UTC as Z)."""
+    if isinstance(obj, datetime | date | time):
+        text = obj.isoformat()
+        return text.removesuffix("+00:00") + "Z" if text.endswith("+00:00") else text
+    if isinstance(obj, Enum):
+        return obj.value
+    return str(obj)
+
+
+def _json_dumps(obj: object, **_kwargs: object) -> str:
+    """Serialize a log event to compact JSON."""
+    return json.dumps(obj, default=_json_default, separators=(",", ":"), ensure_ascii=False)
 
 
 def _get_shared_processors() -> list[Processor]:
@@ -64,7 +76,7 @@ def configure_logging(
             *shared_processors,
             structlog.processors.format_exc_info,
             structlog.processors.dict_tracebacks,
-            structlog.processors.JSONRenderer(serializer=_orjson_dumps),
+            structlog.processors.JSONRenderer(serializer=_json_dumps),
         ]
 
     # Configure structlog
