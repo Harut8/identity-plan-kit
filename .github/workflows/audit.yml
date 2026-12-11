@@ -1,0 +1,28 @@
+name: Dependency audit
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 6 * * 1"   # weekly: new CVEs land without code changes
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pip-audit:
+    name: pip-audit (uv.lock, all extras)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+      # Audit the exact pins in uv.lock, every extra included: users install
+      # [admin], [redis] and [production], so any of them can carry the CVE.
+      # --no-deps --disable-pip: check the pins as locked, no re-resolve.
+      - name: pip-audit
+        run: |
+          uv export --frozen --no-hashes --no-emit-project --all-extras \
+            | uvx pip-audit -r /dev/stdin --no-deps --disable-pip --progress-spinner off

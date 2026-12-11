@@ -192,10 +192,9 @@ class TestMetricsConstructedEagerly:
         # Middleware registered ...
         assert any(m.cls is MetricsMiddleware for m in app.user_middleware)
         # ... and the /metrics router mounted.
-        assert any(
-            getattr(route, "path", None) == kit.config.metrics_path
-            for route in app.routes
-        )
+        # (FastAPI >=0.16x mounts included routers lazily, so app.routes no
+        # longer lists their paths; the OpenAPI schema still does.)
+        assert kit.config.metrics_path in app.openapi()["paths"]
 
     def test_metrics_disabled_when_prometheus_unavailable(self) -> None:
         with patch("identity_plan_kit.kit.is_prometheus_available", return_value=False):
