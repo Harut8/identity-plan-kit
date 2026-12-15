@@ -5,7 +5,7 @@ from datetime import UTC, date, datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -217,6 +217,50 @@ class UsageRepository(BaseRepository[FeatureUsageModel, FeatureUsage]):
         # Get current usage for the error message
         current = await self.get_current_usage(user_plan_id, feature_id, period)
         raise QuotaExceededInRepoError(current_usage=current, limit=limit, requested=amount)
+
+    async def release_usage(
+        self,
+        user_plan_id: UUID,
+        feature_id: UUID,
+        amount: int,
+        period: PeriodType | None,
+    ) -> int:
+        """
+        Give back usage in the current period, never going below zero.
+
+        Args:
+            user_plan_id: User plan UUID
+            feature_id: Feature UUID
+            amount: Amount to give back
+            period: Period type
+
+        Returns:
+            New total usage (0 when the period has no usage record)
+
+        Raises:
+            ValidationError: If amount is not a positive integer
+        """
+        if amount <= 0:
+            raise ValidationError(message=f"amount must be a positive integer, got {amount}")
+
+        start, end = self._get_period_range(period)
+
+        stmt = (
+            update(FeatureUsageModel)
+            .where(
+                FeatureUsageModel.user_plan_id == user_plan_id,
+                FeatureUsageModel.feature_id == feature_id,
+                FeatureUsageModel.start_period == start,
+                FeatureUsageModel.end_period == end,
+            )
+            .values(feature_usage=func.greatest(FeatureUsageModel.feature_usage - amount, 0))
+            .returning(FeatureUsageModel.feature_usage)
+        )
+        result = await self._session.execute(stmt)
+        new_usage = result.scalar_one_or_none()
+        await self._session.flush()
+
+        return new_usage or 0
 
     async def get_all_usage(
         self,

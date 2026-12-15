@@ -82,6 +82,19 @@ def _evict_unlocked_lock(locks: OrderedDict[_LockKeyT, asyncio.Lock]) -> None:
             return
 
 
+def _quota_idempotency_cache_key(
+    user_id: UUID, feature_code: str, amount: int, idempotency_key: str
+) -> str:
+    """
+    Scope the key server-side (user/feature/amount).
+
+    The raw key is client-controlled: an unscoped key would let any
+    authenticated user replay another user's key (or another feature/amount)
+    and receive a cached success without any plan/quota check.
+    """
+    return f"{QUOTA_IDEMPOTENCY_PREFIX}{user_id}:{feature_code}:{amount}:{idempotency_key}"
+
+
 def _usage_info_from_cached(cached: dict[str, object], feature_code: str) -> UsageInfo | None:
     """
     Rebuild a ``UsageInfo`` from a cached idempotency payload.
@@ -456,7 +469,7 @@ class PlanService:
             return False
         # Other exceptions (DB errors, etc.) propagate to caller
 
-    async def check_and_consume_quota(  # noqa: PLR0912
+    async def check_and_consume_quota(
         self,
         user_id: UUID,
         feature_code: str,
@@ -466,6 +479,33 @@ class PlanService:
     ) -> UsageInfo:
         """
         Check if user has quota and consume it atomically.
+
+        Same as :meth:`charge_quota`, without saying whether this call charged.
+        """
+        usage_info, _charged = await self.charge_quota(
+            user_id,
+            feature_code,
+            amount=amount,
+            session=session,
+            idempotency_key=idempotency_key,
+        )
+        return usage_info
+
+    async def charge_quota(  # noqa: PLR0912
+        self,
+        user_id: UUID,
+        feature_code: str,
+        amount: int = 1,
+        session: AsyncSession | None = None,
+        idempotency_key: str | None = None,
+    ) -> tuple[UsageInfo, bool]:
+        """
+        Check if user has quota and consume it atomically.
+
+        Returns ``(usage_info, charged)``. ``charged`` is False when an
+        ``idempotency_key`` replayed an earlier request's result, so this call
+        took nothing. Refund with :meth:`release_quota` only when it is True:
+        refunding a replay would give back a charge the earlier request owns.
 
         P0 FIX: Uses atomic check-and-consume to prevent TOCTOU race conditions.
         Two concurrent requests cannot both pass the quota check anymore.
@@ -515,7 +555,8 @@ class PlanService:
                 result instead of consuming quota again.
 
         Returns:
-            UsageInfo with updated usage
+            ``(usage_info, charged)``: the updated usage, and whether this call
+            consumed quota
 
         Raises:
             UserPlanNotFoundError: If user has no active plan
@@ -543,21 +584,9 @@ class PlanService:
 
         # Check idempotency cache if key provided and state store available
         cache_key: str | None = None
-        idem_store: StateStore | None = None
-        if (
-            idempotency_key
-            and self._state_store_manager
-            and self._state_store_manager.is_initialized
-            and self._config.quota_idempotency_ttl_seconds > 0
-        ):
-            # Scope the key server-side (user/feature/amount). The raw key is
-            # client-controlled — an unscoped key would let any authenticated
-            # user replay another user's key (or another feature/amount) and
-            # receive a cached success without any plan/quota check.
-            cache_key = (
-                f"{QUOTA_IDEMPOTENCY_PREFIX}{user_id}:{feature_code}:{amount}:{idempotency_key}"
-            )
-            idem_store = self._state_store_manager.store
+        idem_store = self._idempotency_store() if idempotency_key else None
+        if idempotency_key and idem_store is not None:
+            cache_key = _quota_idempotency_cache_key(user_id, feature_code, amount, idempotency_key)
             try:
                 cached = await idem_store.get(cache_key)
                 usage_from_cache = (
@@ -577,7 +606,7 @@ class PlanService:
                         user_id=str(user_id),
                         feature=feature_code,
                     )
-                    return usage_from_cache
+                    return usage_from_cache, False
             except Exception:
                 # State store errors should not block quota consumption
                 logger.warning(
@@ -595,7 +624,7 @@ class PlanService:
                 idem_store, cache_key, feature_code
             )
             if usage_from_owner is not None:
-                return usage_from_owner
+                return usage_from_owner, False
 
         try:
             # Check user plan cache first
@@ -762,7 +791,106 @@ class PlanService:
                     # The claim expires on its own TTL.
                     logger.warning("quota_idempotency_release_error", exc_info=True)
 
-        return usage_info
+        return usage_info, True
+
+    async def release_quota(
+        self,
+        user_id: UUID,
+        feature_code: str,
+        amount: int = 1,
+        idempotency_key: str | None = None,
+    ) -> UsageInfo:
+        """
+        Give back quota taken by :meth:`charge_quota`, e.g. when the work it paid for failed.
+
+        Usage never goes below zero. Pass the same ``idempotency_key`` and
+        ``amount`` the charge used: its cached result is dropped, so a retry
+        with that key is charged again instead of replaying a success.
+
+        Example::
+
+            usage, charged = await kit.plan_service.charge_quota(user_id, "ai_generation")
+            try:
+                result = await call_llm(prompt)
+            except Exception:
+                if charged:
+                    await kit.plan_service.release_quota(user_id, "ai_generation")
+                raise
+
+        Args:
+            user_id: User UUID
+            feature_code: Feature code
+            amount: Amount to give back
+            idempotency_key: Key the charge was made with, if any
+
+        Returns:
+            UsageInfo after the release
+
+        Raises:
+            UserPlanNotFoundError: If user has no active plan
+            FeatureNotAvailableError: If feature not in plan
+            ValidationError: If amount is not a positive integer
+        """
+        if amount <= 0:
+            raise ValidationError(message=f"amount must be a positive integer, got {amount}")
+
+        async with self._create_uow() as uow:
+            plan_result = await uow.plans.get_user_active_plan_with_details(user_id)
+            if plan_result is None:
+                raise UserPlanNotFoundError()
+            user_plan, plan = plan_result
+
+            limit = plan.get_feature_limit(feature_code)
+            if limit is None:
+                raise FeatureNotAvailableError(feature_code, user_plan.plan_code)
+            custom_limit = user_plan.get_custom_limit(feature_code)
+            effective_limit = custom_limit if custom_limit is not None else limit.limit
+
+            new_usage = await uow.usage.release_usage(
+                user_plan_id=user_plan.id,
+                feature_id=limit.feature_id,
+                amount=amount,
+                period=limit.period,
+            )
+
+        # After commit, like the charge path writes it.
+        idem_store = self._idempotency_store() if idempotency_key else None
+        if idempotency_key and idem_store is not None:
+            try:
+                await idem_store.delete(
+                    _quota_idempotency_cache_key(user_id, feature_code, amount, idempotency_key)
+                )
+            except Exception:
+                logger.warning(
+                    "quota_idempotency_release_cache_error",
+                    idempotency_key=idempotency_key,
+                    exc_info=True,
+                )
+
+        logger.info(
+            "quota_released",
+            user_id=str(user_id),
+            feature=feature_code,
+            amount=amount,
+            used=new_usage,
+        )
+        return UsageInfo(
+            feature_code=feature_code,
+            used=new_usage,
+            limit=effective_limit,
+            period=limit.period.value if limit.period else None,
+            remaining=-1 if effective_limit == -1 else effective_limit - new_usage,
+        )
+
+    def _idempotency_store(self) -> StateStore | None:
+        """The store for quota idempotency records, or None when idempotency is off."""
+        if (
+            self._state_store_manager
+            and self._state_store_manager.is_initialized
+            and self._config.quota_idempotency_ttl_seconds > 0
+        ):
+            return self._state_store_manager.store
+        return None
 
     async def _claim_idempotency_key(
         self, store: StateStore, cache_key: str, feature_code: str

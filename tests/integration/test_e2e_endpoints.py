@@ -13,9 +13,12 @@ Key bugs validated:
 
 from __future__ import annotations
 
+import asyncio
 from datetime import date, timedelta
+from types import SimpleNamespace
 from uuid import UUID, uuid4
 
+import anyio
 import pytest
 from httpx2 import ASGITransport, AsyncClient
 from sqlalchemy import text
@@ -28,14 +31,15 @@ from sqlalchemy.ext.asyncio import (
 
 pytest.importorskip("testcontainers")
 
-from fastapi import FastAPI, Request, Response
+from fastapi import FastAPI, HTTPException, Request, Response
 from testcontainers.postgres import PostgresContainer
 
 from identity_plan_kit import IdentityPlanKit
 from identity_plan_kit.auth.domain.exceptions import TokenInvalidError
-from identity_plan_kit.auth.dependencies import CurrentUser
+from identity_plan_kit.auth.dependencies import CurrentUser, get_current_user
 from identity_plan_kit.config import IdentityPlanKitConfig
-from identity_plan_kit.plans.dependencies import FeatureUsage, requires_plan
+from identity_plan_kit.plans.dependencies import FeatureUsage, requires_feature, requires_plan
+from identity_plan_kit.plans.dto.usage import UsageInfo
 from identity_plan_kit.shared.database import Base
 from identity_plan_kit.shared.graceful_shutdown import ServiceMode, get_shutdown_state
 from identity_plan_kit.shared.security import create_access_token
@@ -110,6 +114,29 @@ async def kit(config: IdentityPlanKitConfig, session_factory):
     await k.shutdown()
 
 
+class _AnyioTimeoutMiddleware:
+    """Request timeout as an anyio cancel scope around the app, like real timeout middleware.
+
+    Only active when the request sends ``X-Test-Timeout``. Inside a cancelled
+    anyio scope every later await is cancelled again, so a refund that runs
+    during cancellation only lands if it is shielded.
+    """
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        timeout = dict(scope.get("headers", [])).get(b"x-test-timeout")
+        if timeout is None:
+            await self.app(scope, receive, send)
+            return
+        with anyio.move_on_after(float(timeout)) as scope_:
+            await self.app(scope, receive, send)
+        if scope_.cancelled_caught:
+            await send({"type": "http.response.start", "status": 504, "headers": []})
+            await send({"type": "http.response.body", "body": b""})
+
+
 @pytest.fixture
 def app(kit: IdentityPlanKit) -> FastAPI:
     app = FastAPI()
@@ -155,6 +182,31 @@ def app(kit: IdentityPlanKit) -> FastAPI:
             "limit": usage.limit,
             "remaining": usage.remaining,
         }
+
+    @app.post("/test/generate")
+    async def test_generate(
+        user: CurrentUser,
+        usage: FeatureUsage("api_calls", consume=1, refund_on_error=True),
+        fail: bool = False,
+        crash: bool = False,
+        sleep: float = 0,
+    ):
+        if sleep:
+            await asyncio.sleep(sleep)
+        if fail:
+            raise HTTPException(status_code=502, detail="provider timeout")
+        if crash:
+            raise RuntimeError("bug in the endpoint")
+        return {"used": usage.used}
+
+    @app.post("/test/generate-refund-on-cancel")
+    async def test_generate_refund_on_cancel(
+        user: CurrentUser,
+        usage: FeatureUsage("api_calls", consume=1, refund_on_error=True, refund_on_cancel=True),
+        sleep: float = 0,
+    ):
+        await asyncio.sleep(sleep)
+        return {"used": usage.used}
 
     @app.get("/test/check-nonexistent-feature")
     async def test_check_nonexistent_feature(
@@ -1386,8 +1438,10 @@ class TestRequiresFeature:
         )
         assert resp.status_code in (402, 404)
 
-    async def test_idempotency_key_prevents_double_consumption(self, client: AsyncClient, seed_data):
-        """Same idempotency key should not double-consume quota."""
+    async def test_idempotency_key_prevents_double_consumption(
+        self, client: AsyncClient, kit, seed_data
+    ):
+        """A repeated key is neither charged again nor allowed to run the endpoint for free."""
         headers = {
             **_auth(seed_data["user_id"]),
             "X-Idempotency-Key": "test-idem-key-123",
@@ -1396,11 +1450,23 @@ class TestRequiresFeature:
         assert resp1.status_code == 200
         used1 = resp1.json()["used"]
 
-        resp2 = await client.post("/test/consume-feature", headers=headers)
-        assert resp2.status_code == 200
-        used2 = resp2.json()["used"]
+        for _ in range(4):
+            resp = await client.post("/test/consume-feature", headers=headers)
+            assert resp.status_code == 409
+            assert resp.json()["error"]["code"] == "IDEMPOTENCY_KEY_REUSED"
 
-        assert used2 == used1
+        assert await _used(kit, seed_data["user_id"]) == used1
+
+    async def test_parallel_duplicates_run_the_endpoint_once(
+        self, client: AsyncClient, kit, seed_data
+    ):
+        """10 copies of one key at once (double-click storm): one 200, the rest 409, one charge."""
+        headers = {**_auth(seed_data["user_id"]), "X-Idempotency-Key": "storm"}
+        results = await asyncio.gather(
+            *(client.post("/test/consume-feature", headers=headers) for _ in range(10))
+        )
+        assert sorted(r.status_code for r in results) == [200] + [409] * 9
+        assert await _used(kit, seed_data["user_id"]) == 1
 
     async def test_different_idempotency_keys_consume_separately(self, client: AsyncClient, seed_data):
         headers1 = {
@@ -1860,3 +1926,191 @@ class TestHTTPMethodHandling:
             headers=_auth(seed_data["user_id"]),
         )
         assert resp.status_code == 405
+
+
+# =============================================================================
+# Quota refunds (refund_on_error / refund_on_cancel / release_quota)
+# =============================================================================
+
+
+async def _used(kit: IdentityPlanKit, user_id: UUID) -> int:
+    return (await kit.plan_service.get_usage_info(user_id, "api_calls")).used
+
+
+class TestQuotaRefund:
+    async def test_success_keeps_the_charge(self, client: AsyncClient, kit, seed_data):
+        resp = await client.post("/test/generate", headers=_auth(seed_data["user_id"]))
+        assert resp.status_code == 200
+        assert await _used(kit, seed_data["user_id"]) == 1
+
+    async def test_endpoint_error_refunds(self, client: AsyncClient, kit, seed_data):
+        resp = await client.post("/test/generate?fail=true", headers=_auth(seed_data["user_id"]))
+        assert resp.status_code == 502
+        assert await _used(kit, seed_data["user_id"]) == 0
+
+    async def test_repeated_key_is_refused_and_not_refunded(
+        self, client: AsyncClient, kit, seed_data
+    ):
+        """A repeat of a charged key is refused before the endpoint, and refunds nothing."""
+        headers = {**_auth(seed_data["user_id"]), "X-Idempotency-Key": "gen-1"}
+        assert (await client.post("/test/generate", headers=headers)).status_code == 200
+        resp = await client.post("/test/generate?fail=true", headers=headers)
+        assert resp.status_code == 409
+        assert await _used(kit, seed_data["user_id"]) == 1
+
+    async def test_refund_drops_the_idempotency_record(self, client: AsyncClient, kit, seed_data):
+        """After a refund, a retry with the same key is charged instead of replaying a success."""
+        headers = {**_auth(seed_data["user_id"]), "X-Idempotency-Key": "gen-2"}
+        assert (await client.post("/test/generate?fail=true", headers=headers)).status_code == 502
+        assert await _used(kit, seed_data["user_id"]) == 0
+        assert (await client.post("/test/generate", headers=headers)).status_code == 200
+        assert await _used(kit, seed_data["user_id"]) == 1
+
+    @pytest.mark.parametrize(
+        ("path", "expected_used"),
+        [
+            ("/test/generate", 25),  # default: a cancelled request keeps its charge
+            ("/test/generate-refund-on-cancel", 24),
+        ],
+    )
+    async def test_cancel_one_of_25_requests_halfway(
+        self, client: AsyncClient, kit, seed_data, path: str, expected_used: int
+    ):
+        headers = _auth(seed_data["user_id"])
+        tasks = [
+            asyncio.create_task(client.post(f"{path}?sleep=1", headers=headers)) for _ in range(25)
+        ]
+        # Wait until all 25 have been charged and are inside the endpoint.
+        for _ in range(100):
+            if await _used(kit, seed_data["user_id"]) == 25:
+                break
+            await asyncio.sleep(0.05)
+        assert await _used(kit, seed_data["user_id"]) == 25
+
+        tasks[0].cancel()
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+
+        assert isinstance(results[0], asyncio.CancelledError)
+        assert all(r.status_code == 200 for r in results[1:])
+        assert await _used(kit, seed_data["user_id"]) == expected_used
+
+    async def test_release_quota_never_goes_below_zero(self, kit, seed_data):
+        usage = await kit.plan_service.release_quota(seed_data["user_id"], "api_calls", amount=5)
+        assert usage.used == 0
+        assert usage.remaining == usage.limit
+
+    async def test_unhandled_exception_refunds(self, client: AsyncClient, kit, seed_data):
+        """A plain bug (not HTTPException) also gives the credit back."""
+        try:
+            resp = await client.post(
+                "/test/generate?crash=true", headers=_auth(seed_data["user_id"])
+            )
+            assert resp.status_code == 500
+        except RuntimeError:
+            pass  # the test transport re-raises app errors instead of answering 500
+        assert await _used(kit, seed_data["user_id"]) == 0
+
+    async def test_refund_failure_keeps_the_original_error(
+        self, client: AsyncClient, kit, seed_data, monkeypatch
+    ):
+        """DB down during the refund: the client still sees the endpoint's error, not the refund's."""
+
+        async def broken_release(*args, **kwargs):
+            raise ConnectionError("database is down")
+
+        monkeypatch.setattr(kit.plan_service, "release_quota", broken_release)
+        resp = await client.post("/test/generate?fail=true", headers=_auth(seed_data["user_id"]))
+        assert resp.status_code == 502
+        assert await _used(kit, seed_data["user_id"]) == 1  # charge kept, refund failure logged
+
+    async def test_parallel_failures_are_all_refunded(self, client: AsyncClient, kit, seed_data):
+        """20 failures at once: no lost update, nothing left charged."""
+        headers = _auth(seed_data["user_id"])
+        results = await asyncio.gather(
+            *(client.post("/test/generate?fail=true", headers=headers) for _ in range(20))
+        )
+        assert all(r.status_code == 502 for r in results)
+        assert await _used(kit, seed_data["user_id"]) == 0
+
+    async def test_parallel_mix_of_success_and_failure(self, client: AsyncClient, kit, seed_data):
+        """Only the successful requests stay charged."""
+        headers = _auth(seed_data["user_id"])
+        results = await asyncio.gather(
+            *(
+                client.post(f"/test/generate?fail={'true' if i % 3 == 0 else 'false'}", headers=headers)
+                for i in range(30)
+            )
+        )
+        assert sum(r.status_code == 200 for r in results) == 20
+        assert await _used(kit, seed_data["user_id"]) == 20
+
+    async def test_refund_frees_quota_at_the_limit(self, client: AsyncClient, kit, seed_data):
+        """At 99/100 a slow failing request holds the last credit, then gives it back."""
+        headers = _auth(seed_data["quota_user_id"])
+        slow_failure = asyncio.create_task(
+            client.post("/test/generate?fail=true&sleep=0.5", headers=headers)
+        )
+        for _ in range(100):
+            if await _used(kit, seed_data["quota_user_id"]) == 100:
+                break
+            await asyncio.sleep(0.02)
+
+        assert (await client.post("/test/generate", headers=headers)).status_code == 429
+        assert (await slow_failure).status_code == 502
+        assert await _used(kit, seed_data["quota_user_id"]) == 99
+        assert (await client.post("/test/generate", headers=headers)).status_code == 200
+        assert await _used(kit, seed_data["quota_user_id"]) == 100
+
+    @pytest.mark.parametrize(("refund_on_cancel", "expected_used"), [(True, 0), (False, 1)])
+    async def test_timeout_inside_an_anyio_cancel_scope(
+        self, kit, seed_data, refund_on_cancel: bool, expected_used: int
+    ):
+        """Pure ASGI stack, timeout middleware cancels the request in the app's own task.
+
+        anyio then cancels every later await in that task again, so the refund
+        only reaches the database because it is shielded.
+        """
+        mini = FastAPI()
+        mini.state.identity_plan_kit = kit
+        mini.dependency_overrides[get_current_user] = lambda: SimpleNamespace(
+            id=seed_data["user_id"]
+        )
+
+        started = asyncio.Event()
+
+        @mini.post("/gen")
+        async def gen(
+            usage: UsageInfo = requires_feature(
+                "api_calls", consume=1, refund_on_error=True, refund_on_cancel=refund_on_cancel
+            ),
+        ):
+            started.set()
+            await asyncio.sleep(1)
+            return {"used": usage.used}
+
+        mini.add_middleware(_AnyioTimeoutMiddleware)
+        async with AsyncClient(transport=ASGITransport(app=mini), base_url="http://t") as c:
+            resp = await c.post("/gen", headers={"X-Test-Timeout": "0.3"})
+        assert resp.status_code == 504
+        assert started.is_set()  # it was charged and inside the endpoint when cancelled
+        assert await _used(kit, seed_data["user_id"]) == expected_used
+
+    async def test_concurrent_duplicate_of_a_failing_request(
+        self, client: AsyncClient, kit, seed_data
+    ):
+        """Same key, B (a valid request) arrives while A is running, then A fails.
+
+        B must not run for free on A's charge that A is about to refund: it is
+        refused. A refunds once, so nothing stays charged and nothing ran free.
+        """
+        headers = {**_auth(seed_data["user_id"]), "X-Idempotency-Key": "gen-dup"}
+        a = asyncio.create_task(client.post("/test/generate?fail=true&sleep=0.3", headers=headers))
+        await asyncio.sleep(0.1)
+        b = await client.post("/test/generate", headers=headers)
+        assert b.status_code == 409
+        assert (await a).status_code == 502
+        assert await _used(kit, seed_data["user_id"]) == 0
+
+    def test_refund_options_need_consume(self) -> None:
+        with pytest.raises(ValueError, match="consume > 0"):
+            FeatureUsage("api_calls", refund_on_error=True)

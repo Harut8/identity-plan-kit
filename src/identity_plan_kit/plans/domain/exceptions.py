@@ -145,6 +145,18 @@ class IdempotencyKeyInProgressError(BaseError):
     status_code = 409
 
 
+class IdempotencyKeyReusedError(BaseError):
+    """The request repeats an idempotency key whose charge already went through.
+
+    Answering it would run the endpoint again for a charge that was already
+    paid, so it is refused: a new operation needs a new key.
+    """
+
+    code = "IDEMPOTENCY_KEY_REUSED"
+    message = "This idempotency key was already used; send a new key for a new request"
+    status_code = 409
+
+
 class InvalidPlanDatesError(PlanError):
     """Invalid plan date range."""
 

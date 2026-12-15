@@ -88,7 +88,7 @@ class TestRequiresFeatureQuotaExceeded:
         app = app_with_mocked_auth
 
         # Configure mock to raise QuotaExceededError
-        mock_plan_service.check_and_consume_quota.side_effect = QuotaExceededError(
+        mock_plan_service.charge_quota.side_effect = QuotaExceededError(
             feature_code="ai_generation",
             limit=10,
             used=10,
@@ -120,7 +120,7 @@ class TestRequiresFeatureQuotaExceeded:
         """X-Quota-* headers should be set on quota exceeded."""
         app = app_with_mocked_auth
 
-        mock_plan_service.check_and_consume_quota.side_effect = QuotaExceededError(
+        mock_plan_service.charge_quota.side_effect = QuotaExceededError(
             feature_code="api_calls",
             limit=100,
             used=100,
@@ -151,7 +151,7 @@ class TestRequiresFeatureUserPlanNotFound:
         """USER_PLAN_NOT_FOUND code should be returned, not generic codes."""
         app = app_with_mocked_auth
 
-        mock_plan_service.check_and_consume_quota.side_effect = UserPlanNotFoundError()
+        mock_plan_service.charge_quota.side_effect = UserPlanNotFoundError()
 
         @app.post("/test")
         async def test_endpoint(
@@ -177,7 +177,7 @@ class TestRequiresFeaturePlanExpired:
         """PLAN_EXPIRED code should be returned."""
         app = app_with_mocked_auth
 
-        mock_plan_service.check_and_consume_quota.side_effect = PlanExpiredError()
+        mock_plan_service.charge_quota.side_effect = PlanExpiredError()
 
         @app.post("/test")
         async def test_endpoint(
@@ -203,7 +203,7 @@ class TestRequiresFeatureNotAvailable:
         """FEATURE_NOT_AVAILABLE code should be returned with context."""
         app = app_with_mocked_auth
 
-        mock_plan_service.check_and_consume_quota.side_effect = FeatureNotAvailableError(
+        mock_plan_service.charge_quota.side_effect = FeatureNotAvailableError(
             feature_code="premium_export",
             plan_code="free",
         )
@@ -286,12 +286,15 @@ class TestSuccessfulFeatureAccess:
         """Successful quota consumption should return usage info and headers."""
         app = app_with_mocked_auth
 
-        mock_plan_service.check_and_consume_quota.return_value = UsageInfo(
-            feature_code="ai_generation",
-            used=5,
-            limit=10,
-            remaining=5,
-            period="daily",
+        mock_plan_service.charge_quota.return_value = (
+            UsageInfo(
+                feature_code="ai_generation",
+                used=5,
+                limit=10,
+                remaining=5,
+                period="daily",
+            ),
+            True,
         )
 
         @app.post("/test")
@@ -344,6 +347,6 @@ class TestSuccessfulFeatureAccess:
         response = client.get("/test")
 
         assert response.status_code == 200
-        # Verify get_usage_info was called, not check_and_consume_quota
+        # Verify get_usage_info was called, not charge_quota
         mock_plan_service.get_usage_info.assert_called_once()
-        mock_plan_service.check_and_consume_quota.assert_not_called()
+        mock_plan_service.charge_quota.assert_not_called()

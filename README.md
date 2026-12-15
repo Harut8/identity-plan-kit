@@ -163,24 +163,52 @@ kit = IdentityPlanKit(config, authorization_callback=check_authorization)
 ### Quota Tracking in Routes
 
 ```python
+from typing import Annotated
+from identity_plan_kit import CurrentUser, UsageInfo
+from identity_plan_kit.plans import requires_feature
+
 @app.post("/generate")
-async def generate(user: User = Depends(CurrentUser(kit))):
-    usage = await kit.plan_service.check_and_consume_quota(
-        user_id=user.id,
-        feature_code="ai_generations",
-        amount=1,
-        idempotency_key=request.headers.get("X-Idempotency-Key"),  # Safe retries
-    )
-
-    if not usage.has_access:
-        raise HTTPException(
-            status_code=429,
-            detail=f"Quota exceeded: {usage.used}/{usage.limit}"
-        )
-
-    # Your feature logic here
-    return {"remaining": usage.remaining}
+async def generate(
+    user: CurrentUser,
+    usage: Annotated[
+        UsageInfo, requires_feature("ai_generations", consume=1, refund_on_error=True)
+    ],
+):
+    result = await call_llm(...)  # raises -> the credit goes back
+    return {"result": result, "remaining": usage.remaining}
 ```
+
+The credit is taken before the endpoint runs. Over the limit, the request gets
+429 `QUOTA_EXCEEDED` and the endpoint does not run.
+
+### Refunds When Work Fails
+
+| Option | When the endpoint... | Default |
+| ------ | -------------------- | ------- |
+| `refund_on_error=True` | raises any exception (provider timeout, `HTTPException`, a bug) | off: the credit stays spent |
+| `refund_on_cancel=True` | is cancelled (server shutdown, client disconnect on a streaming response) | off: the credit stays spent |
+
+A cancelled request keeps its charge by default because the work already ran and
+may have cost you money (the same rule Replicate bills by). Turn on
+`refund_on_cancel` if you would rather give it back. A process that is killed
+outright cannot run its refund, so that charge stays.
+
+Outside a route (a worker, a service), charge and refund by hand:
+
+```python
+usage, charged = await kit.plan_service.charge_quota(user_id, "ai_generations")
+try:
+    result = await call_llm(...)
+except Exception:
+    if charged:
+        await kit.plan_service.release_quota(user_id, "ai_generations")
+    raise
+```
+
+`charged` is False when an `idempotency_key` replayed an earlier charge: that
+call took nothing, so it must not refund. `release_quota` never takes usage
+below zero, and it drops the key's cached charge so a retry with the same key
+is charged again.
 
 ### Permission Enforcement
 
@@ -197,25 +225,29 @@ async def delete_user(user_id: UUID, current_user: User = Depends(CurrentUser(ki
 
 ### Idempotency for Quota Consumption
 
-```python
-# Generate a unique key per logical operation
-idempotency_key = f"{user.id}:{request_id}:generate_image"
+With `requires_feature`, clients send `X-Idempotency-Key: <one value per action>`.
+The first request with a key is charged and runs. A repeat of that key (a
+double-click, a proxy retry) gets 409 `IDEMPOTENCY_KEY_REUSED` and the endpoint
+does not run, so one charge never pays for two runs. Repeats that arrive while
+the first request is still charging wait for it, then get the same 409. A
+duplicate still waiting after 10 s gets 409 `IDEMPOTENCY_KEY_IN_PROGRESS`.
 
-# First request: checks quota, consumes 1, caches result
-# Retry request: returns cached result, no double-deduction
-result = await kit.plan_service.check_and_consume_quota(
+With `refund_on_error=True`, a failed request frees its key: retry the action
+with the same key and it is charged again.
+
+With the service, a repeated key returns the first charge's result without
+charging. Use `charge_quota` and stop when `charged` is False, or the work runs
+twice for one charge:
+
+```python
+usage, charged = await kit.plan_service.charge_quota(
     user_id=user.id,
     feature_code="ai_generation",
-    amount=1,
-    idempotency_key=idempotency_key,
+    idempotency_key=f"{user.id}:{request_id}:generate_image",
 )
+if not charged:
+    return  # this action already ran
 ```
-
-Duplicates that arrive while the first request is still charging (a double-click,
-a proxy retry) wait for its result and return it, so one key is charged once even
-when the requests run at the same time. If the first request fails, the next
-duplicate charges for real. A duplicate still waiting after 10 s gets
-`IdempotencyKeyInProgressError` (409 `IDEMPOTENCY_KEY_IN_PROGRESS`): retry it.
 
 ---
 
