@@ -708,6 +708,44 @@ class PlanRepository(BaseRepository[PlanModel, Plan]):
 
         return True
 
+    async def resume_user_plan(self, user_id: UUID) -> bool:
+        """
+        Undo a scheduled cancellation of the user's active plan.
+
+        Clears ``is_cancelled`` and ``cancelled_at`` on the same row, so the
+        plan, its ``ends_at`` and its usage counters stay as they are.
+
+        Returns:
+            True if a cancelled plan was resumed, False if the active plan is
+            not cancelled or there is no active plan
+        """
+        today = datetime.now(UTC).date()
+        stmt_select = (
+            select(UserPlanModel)
+            .where(
+                UserPlanModel.user_id == user_id,
+                UserPlanModel.started_at <= today,
+                UserPlanModel.ends_at >= today,
+            )
+            .order_by(UserPlanModel.ends_at.desc())
+            .limit(1)
+            .with_for_update()
+        )
+        model = (await self._session.execute(stmt_select)).scalar_one_or_none()
+        if model is None or not model.is_cancelled:
+            return False
+
+        stmt = (
+            update(UserPlanModel)
+            .where(UserPlanModel.id == model.id)
+            .values(is_cancelled=False, cancelled_at=None)
+        )
+        await self._session.execute(stmt)
+        await self._session.flush()
+
+        logger.info("user_plan_resumed", user_id=str(user_id), user_plan_id=str(model.id))
+        return True
+
     async def expire_user_plan(
         self,
         user_plan_id: UUID,

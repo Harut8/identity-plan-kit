@@ -1317,6 +1317,50 @@ class PlanService:
 
         return result
 
+    async def resume_plan(
+        self,
+        user_id: UUID,
+        session: AsyncSession | None = None,
+        auth_context: dict[str, Any] | None = None,
+    ) -> bool:
+        """
+        Undo a scheduled cancellation (``cancel_plan(immediate=False)``).
+
+        Use this when a payment webhook says the subscription will renew again
+        (Stripe/Polar "uncanceled"). The same plan row stays active, so its
+        ``ends_at`` and usage counters are kept: unlike :meth:`assign_plan`,
+        resuming does not hand the user a fresh quota.
+
+        .. warning:: **SECURITY: Privileged Operation**
+
+            See :meth:`assign_plan` for authorization requirements and
+            ``auth_context`` usage.
+
+        Args:
+            user_id: User UUID
+            session: Optional external session for transaction participation
+            auth_context: Optional dict with caller info for authorization callback
+
+        Returns:
+            True if a cancelled plan was resumed, False if the active plan was
+            not cancelled or there is no active plan
+
+        Raises:
+            PlanAuthorizationError: If authorization callback returns False
+        """
+        await self._check_authorization("resume_plan", user_id, auth_context)
+        async with self._create_uow(session=session) as uow:
+            result = await uow.plans.resume_user_plan(user_id)
+
+        # Invalidate after commit; with an external session the caller owns
+        # the transaction and must invalidate after committing.
+        if result:
+            if session is None:
+                await self._user_plan_cache.invalidate(user_id)
+            logger.info("plan_resumed", user_id=str(user_id))
+
+        return result
+
     async def extend_plan(
         self,
         user_id: UUID,

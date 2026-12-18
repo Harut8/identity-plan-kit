@@ -131,7 +131,7 @@ async def stripe_webhook(request: Request):
 
 ### Authorization is Your Responsibility
 
-Plan management methods (`assign_plan`, `cancel_plan`, `update_plan_limits`, `reset_usage`) are **privileged operations**. IPK does NOT verify the caller is authorized.
+Plan management methods (`assign_plan`, `cancel_plan`, `resume_plan`, `extend_plan`, `update_plan_limits`, `reset_usage`) are **privileged operations**. IPK does NOT verify the caller is authorized.
 
 **You MUST verify authorization before calling:**
 

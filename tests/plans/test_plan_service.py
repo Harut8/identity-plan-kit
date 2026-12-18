@@ -933,6 +933,7 @@ class TestAuthorizationCallback:
         privileged_methods = [
             ("assign_plan", {"plan_code": "pro"}),
             ("cancel_plan", {}),
+            ("resume_plan", {}),
             ("extend_plan", {"new_ends_at": date.today() + timedelta(days=30)}),
             ("update_plan_limits", {"custom_limits": {"api_calls": 100}}),
             ("reset_usage", {}),
@@ -946,6 +947,7 @@ class TestAuthorizationCallback:
         assert called_operations == [
             "assign_plan",
             "cancel_plan",
+            "resume_plan",
             "extend_plan",
             "update_plan_limits",
             "reset_usage",
