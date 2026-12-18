@@ -41,11 +41,33 @@ Modern FastAPI library for authentication, RBAC, subscription plans, and usage t
 
 - `make lint` - Linting + type checking
 - `make test` - Run test suite
-- `make check` - All checks (lint + test)
+- `make check` - All static checks (ruff lint + format check + ty); tests are `make test`
 - `make format` - Format code
 - `make dev` - Start dev server
 - `make migrate` - Database migration
 - Use `uv` for Python package management
+
+## JSON
+
+- Redis payloads, the state store and logs go through `shared/json_codec.py` (`dumps` → `str`,
+  `loads` from `str`/`bytes`), backed by `pydantic_core.to_json`/`from_json` (jiter). No new
+  dependency, and about 2x faster than stdlib `json`.
+- Never add `orjson` (unpatched CVEs, PYSEC-2026-4403..4406). Don't add `jiter` as a direct dependency either;
+  pydantic-core already ships it.
+- Decode errors are plain `ValueError`, not `json.JSONDecodeError`: catch `ValueError`.
+- Stdlib `json` stays in `config.py` (env parsing) and the user-metadata size checks
+  (`user_repo.py`, `auth_service.py`). They must reject what SQLAlchemy's JSONB (stdlib) can't
+  store, and the byte limit they enforce must not change.
+
+## Releasing
+
+1. Feature commits green: `make check`, then `make test` with Docker running (testcontainers).
+2. `make bump-minor` (or `bump-patch` / `bump-major`) commits `Bump version: X → Y` and tags `vY`.
+   It does not update `uv.lock`: run `uv lock` and commit `chore: sync uv.lock to Y`.
+3. Push `main` and the tag: `git push origin main && git push origin vY`.
+4. `make publish` builds and uploads to PyPI (credentials from `.pypirc`). A version can't be
+   re-uploaded, so publish only after step 1 is green. Check https://pypi.org/project/identity-plan-kit/.
+5. No GitHub Releases for this repo (tags + PyPI only). Then bump the pin in startup-kit.
 
 ## Tool Usage (Token Efficiency)
 
