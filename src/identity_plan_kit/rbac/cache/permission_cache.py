@@ -1,7 +1,6 @@
 """Permission cache for fast permission checks."""
 
 import asyncio
-import json
 import random
 import time
 from abc import ABC, abstractmethod
@@ -13,6 +12,7 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID
 
+from identity_plan_kit.shared import json_codec
 from identity_plan_kit.shared.constants import (
     REDIS_CIRCUIT_FAILURE_THRESHOLD,
     REDIS_CIRCUIT_HALF_OPEN_MAX_CALLS,
@@ -576,8 +576,8 @@ class RedisPermissionCache(AbstractPermissionCache):
             return None
 
         try:
-            return set(json.loads(value))
-        except (json.JSONDecodeError, TypeError) as e:
+            return set(json_codec.loads(value))
+        except (ValueError, TypeError) as e:
             logger.warning(
                 "cache_json_decode_error",
                 user_id=str(user_id),
@@ -601,7 +601,7 @@ class RedisPermissionCache(AbstractPermissionCache):
         inv_key = self._make_invalidation_key(user_id)
 
         try:
-            value = json.dumps(list(permissions))
+            value = json_codec.dumps(list(permissions))
         except (TypeError, ValueError) as e:
             logger.warning(
                 "cache_json_encode_error",

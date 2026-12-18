@@ -1,31 +1,22 @@
 """Structured logging configuration using structlog."""
 
-import json
 import logging
 import sys
-from datetime import date, datetime, time
-from enum import Enum
 from typing import cast
 
+import pydantic_core
 import structlog
 from structlog.types import Processor
 
 from identity_plan_kit.config import Environment
 
 
-def _json_default(obj: object) -> object:
-    """Render non-JSON types as the previous orjson serializer did (UTC as Z)."""
-    if isinstance(obj, datetime | date | time):
-        text = obj.isoformat()
-        return text.removesuffix("+00:00") + "Z" if text.endswith("+00:00") else text
-    if isinstance(obj, Enum):
-        return obj.value
-    return str(obj)
-
-
 def _json_dumps(obj: object, **_kwargs: object) -> str:
-    """Serialize a log event to compact JSON."""
-    return json.dumps(obj, default=_json_default, separators=(",", ":"), ensure_ascii=False)
+    """Serialize a log event to compact JSON.
+
+    Datetimes are ISO 8601 (UTC as ``Z``), enums their value, anything else ``str()``.
+    """
+    return pydantic_core.to_json(obj, fallback=str).decode()
 
 
 def _get_shared_processors() -> list[Processor]:

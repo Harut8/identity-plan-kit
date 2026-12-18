@@ -1,7 +1,6 @@
 """User plan cache for fast user plan lookups with Redis support."""
 
 import asyncio
-import json
 import random
 import time
 from abc import ABC, abstractmethod
@@ -21,6 +20,7 @@ from identity_plan_kit.plans.cache.serializers import (
     user_plan_to_dict,
 )
 from identity_plan_kit.plans.domain.entities import Plan, UserPlan
+from identity_plan_kit.shared import json_codec
 from identity_plan_kit.shared.constants import (
     DEFAULT_MAX_CACHE_ENTRIES,
     REDIS_CIRCUIT_FAILURE_THRESHOLD,
@@ -585,10 +585,10 @@ class RedisUserPlanCache(AbstractUserPlanCache):
             return None
 
         try:
-            data = json.loads(value)
+            data = json_codec.loads(value)
             user_plan = dict_to_user_plan(data["user_plan"])
             plan = dict_to_plan(data["plan"])
-        except (json.JSONDecodeError, TypeError, KeyError) as e:
+        except (ValueError, TypeError, KeyError) as e:
             logger.warning(
                 "user_plan_cache_json_decode_error",
                 user_id=str(user_id),
@@ -615,7 +615,7 @@ class RedisUserPlanCache(AbstractUserPlanCache):
         inv_key = self._make_invalidation_key(user_id)
 
         try:
-            value = json.dumps(
+            value = json_codec.dumps(
                 {
                     "user_plan": user_plan_to_dict(user_plan),
                     "plan": plan_to_dict(plan),

@@ -4,7 +4,6 @@ This cache eliminates +2 DB queries per authenticated request by caching user+ro
 """
 
 import asyncio
-import json
 import time
 from abc import ABC, abstractmethod
 from collections import OrderedDict
@@ -16,6 +15,7 @@ from typing import TYPE_CHECKING, Any, TypeVar, cast
 from uuid import UUID
 
 from identity_plan_kit.auth.domain.entities import User
+from identity_plan_kit.shared import json_codec
 from identity_plan_kit.shared.constants import (
     AUTH_CACHE_TTL_SECONDS,
     DEFAULT_MAX_CACHE_ENTRIES,
@@ -603,9 +603,9 @@ class RedisAuthCache(AbstractAuthCache):
             return None
 
         try:
-            data = json.loads(value)
+            data = json_codec.loads(value)
             return _dict_to_user(data)
-        except (json.JSONDecodeError, TypeError, KeyError) as e:
+        except (ValueError, TypeError, KeyError) as e:
             logger.warning(
                 "auth_cache_json_decode_error",
                 user_id=str(user_id),
@@ -634,7 +634,7 @@ class RedisAuthCache(AbstractAuthCache):
         inv_key = self._make_invalidation_key(user_id)
 
         try:
-            value = json.dumps(_user_to_dict(user))
+            value = json_codec.dumps(_user_to_dict(user))
         except (TypeError, ValueError) as e:
             logger.warning(
                 "auth_cache_json_encode_error",

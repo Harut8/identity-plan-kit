@@ -1,7 +1,6 @@
 """Plan cache for fast plan lookups with Redis support."""
 
 import asyncio
-import json
 import random
 import time
 from abc import ABC, abstractmethod
@@ -15,6 +14,7 @@ from typing import TYPE_CHECKING, Any, cast
 from identity_plan_kit.plans.cache.exceptions import RedisRequiredError
 from identity_plan_kit.plans.cache.serializers import dict_to_plan, plan_to_dict
 from identity_plan_kit.plans.domain.entities import Plan
+from identity_plan_kit.shared import json_codec
 from identity_plan_kit.shared.constants import (
     DEFAULT_CACHE_TTL_SECONDS,
     DEFAULT_MAX_CACHE_ENTRIES,
@@ -658,9 +658,9 @@ class RedisPlanCache(AbstractPlanCache):
             return None
 
         try:
-            data = json.loads(value)
+            data = json_codec.loads(value)
             return dict_to_plan(data)
-        except (json.JSONDecodeError, TypeError, KeyError) as e:
+        except (ValueError, TypeError, KeyError) as e:
             logger.warning(
                 "plan_cache_json_decode_error",
                 plan_code=plan_code,
@@ -686,7 +686,7 @@ class RedisPlanCache(AbstractPlanCache):
 
         # Serialize plan
         try:
-            value = json.dumps(plan_to_dict(plan))
+            value = json_codec.dumps(plan_to_dict(plan))
         except (TypeError, ValueError) as e:
             logger.warning(
                 "plan_cache_json_encode_error",
@@ -726,9 +726,9 @@ class RedisPlanCache(AbstractPlanCache):
             return None
 
         try:
-            data = json.loads(value)
+            data = json_codec.loads(value)
             plans = [dict_to_plan(p) for p in data]
-        except (json.JSONDecodeError, TypeError, KeyError) as e:
+        except (ValueError, TypeError, KeyError) as e:
             logger.warning(
                 "all_plans_cache_json_decode_error",
                 error=str(e),
@@ -759,7 +759,7 @@ class RedisPlanCache(AbstractPlanCache):
         inv_key = self._make_invalidation_key(ALL_PLANS_KEY)
 
         try:
-            value = json.dumps([plan_to_dict(p) for p in plans])
+            value = json_codec.dumps([plan_to_dict(p) for p in plans])
         except (TypeError, ValueError) as e:
             logger.warning(
                 "all_plans_cache_json_encode_error",

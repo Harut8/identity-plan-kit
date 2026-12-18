@@ -2,7 +2,6 @@
 
 import asyncio
 import contextlib
-import json
 import re
 import threading
 from abc import ABC, abstractmethod
@@ -12,6 +11,7 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 from urllib.parse import urlparse
 
+from identity_plan_kit.shared import json_codec
 from identity_plan_kit.shared.circuit_breaker import CircuitBreakerError
 from identity_plan_kit.shared.constants import (
     MAX_KEY_DISPLAY_LENGTH,
@@ -643,7 +643,7 @@ return value
             raise StateStoreNotInitializedError("Redis client not connected. Call start() first.")
 
         full_key = self._make_key(key)
-        serialized = json.dumps(value)
+        serialized = json_codec.dumps(value)
         await self._execute_with_retry(
             "setex",
             self._client.setex,
@@ -667,7 +667,7 @@ return value
             return None
         if value is None:
             return None
-        return json.loads(value)
+        return json_codec.loads(value)
 
     async def delete(self, key: str) -> bool:
         """Delete a key with retry and circuit breaker."""
@@ -720,7 +720,7 @@ return value
             return None
         if value is None:
             return None
-        return json.loads(value)
+        return json_codec.loads(value)
 
     async def increment(self, key: str, ttl_seconds: int = 300) -> int:
         """
