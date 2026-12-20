@@ -10,7 +10,7 @@ requires-python = ">=3.11"
 license = { text = "MIT" }
 keywords = ["fastapi", "authentication", "rbac", "oauth", "subscription", "plans"]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 5 - Production/Stable",
     "Framework :: FastAPI",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
@@ -90,18 +90,12 @@ packages = ["src/identity_plan_kit"]
 [tool.hatch.build.targets.sdist]
 exclude = [".claude", ".serena", ".mcp.json", "AUDIT_REPORT.md"]
 
-# Ship alembic migrations and config INSIDE the installed package, not at
-# site-packages root. The previous mapping ("alembic" -> "alembic") collided
-# with the Alembic library directory and made `ipk db upgrade` unable to
-# locate alembic.ini in a wheel install. Routing into identity_plan_kit/
-# avoids the collision and matches what the CLI looks up.
-[tool.hatch.build.targets.wheel.force-include]
-"alembic" = "identity_plan_kit/alembic"
-"alembic.ini" = "identity_plan_kit/alembic.ini"
 
 [tool.ruff]
 target-version = "py311"
 line-length = 100
+# Migrations are generated files: never reformatted, never edited once released.
+extend-exclude = ["src/identity_plan_kit/alembic"]
 
 [tool.ruff.lint]
 select = [
@@ -153,6 +147,7 @@ root = ["src"]
 
 [tool.ty.src]
 include = ["src"]
+exclude = ["src/identity_plan_kit/alembic"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

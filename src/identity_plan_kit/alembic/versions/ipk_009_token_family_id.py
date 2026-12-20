@@ -1,7 +1,7 @@
 """Add family_id to refresh_tokens.
 
-Revision ID: 009_token_family_id
-Revises: 008_token_revoked_reason
+Revision ID: ipk_009_token_family_id
+Revises: ipk_008_token_revoked_reason
 Create Date: 2026-12-10 00:00:00.000000
 
 Links every token rotated from one sign-in, so reuse of a rotated token
@@ -18,8 +18,8 @@ from sqlalchemy.dialects import postgresql
 from alembic import op
 
 # revision identifiers, used by Alembic.
-revision: str = "009_token_family_id"
-down_revision: str | None = "008_token_revoked_reason"
+revision: str = "ipk_009_token_family_id"
+down_revision: str | None = "ipk_008_token_revoked_reason"
 branch_labels: str | list[str] | None = None
 depends_on: str | list[str] | None = None
 

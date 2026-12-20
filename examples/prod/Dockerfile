@@ -52,8 +52,6 @@ COPY --from=builder /app/.venv /app/.venv
 
 # Copy application code
 COPY src/ ./src/
-COPY alembic/ ./alembic/
-COPY alembic.ini ./
 COPY examples/prod/production_setup.py ./app.py
 
 # Set environment variables

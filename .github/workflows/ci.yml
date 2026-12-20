@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: Lint, format, types
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+      - run: uv sync --frozen --all-extras
+      - run: make check
+
+  tests:
+    name: Tests (Postgres via testcontainers, migrations included)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+      - run: uv sync --frozen --all-extras
+      # tests/integration/test_migrations.py: every migration applied to an empty
+      # database must match the models (alembic check), downgrade to base and back,
+      # and `ipk db` must adopt a pre-1.11 database.
+      - run: uv run pytest tests -q
+
+  wheel:
+    name: Wheel ships the migrations
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+      - run: uv build --wheel
+      - name: Migrations and alembic.ini are inside the package
+        run: |
+          unzip -l dist/*.whl | grep -q 'identity_plan_kit/alembic.ini'
+          unzip -l dist/*.whl | grep -q 'identity_plan_kit/alembic/versions/ipk_001_initial.py'
+          unzip -l dist/*.whl | grep -q 'identity_plan_kit/alembic/env.py'

@@ -458,39 +458,33 @@ async def get_user_by_email_direct(email: str) -> UserModel | None:
 # =============================================================================
 
 """
-Integrate IPK with your EXISTING alembic/env.py (don't replace it).
+Run IPK's migrations with your own Alembic setup: IPK's are one more version location.
 
-Add these 2 changes to your existing env.py:
+```ini
+# alembic.ini
+version_path_separator = newline
+version_locations =
+    identity_plan_kit:alembic/versions
+    %(here)s/migrations/versions
+```
 
 ```python
-# backend/migrations/env.py
+# migrations/env.py: IPK's models next to yours, so foreign keys to `users` resolve
+from identity_plan_kit.migrations import get_ipk_metadata
 
-# ... your existing imports ...
-
-# ============== ADD THESE LINES ==============
-
-# CHANGE 1: Use IPK's Base instead of your own
-from identity_plan_kit import Base
-
-# CHANGE 2: Import IPK models to register them
-from identity_plan_kit.migrations import import_all_models
-import_all_models()
-
-# Import your models (they should now inherit from identity_plan_kit.BaseModel)
-from backend.features.profiles.models import ProfileModel
-from backend.features.organizations.models import OrganizationModel
-
-# ============== UPDATE THIS LINE ==============
-target_metadata = Base.metadata  # Use IPK's Base metadata
-
-# ... rest of your env.py stays THE SAME ...
+target_metadata = [Base.metadata, get_ipk_metadata()]
 ```
 
-Then generate migration as usual:
+Your first revision depends on IPK's first one, so `users` exists before your tables:
+
 ```bash
-alembic revision --autogenerate -m "Add IPK and profile models"
-alembic upgrade head
+alembic revision --autogenerate --head base --branch-label app \
+    --version-path migrations/versions --depends-on ipk_001_initial -m "app base"
+alembic upgrade heads      # plural: IPK's branch and yours
 ```
+
+Upgrading identity-plan-kit brings its new migrations; `alembic upgrade heads` applies them.
+Full guide: identity_plan_kit.migrations (module docstring) and the README.
 """
 
 

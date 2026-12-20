@@ -161,7 +161,7 @@ services:
     build:
       context: ../..
       dockerfile: examples/prod/Dockerfile
-    command: ["alembic", "upgrade", "head"]
+    command: ["ipk", "db", "upgrade"]
     environment:
       IPK_DATABASE_URL: postgresql+asyncpg://app_user:${DB_PASSWORD}@postgres:5432/identity_plan_kit
       IPK_SECRET_KEY: ${IPK_SECRET_KEY}

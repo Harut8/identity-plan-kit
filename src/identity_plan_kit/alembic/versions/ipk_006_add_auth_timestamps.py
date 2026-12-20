@@ -1,11 +1,11 @@
 """Add created_at and updated_at to auth tables.
 
-Revision ID: 006_add_auth_timestamps
-Revises: 005_add_plan_timestamps
+Revision ID: ipk_006_add_auth_timestamps
+Revises: ipk_005_add_plan_timestamps
 Create Date: 2026-05-15 00:00:00.000000
 
 Brings ``user_providers`` and ``refresh_tokens`` under the standard BaseModel
-that mandates audit columns. The previous migration ``005_add_plan_timestamps``
+that mandates audit columns. The previous migration ``ipk_005_add_plan_timestamps``
 covered the plan-feature tables; this one closes the same gap for auth tables.
 
 - ``user_providers`` gains both ``created_at`` and ``updated_at`` (the table was
@@ -23,8 +23,8 @@ import sqlalchemy as sa
 from alembic import op
 
 # revision identifiers, used by Alembic.
-revision: str = "006_add_auth_timestamps"
-down_revision: str | None = "005_add_plan_timestamps"
+revision: str = "ipk_006_add_auth_timestamps"
+down_revision: str | None = "ipk_005_add_plan_timestamps"
 branch_labels: str | list[str] | None = None
 depends_on: str | list[str] | None = None
 

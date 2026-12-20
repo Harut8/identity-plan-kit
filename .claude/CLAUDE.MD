@@ -44,7 +44,7 @@ Modern FastAPI library for authentication, RBAC, subscription plans, and usage t
 - `make check` - All static checks (ruff lint + format check + ty); tests are `make test`
 - `make format` - Format code
 - `make dev` - Start dev server
-- `make migrate` - Database migration
+- `uv run ipk db upgrade` / `uv run ipk db revision -m '...' --autogenerate` - migrations (needs `IPK_DATABASE_URL`)
 - Use `uv` for Python package management
 
 ## JSON
@@ -59,15 +59,37 @@ Modern FastAPI library for authentication, RBAC, subscription plans, and usage t
   (`user_repo.py`, `auth_service.py`). They must reject what SQLAlchemy's JSONB (stdlib) can't
   store, and the byte limit they enforce must not change.
 
+## Migrations
+
+- They ship inside the package: `src/identity_plan_kit/alembic/` (`alembic.ini`, `env.py`,
+  `versions/`), branch label `ipk` on `ipk_001_initial`. Hosts run them with `ipk db upgrade`
+  (version table `ipk_alembic_version`) or as the version location
+  `identity_plan_kit:alembic/versions` in their own Alembic setup (ShipyKit does this).
+- New revision: change the model, then `uv run ipk db revision -m "..." --autogenerate`
+  against a database at head. It is named `ipk_NNN_<slug>` (max 32 chars). Review it.
+- A released migration is never edited, renamed or deleted: hosts' databases ran it. Fix
+  forward with a new revision.
+- Migrations only in minor or major releases, never a patch. Additive first (nullable column,
+  new table, new index); a rename or drop is expand-then-contract over two minors.
+- `tests/integration/test_migrations.py` must pass: empty database to head, `alembic check`
+  against the models, down to base and back, pre-1.11 adoption.
+- Every migration gets a **Database** line in `CHANGELOG.md`: revision IDs, locks taken,
+  whether the downgrade loses data.
+
 ## Releasing
 
 1. Feature commits green: `make check`, then `make test` with Docker running (testcontainers).
+   `CHANGELOG.md`: move `## [Unreleased]` items under `## [X.Y.Z] - <date>`; SemVer (a migration
+   means at least a minor).
 2. `make bump-minor` (or `bump-patch` / `bump-major`) commits `Bump version: X → Y` and tags `vY`.
    It does not update `uv.lock`: run `uv lock` and commit `chore: sync uv.lock to Y`.
 3. Push `main` and the tag: `git push origin main && git push origin vY`.
 4. `make publish` builds and uploads to PyPI (credentials from `.pypirc`). A version can't be
    re-uploaded, so publish only after step 1 is green. Check https://pypi.org/project/identity-plan-kit/.
-5. No GitHub Releases for this repo (tags + PyPI only). Then bump the pin in startup-kit.
+5. Create the GitHub Release with that CHANGELOG section as the notes, so watchers are told:
+   `gh release create vY --verify-tag --latest --title vY --notes-file <notes>`.
+6. Bump the pin in startup-kit (`identity-plan-kit[admin]>=Y`, `uv lock --upgrade-package
+   identity-plan-kit`). IPK's migrations reach it through the package; nothing to copy.
 
 ## Tool Usage (Token Efficiency)
 

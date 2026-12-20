@@ -63,24 +63,12 @@ def load_env_file(env_file: Path | None = None) -> None:
 
 
 def get_alembic_config() -> "Config":
-    """Get Alembic config from installed package."""
+    """Alembic config for IPK's migrations, shipped inside the package."""
     from alembic.config import Config
 
-    import identity_plan_kit
+    from identity_plan_kit.migrations import get_alembic_ini_path
 
-    # Wheel install: alembic.ini and alembic/ are shipped inside the package
-    # (see [tool.hatch.build.targets.wheel.force-include] in pyproject.toml).
-    # Editable install: they live at the repo root, three levels up from
-    # __init__.py (identity_plan_kit/ -> src/ -> repo/).
-    package_dir = Path(identity_plan_kit.__file__).parent
-    alembic_ini = package_dir / "alembic.ini"
-    alembic_dir = package_dir / "alembic"
-
-    if not alembic_ini.exists():
-        repo_root = package_dir.parent.parent
-        alembic_ini = repo_root / "alembic.ini"
-        alembic_dir = repo_root / "alembic"
-
+    alembic_ini = get_alembic_ini_path()
     if not alembic_ini.exists():
         console.print(
             "[red]Error:[/red] alembic.ini not found. "
@@ -90,7 +78,6 @@ def get_alembic_config() -> "Config":
         raise typer.Exit(1)
 
     config = Config(str(alembic_ini))
-    config.set_main_option("script_location", str(alembic_dir))
 
     # Get database URL from environment or fail
     db_url = os.environ.get("IPK_DATABASE_URL")
@@ -127,7 +114,7 @@ def db_upgrade(
         ipk db upgrade            # Upgrade to latest
         ipk db upgrade head       # Upgrade to latest
         ipk db upgrade +1         # Upgrade by 1 revision
-        ipk db upgrade 001_initial  # Upgrade to specific revision
+        ipk db upgrade ipk_001_initial  # Upgrade to specific revision
         ipk db upgrade --env-file .env.production  # Use specific env file
     """
     from alembic import command
@@ -147,6 +134,54 @@ def db_upgrade(
         raise typer.Exit(1) from None
 
 
+@db_app.command("check")
+def db_check(
+    env_file: Annotated[
+        Path | None,
+        typer.Option("--env-file", "-e", help="Path to .env file"),
+    ] = None,
+) -> None:
+    """
+    Exit 1 unless the database is at the installed package's newest revision.
+
+    Run it in a deploy step or a readiness check, after `ipk db upgrade`.
+    """
+    from alembic.runtime.migration import MigrationContext
+    from alembic.script import ScriptDirectory
+    from sqlalchemy import create_engine, pool
+
+    from identity_plan_kit.migrations import VERSION_TABLE
+
+    load_env_file(env_file)
+
+    try:
+        config = get_alembic_config()
+        heads = set(ScriptDirectory.from_config(config).get_heads())
+        engine = create_engine(
+            config.get_main_option("sqlalchemy.url", ""), poolclass=pool.NullPool
+        )
+        try:
+            with engine.connect() as connection:
+                context = MigrationContext.configure(
+                    connection, opts={"version_table": VERSION_TABLE}
+                )
+                current = set(context.get_current_heads())
+        finally:
+            engine.dispose()
+    except Exception as e:
+        console.print(f"[red]Error:[/red] {e}", style="red")
+        raise typer.Exit(1) from None
+
+    if current != heads:
+        console.print(
+            f"[red]Behind:[/red] database at {sorted(current) or 'nothing'}, "
+            f"package at {sorted(heads)}. Run: ipk db upgrade",
+            style="red",
+        )
+        raise typer.Exit(1)
+    console.print(f"[green]✓[/green] Database is up to date ({', '.join(sorted(heads))})")
+
+
 @db_app.command("downgrade")
 def db_downgrade(
     revision: str = typer.Argument("-1", help="Revision to downgrade to (default: -1)"),
@@ -164,7 +199,7 @@ def db_downgrade(
     Examples:
         ipk db downgrade -1       # Downgrade by 1 revision
         ipk db downgrade base     # Downgrade to empty database
-        ipk db downgrade 001_initial  # Downgrade to specific revision
+        ipk db downgrade ipk_001_initial  # Downgrade to specific revision
     """
     from alembic import command
 
@@ -267,7 +302,7 @@ def db_stamp(
 
     Examples:
         ipk db stamp head         # Mark as current head
-        ipk db stamp 001_initial  # Mark as specific revision
+        ipk db stamp ipk_001_initial  # Mark as specific revision
     """
     from alembic import command
 
@@ -295,23 +330,35 @@ def db_revision(
     ] = None,
 ) -> None:
     """
-    Create a new migration revision.
+    Create a new IPK migration (for IPK's maintainers; your app's migrations live in your app).
+
+    The ID is the next `ipk_NNN_<slug>`, which is also the file name.
 
     Examples:
-        ipk db revision -m "Add user table"
         ipk db revision -m "Add email column" --autogenerate
     """
+    import re
+
     from alembic import command
+    from alembic.script import ScriptDirectory
 
     load_env_file(env_file)
 
     try:
         config = get_alembic_config()
-        console.print(f"[cyan]Creating new revision:[/cyan] {message}")
+        numbers = [
+            int(rev.split("_")[1])
+            for rev in (s.revision for s in ScriptDirectory.from_config(config).walk_revisions())
+            if re.fullmatch(r"ipk_\d{3}_\w+", rev)
+        ]
+        slug = re.sub(r"[^a-z0-9]+", "_", message.lower()).strip("_")
+        rev_id = f"ipk_{max(numbers, default=0) + 1:03d}_{slug}"[:32].rstrip("_")
+        console.print(f"[cyan]Creating new revision:[/cyan] {rev_id}")
         command.revision(
             config,
             message=message,
             autogenerate=autogenerate,
+            rev_id=rev_id,
         )
         console.print("[green]✓[/green] Revision created successfully")
     except Exception as e:

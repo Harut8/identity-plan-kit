@@ -1,76 +1,48 @@
-"""Migration helpers for integrating IdentityPlanKit with host applications.
+"""Run identity-plan-kit's migrations in your app.
 
-This module provides utilities for integrating IPK's database models with
-your existing Alembic setup. You DON'T need to replace your env.py - just
-add a few lines to include IPK models.
+IPK owns its tables (users, roles, plans, ...) and ships the migrations for them inside
+the package, so upgrading the package brings any schema change with it. Pick one way:
 
-## Quick Start: Modify Your Existing env.py
+## Your app uses Alembic (recommended): one more version location
 
-Add these 2 changes to your existing alembic/env.py:
+Add IPK's migrations to your ``alembic.ini`` as their own branch (label ``ipk``). One
+``alembic upgrade heads`` then runs IPK's migrations and yours, in one version table:
 
-```python
-# CHANGE 1: Add these imports (after your existing imports)
-from identity_plan_kit import Base  # Use IPK's Base
-from identity_plan_kit.migrations import import_all_models
-import_all_models()  # Registers all IPK tables
-
-# CHANGE 2: Update target_metadata to use IPK's Base
-target_metadata = Base.metadata
-
-# The rest of your env.py stays the same!
+```ini
+version_path_separator = newline
+version_locations =
+    identity_plan_kit:alembic/versions
+    %(here)s/alembic/versions
 ```
 
-## Update Your Models
-
-Your models should inherit from IPK's BaseModel:
-
-```python
-# BEFORE
-from your_app.database import Base
-
-class Profile(Base):
-    __tablename__ = "profiles"
-
-# AFTER
-from identity_plan_kit import BaseModel
-from identity_plan_kit.auth.models.user import UserModel
-
-class Profile(BaseModel):
-    __tablename__ = "profiles"
-
-    user_id: Mapped[UUID] = mapped_column(ForeignKey("users.id"))
-    user: Mapped["UserModel"] = relationship("UserModel")
-```
-
-## Alternative: Keep Your Own Base (Advanced)
-
-If you can't switch to IPK's Base, combine metadata manually:
+In ``env.py``, include IPK's models in ``target_metadata`` so foreign keys to ``users``
+resolve and ``alembic check`` confirms the schema matches the models:
 
 ```python
-from your_app.database import Base as YourBase
 from identity_plan_kit.migrations import get_ipk_metadata
-from sqlalchemy import MetaData
 
-target_metadata = MetaData()
-
-# Copy IPK tables first
-for table in get_ipk_metadata().tables.values():
-    table.to_metadata(target_metadata)
-
-# Then copy your tables
-for table in YourBase.metadata.tables.values():
-    if table.name not in target_metadata.tables:
-        table.to_metadata(target_metadata)
+target_metadata = [YourBase.metadata, get_ipk_metadata()]
 ```
 
-## Generate Migration
+Make your first revision depend on IPK's (``depends_on = "ipk_001_initial"``), deploy with
+``alembic upgrade heads`` (plural), and create your own revisions with
+``alembic revision --autogenerate --head <your-branch>@head``.
 
-After updating env.py, generate migration as usual:
+## Your app has no Alembic: the ``ipk`` CLI
 
 ```bash
-alembic revision --autogenerate -m "Add IPK models"
-alembic upgrade head
+export IPK_DATABASE_URL=postgresql+asyncpg://user:pass@host/db
+ipk db upgrade        # before the app starts, on every deploy
+ipk db check          # exits 1 while the database is behind the installed package
 ```
+
+It records its revision in its own table, ``ipk_alembic_version``.
+
+## Don't autogenerate IPK's tables into your own migrations
+
+Copying IPK's schema into your migrations skips its seed data (roles, plans) and its
+data steps, and turns every later rename into a drop and an add. Use one of the two
+ways above.
 """
 
 from __future__ import annotations
@@ -87,16 +59,17 @@ def get_package_dir() -> Path:
     return Path(__file__).parent
 
 
-def _resolve_alembic_root() -> Path:
-    """Locate IPK's alembic root, handling both wheel and editable installs.
+#: IPK's migrations as an Alembic ``version_locations`` entry (package resource form).
+VERSION_LOCATION = "identity_plan_kit:alembic/versions"
 
-    Wheel install: alembic ships inside the package.
-    Editable install: alembic lives at the repo root (three levels up).
-    """
-    package_dir = get_package_dir()
-    if (package_dir / "alembic.ini").exists():
-        return package_dir
-    return package_dir.parent.parent
+#: The version table ``ipk db`` uses. Apps that add IPK to their own Alembic setup keep
+#: IPK's revisions in their own version table instead.
+VERSION_TABLE = "ipk_alembic_version"
+
+
+def _resolve_alembic_root() -> Path:
+    """IPK's alembic/ and alembic.ini live inside the package (wheel and editable installs)."""
+    return get_package_dir()
 
 
 def get_alembic_migrations_dir() -> Path:
@@ -244,6 +217,8 @@ from identity_plan_kit.shared.models import (
 )
 
 __all__ = [
+    "VERSION_LOCATION",
+    "VERSION_TABLE",
     # Base classes for models
     "Base",
     "BaseIntModel",

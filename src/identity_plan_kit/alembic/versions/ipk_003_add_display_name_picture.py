@@ -1,7 +1,7 @@
 """Add display_name and picture_url columns to users table.
 
-Revision ID: 003_add_display_name_picture
-Revises: 002_add_password_hash
+Revision ID: ipk_003_add_display_name_picture
+Revises: ipk_002_add_password_hash
 Create Date: 2025-01-30 00:00:00.000000
 
 This migration adds profile fields to support OAuth profile data:
@@ -19,8 +19,8 @@ import sqlalchemy as sa
 from alembic import op
 
 # revision identifiers, used by Alembic.
-revision: str = "003_add_display_name_picture"
-down_revision: str | None = "002_add_password_hash"
+revision: str = "ipk_003_add_display_name_picture"
+down_revision: str | None = "ipk_002_add_password_hash"
 branch_labels: str | list[str] | None = None
 depends_on: str | list[str] | None = None
 

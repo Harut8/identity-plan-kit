@@ -32,7 +32,7 @@ Modern FastAPI library for authentication, RBAC, subscription plans, and usage t
 | **Token Cleanup** | `kit.cleanup_expired_tokens()` + `CleanupScheduler` (you start it). Deletes tokens `token_cleanup_retention_days` after expiry; revoked tokens are kept until then so reuse is still detected |
 | **Health Checks** | Kubernetes-ready `/health/live` and `/health/ready` probes |
 | **Graceful Shutdown** | Request draining before shutdown |
-| **Database Migrations** | All tables created via `ipk db upgrade` |
+| **Database Migrations** | Shipped in the package: `ipk db upgrade`, or one more version location in your own Alembic setup |
 | **Prometheus Metrics** | Optional observability (requires `[metrics]` extra) |
 | **Audit Logging** | Security events logged automatically |
 | **Idempotent Token Refresh** | Duplicate refresh requests return same tokens (30s window) |
@@ -91,7 +91,7 @@ When a **rotated** refresh token is replayed after the concurrency grace window
 The account is not deactivated because a browser that never received a
 refresh response (closed tab, dropped network, proxy 502) replays a rotated
 token exactly like a thief would. Tokens issued before migration
-`009_token_family_id` have no family; reuse of one ends all of the user's
+`ipk_009_token_family_id` have no family; reuse of one ends all of the user's
 sessions instead.
 
 Many tabs refreshing with the same cookie at once all get the same new token
@@ -101,7 +101,7 @@ getting a 401 that would log the browser out of every tab.
 Tokens revoked on purpose — logout, "log out everywhere", or a previous theft
 response — are recorded with a `revoked_reason`. Replaying one of those (a stale
 tab, an idle device) only returns `401 Session ended` and revokes nothing
-else. Tokens revoked before migration `008_token_revoked_reason` have no
+else. Tokens revoked before migration `ipk_008_token_revoked_reason` have no
 reason and are treated the same way.
 
 ### Webhook Idempotency (NOT Auto-Handled)
@@ -310,61 +310,15 @@ IPK_ENVIRONMENT=development
 
 ### 2. Run Database Migrations
 
-The library includes a CLI tool for managing database migrations:
+IPK's tables are created by IPK's own migrations, which ship inside the package. If your
+app has no Alembic setup of its own:
 
 ```bash
-# Check current migration status
-ipk db current
-
-# Apply all migrations
-ipk db upgrade
-
-# Use a specific .env file
-ipk db upgrade --env-file .env.production
-
-# View migration history
-ipk db history
-
-# Show configuration
-ipk info
+ipk db upgrade      # before the app starts, on every deploy
 ```
 
-All CLI commands support the `--env-file` (or `-e`) option to load environment variables from a specific file. If not specified, the CLI will automatically load from `.env` if it exists in the current directory.
-
-#### CLI Commands Reference
-
-| Command | Description |
-|---------|-------------|
-| `ipk db upgrade [revision]` | Upgrade database to a later version (default: head) |
-| `ipk db downgrade [revision]` | Downgrade database to a previous version |
-| `ipk db current` | Show current database revision |
-| `ipk db history` | Show migration history |
-| `ipk db heads` | Show current available heads |
-| `ipk db stamp <revision>` | Mark database as being at a specific version (without running migrations) |
-| `ipk version` | Show IdentityPlanKit version |
-| `ipk info` | Show configuration and environment information |
-
-#### Migration Examples
-
-```bash
-# Upgrade to latest version
-ipk db upgrade
-
-# Upgrade to specific revision
-ipk db upgrade 001_initial
-
-# Upgrade by one revision
-ipk db upgrade +1
-
-# Downgrade by one revision
-ipk db downgrade -1
-
-# Downgrade to base (WARNING: deletes all data)
-ipk db downgrade base
-
-# Show SQL without executing
-ipk db upgrade --sql
-```
+If your app already uses Alembic, add IPK's migrations to it instead: see
+[Database Migrations](#database-migrations).
 
 ### 3. Create Your FastAPI Application
 
@@ -458,79 +412,125 @@ Your app will have these endpoints automatically:
 
 ## Database Migrations
 
-### For Library Users
+IPK owns its tables (users, roles, plans, quotas, ...) and ships the migrations for them
+inside the package: revisions `ipk_001_initial`, `ipk_002_...`, on an Alembic branch labelled
+`ipk`. Upgrading the package brings any new migration with it; you apply it on your next
+deploy. You never write a migration for IPK's tables yourself.
 
-When you install `identity-plan-kit`, the library includes pre-built migrations in the `alembic/` folder. You apply them using the CLI:
+Pick the way that matches your app.
 
-```bash
-# Set your database URL
-export IPK_DATABASE_URL=postgresql+asyncpg://user:pass@localhost/db
-
-# Run migrations
-ipk db upgrade
-```
-
-The initial migration (`001_initial`) creates all necessary tables:
-- Authentication tables (users, providers, refresh_tokens)
-- RBAC tables (roles, permissions, role_permissions)
-- Plans tables (plans, features, limits, user_plans, usage)
-
-### Included Migrations
-
-The library ships with:
-
-1. **001_initial**: Creates all core tables with:
-   - Default roles: `admin`, `user`
-   - Default plans: `free`, `pro`
-   - All necessary indexes and constraints
-
-### Migration Workflow
+### A. Your app has no Alembic: the `ipk` CLI
 
 ```bash
-# 1. Install the package
-pip install identity-plan-kit
-
-# 2. Set environment variables
-export IPK_DATABASE_URL=postgresql+asyncpg://user:pass@localhost/mydb
-
-# 3. Check current status
-ipk db current
-
-# 4. Apply migrations
-ipk db upgrade
-
-# 5. Verify
-ipk db history
+export IPK_DATABASE_URL=postgresql+asyncpg://user:pass@host/db
+ipk db upgrade      # before the app starts, on every deploy
+ipk db check        # exits 1 while the database is behind the installed package
 ```
+
+`ipk db` records its revision in its own table, `ipk_alembic_version`, so it never meets
+another tool's `alembic_version`.
+
+### B. Your app uses Alembic: one more version location (recommended)
+
+One `alembic upgrade heads` then runs IPK's migrations and yours, in one version table.
+
+1. In `alembic.ini`, add IPK's migrations next to yours:
+
+   ```ini
+   version_path_separator = newline
+   version_locations =
+       identity_plan_kit:alembic/versions
+       %(here)s/migrations/versions
+   ```
+
+2. In `env.py`, include IPK's models, so foreign keys to `users` resolve and `alembic check`
+   covers IPK's tables too:
+
+   ```python
+   from identity_plan_kit.migrations import get_ipk_metadata
+
+   target_metadata = [Base.metadata, get_ipk_metadata()]
+   ```
+
+3. Start your own branch after IPK's first revision, so `users` exists before your tables:
+
+   ```bash
+   alembic revision --head base --branch-label app --version-path migrations/versions \
+       --depends-on ipk_001_initial -m "app base"
+   ```
+
+4. Create your migrations on your branch, and deploy with `heads` (plural):
+
+   ```bash
+   alembic revision --autogenerate --head app@head -m "add orders"
+   alembic upgrade heads
+   ```
+
+A full `env.py` is in [`examples/integration/sample_alembic_env.py`](examples/integration/sample_alembic_env.py).
+[ShipyKit](https://shipykit.com) runs IPK this way.
+
+> **Don't autogenerate IPK's tables into your own migrations.** A copy skips IPK's seed
+> data (the `admin` and `user` roles, the `free` and `pro` plans) and its data steps, and
+> turns every later rename into a drop and an add. Use A or B.
+
+### What the migrations create
+
+| Revision | What |
+|----------|------|
+| `ipk_001_initial` | All tables; roles `admin` and `user`; plans `free` and `pro` |
+| `ipk_002` to `ipk_009` | Password hash, profile fields, user metadata, timestamps, refresh-token `revoked_reason` and `family_id` |
+| `ipk_010_align_schema` | The schema exactly as the models declare it: foreign-key `ON DELETE` rules, indexes, constraint names |
+
+[CHANGELOG.md](CHANGELOG.md) lists each release's migrations, the locks they take, and
+whether their downgrade loses data. Migrations only ship in minor and major releases, never
+in a patch.
+
+### Upgrading from 1.10 or earlier
+
+Before 1.11, revision IDs had no `ipk_` prefix (`009_token_family_id`), and `ipk db`
+recorded them in `alembic_version`. The next `ipk db upgrade` moves the row to
+`ipk_alembic_version` and renames it, then applies the new migrations. It does nothing to
+an `alembic_version` that also holds your app's revisions.
+
+If you autogenerated IPK's tables into your own migrations (the old advice), your database
+already has them, built from the models. Switch to B: add IPK's version location, record
+IPK's migrations as applied once, and check:
+
+```bash
+alembic stamp ipk@head      # IPK's tables exist already; record IPK's newest revision
+alembic check               # confirms the schema matches every model, IPK's included
+```
+
+If `alembic check` reports differences in IPK's tables, your copy was made from an older
+IPK: generate a migration for them on your own branch
+(`alembic revision --autogenerate --head app@head -m "match ipk"`), review it, apply it.
+Keep your old migrations that created IPK's tables: they have run and must stay.
+
+### CLI reference
+
+All commands take `--env-file` (`-e`); without it the CLI loads `.env` from the current
+directory if there is one.
+
+| Command | Description |
+|---------|-------------|
+| `ipk db upgrade [revision]` | Apply migrations (default: `head`). `--sql` prints the SQL instead |
+| `ipk db check` | Exit 1 unless the database is at the installed package's newest revision |
+| `ipk db downgrade <revision>` | Roll back (`-1`, a revision, or `base`, which deletes all IPK data) |
+| `ipk db current` | Show the database's revision |
+| `ipk db history` | List IPK's migrations |
+| `ipk db heads` | Show the newest revision in the package |
+| `ipk db stamp <revision>` | Record a revision without running migrations |
+| `ipk version` | Show the installed version |
+| `ipk info` | Show configuration and environment |
 
 ### Troubleshooting
 
-**"IPK_DATABASE_URL environment variable not set"**
-```bash
-export IPK_DATABASE_URL=postgresql+asyncpg://user:pass@localhost/db
-```
-
-**"alembic.ini not found"**
-
-Make sure the package is properly installed:
-```bash
-pip install --force-reinstall identity-plan-kit
-```
-
-**"Database connection failed"**
-
-Check your database is running and credentials are correct:
-```bash
-# Test connection
-psql postgresql://user:pass@localhost/db -c "SELECT 1"
-```
-
-**Migration already applied**
-
-If you've manually created tables, you can mark the database as migrated:
-```bash
-ipk db stamp head
-```
+| Symptom | Fix |
+|---------|-----|
+| `IPK_DATABASE_URL environment variable not set` | `export IPK_DATABASE_URL=postgresql+asyncpg://user:pass@host/db`, or pass `--env-file` |
+| `relation "users" already exists` | The tables exist but `ipk db` has no record of them: they came from your own migrations. See [Upgrading from 1.10 or earlier](#upgrading-from-110-or-earlier) |
+| `Multiple head revisions are present` (way B) | Run `alembic upgrade heads`, plural |
+| `ipk_010_align_schema` fails on `uq_plan_feature_limit` | Two `plan_limits` rows share a plan and feature. Delete the duplicate, then upgrade again |
 
 ## Advanced Usage
 

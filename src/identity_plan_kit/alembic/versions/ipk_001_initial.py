@@ -1,6 +1,6 @@
 """Initial schema for IdentityPlanKit.
 
-Revision ID: 001_initial
+Revision ID: ipk_001_initial
 Revises:
 Create Date: 2025-01-24 00:00:00.000000
 
@@ -22,9 +22,9 @@ from sqlalchemy.dialects import postgresql
 from uuid_utils import uuid7
 
 # revision identifiers, used by Alembic.
-revision: str = "001_initial"
+revision: str = "ipk_001_initial"
 down_revision: Union[str, None] = None
-branch_labels: Union[str, Sequence[str], None] = None
+branch_labels: Union[str, Sequence[str], None] = ("ipk",)
 depends_on: Union[str, Sequence[str], None] = None
 
 

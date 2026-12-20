@@ -1,6 +1,6 @@
 {
   "include": ["src"],
-  "exclude": ["**/__pycache__", ".venv", "alembic", "dist", "tests"],
+  "exclude": ["**/__pycache__", ".venv", "src/identity_plan_kit/alembic", "dist", "tests"],
   "venvPath": ".",
   "venv": ".venv",
   "pythonVersion": "3.11",

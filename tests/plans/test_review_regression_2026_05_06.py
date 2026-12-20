@@ -482,14 +482,10 @@ class TestPlanTimestampMigrationExists:
 
     def test_migration_file_lists_all_six_plan_tables(self) -> None:
         from importlib import util  # noqa: PLC0415
-        from pathlib import Path  # noqa: PLC0415
 
-        migration_path = (
-            Path(__file__).parents[2]
-            / "alembic"
-            / "versions"
-            / "20260506_000000_add_plan_timestamps.py"
-        )
+        from identity_plan_kit.migrations import get_alembic_migrations_dir  # noqa: PLC0415
+
+        migration_path = get_alembic_migrations_dir() / "ipk_005_add_plan_timestamps.py"
         assert migration_path.exists(), f"missing migration: {migration_path}"
 
         spec = util.spec_from_file_location("plan_timestamps_mig", migration_path)
@@ -506,4 +502,4 @@ class TestPlanTimestampMigrationExists:
             "feature_usage",
         }
         assert set(mod._TABLES) == expected
-        assert mod.down_revision == "004_add_user_metadata"
+        assert mod.down_revision == "ipk_004_add_user_metadata"

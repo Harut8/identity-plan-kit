@@ -1,7 +1,7 @@
 """Add metadata JSONB column to users table.
 
-Revision ID: 004_add_user_metadata
-Revises: 003_add_display_name_picture
+Revision ID: ipk_004_add_user_metadata
+Revises: ipk_003_add_display_name_picture
 Create Date: 2025-02-14 00:00:00.000000
 
 This migration adds a flexible JSONB metadata column to users for
@@ -15,8 +15,8 @@ from sqlalchemy.dialects.postgresql import JSONB
 from alembic import op
 
 # revision identifiers, used by Alembic.
-revision: str = "004_add_user_metadata"
-down_revision: str | None = "003_add_display_name_picture"
+revision: str = "ipk_004_add_user_metadata"
+down_revision: str | None = "ipk_003_add_display_name_picture"
 branch_labels: str | list[str] | None = None
 depends_on: str | list[str] | None = None
 

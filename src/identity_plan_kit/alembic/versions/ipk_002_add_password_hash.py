@@ -1,7 +1,7 @@
 """Add password_hash column to users table.
 
-Revision ID: 002_add_password_hash
-Revises: 001_initial
+Revision ID: ipk_002_add_password_hash
+Revises: ipk_001_initial
 Create Date: 2025-01-27 00:00:00.000000
 
 This migration adds password_hash column to support password-based
@@ -19,8 +19,8 @@ import sqlalchemy as sa
 from alembic import op
 
 # revision identifiers, used by Alembic.
-revision: str = "002_add_password_hash"
-down_revision: str | None = "001_initial"
+revision: str = "ipk_002_add_password_hash"
+down_revision: str | None = "ipk_001_initial"
 branch_labels: str | list[str] | None = None
 depends_on: str | list[str] | None = None
 

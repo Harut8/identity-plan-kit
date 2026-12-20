@@ -1,7 +1,7 @@
 """Add created_at and updated_at to plan-feature tables.
 
-Revision ID: 005_add_plan_timestamps
-Revises: 004_add_user_metadata
+Revision ID: ipk_005_add_plan_timestamps
+Revises: ipk_004_add_user_metadata
 Create Date: 2026-05-06 00:00:00.000000
 
 Brings plan-feature tables (plans, features, plan_limits, plan_permissions,
@@ -15,8 +15,8 @@ import sqlalchemy as sa
 from alembic import op
 
 # revision identifiers, used by Alembic.
-revision: str = "005_add_plan_timestamps"
-down_revision: str | None = "004_add_user_metadata"
+revision: str = "ipk_005_add_plan_timestamps"
+down_revision: str | None = "ipk_004_add_user_metadata"
 branch_labels: str | list[str] | None = None
 depends_on: str | list[str] | None = None
 
