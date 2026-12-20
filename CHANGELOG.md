@@ -7,6 +7,8 @@ data. Lines marked **Action** need something from you.
 
 ## [Unreleased]
 
+## [1.11.1] - 2026-12-20
+
 - README, "Your own tables and changes next to IPK's": tables that point at users, extra
   fields per user, extra indexes and columns on IPK's tables, which table names are taken,
   and `--depends-on` for a migration that needs a later IPK revision.
