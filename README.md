@@ -483,7 +483,33 @@ A full `env.py` is in [`examples/integration/sample_alembic_env.py`](examples/in
 
 [CHANGELOG.md](CHANGELOG.md) lists each release's migrations, the locks they take, and
 whether their downgrade loses data. Migrations only ship in minor and major releases, never
-in a patch.
+in a patch. A new IPK feature (another sign-in provider, a new quota type) arrives the same
+way: upgrade the package, apply its migrations on the next deploy.
+
+### Your own tables and changes next to IPK's (way B)
+
+IPK's tables stay IPK's: its code and its later migrations expect exactly what its models
+declare. Everything you add goes in your own migrations, on your branch.
+
+| You want | Do this |
+|----------|---------|
+| Your own tables that point at users | A foreign key to `users.id` (`ondelete="CASCADE"` if rows go with the user). Import IPK's models to query or join them: `from identity_plan_kit.auth.models.user import UserModel` |
+| A few loose fields per user (country, theme) | `users.metadata` (JSONB, `user_metadata` on the model). No migration. The user can change it through `PATCH /auth/profile`, so never keep anything there they must not edit |
+| Typed fields per user you query or validate (company, onboarding step) | Your own 1:1 table: `user_id` with a foreign key to `users.id`, `unique=True`, `ondelete="CASCADE"` |
+| An extra index on an IPK table | Declare it in your models module: `Index("app_ix_users_created_at", UserModel.__table__.c.created_at)`. Autogenerate puts it in your migration |
+| An extra column on an IPK table | `UserModel.__table__.append_column(Column("app_referral_code", String(32), nullable=True))` in your models module. Nullable or with a server default: IPK's inserts don't set it, and IPK's ORM never loads it (read it with `select(UserModel.__table__.c.app_referral_code)`). Prefer a 1:1 table |
+| To remove, rename or retype an IPK table, column or index | Not supported. A feature you don't use (plans, quotas) can stay empty |
+
+- **Prefix what you add to IPK's tables** (`app_ix_...`, `app_...`): IPK never uses that
+  prefix, so a later IPK migration can't collide with it.
+- **IPK's table names are taken:** `users`, `user_providers`, `refresh_tokens`, `roles`,
+  `permissions`, `role_permissions`, `plans`, `features`, `plan_limits`, `plan_permissions`,
+  `user_plans`, `feature_usage`. Name yours differently (`project_features`, not `features`).
+- **A fresh database may run the branches in any order.** A migration of yours that uses
+  something a later IPK migration added (an index on `refresh_tokens.family_id`, added in
+  `ipk_009`) must say so, or a new database runs it too early: add
+  `--depends-on <IPK's newest revision>` (`alembic heads` shows it) to
+  `alembic revision --autogenerate --head app@head`.
 
 ### Upgrading from 1.10 or earlier
 

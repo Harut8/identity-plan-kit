@@ -161,8 +161,10 @@ class TestRedisStaleWritePrevention:
         await redis_cache.invalidate("test")
         await asyncio.sleep(0.01)
 
-        # Get mid timestamp (after key invalidation, before global)
+        # Get mid timestamp (after key invalidation, before global). The sleep keeps the global
+        # stamp strictly later: two back-to-back time.time() calls can return the same value.
         mid_ts = time.time()
+        await asyncio.sleep(0.01)
 
         # Global invalidation
         await redis_cache.invalidate_all()

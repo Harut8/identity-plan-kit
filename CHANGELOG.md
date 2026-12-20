@@ -7,6 +7,10 @@ data. Lines marked **Action** need something from you.
 
 ## [Unreleased]
 
+- README, "Your own tables and changes next to IPK's": tables that point at users, extra
+  fields per user, extra indexes and columns on IPK's tables, which table names are taken,
+  and `--depends-on` for a migration that needs a later IPK revision.
+
 ## [1.11.0] - 2026-12-20
 
 - Migrations live inside the package (`identity_plan_kit/alembic/`) in wheel and editable
