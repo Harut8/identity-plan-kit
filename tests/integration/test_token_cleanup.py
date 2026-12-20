@@ -28,7 +28,7 @@ from identity_plan_kit.auth.repositories.token_repo import RefreshTokenRepositor
 from identity_plan_kit.rbac.models.role import RoleModel
 
 
-pytestmark = pytest.mark.anyio
+# Runs on pytest-asyncio (asyncio_mode = "auto"), the same loop as the database fixtures.
 
 
 @pytest.fixture
