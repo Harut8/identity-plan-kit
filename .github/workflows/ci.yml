@@ -27,7 +27,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
-      - run: uv sync --frozen --all-extras
+      # Not the loadtest extra: locust brings gevent, which breaks asyncpg in the tests.
+      - run: uv sync --frozen --extra dev --extra admin --extra redis --extra metrics
       # tests/integration/test_migrations.py: every migration applied to an empty
       # database must match the models (alembic check), downgrade to base and back,
       # and `ipk db` must adopt a pre-1.11 database.
