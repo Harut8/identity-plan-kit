@@ -9,7 +9,7 @@ Tests cover:
 
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -445,7 +445,7 @@ class TestLogout:
         mock_config: IdentityPlanKitConfig,
         mock_user: User,
     ):
-        """Logout revokes single token when refresh_token provided."""
+        """Logout revokes the token's session when refresh_token provided."""
         secret = mock_config.secret_key.get_secret_value()
         refresh_token, token_hash = create_refresh_token(
             data={"sub": str(mock_user.id)},
@@ -460,13 +460,14 @@ class TestLogout:
             token_hash=token_hash,
             expires_at=datetime.now(UTC) + timedelta(days=30),
             created_at=datetime.now(UTC),
+            family_id=uuid4(),
         )
 
         mock_uow = AsyncMock()
         mock_uow.__aenter__ = AsyncMock(return_value=mock_uow)
         mock_uow.__aexit__ = AsyncMock(return_value=None)
-        mock_uow.tokens.get_by_hash = AsyncMock(return_value=stored_token)
-        mock_uow.tokens.revoke = AsyncMock()
+        mock_uow.tokens.get_by_hash_any = AsyncMock(return_value=stored_token)
+        mock_uow.tokens.revoke_family = AsyncMock(return_value=1)
 
         mock_session_factory = MagicMock()
         service = AuthService(mock_config, mock_session_factory)
@@ -474,7 +475,9 @@ class TestLogout:
         with patch.object(service, "_create_uow", return_value=mock_uow):
             await service.logout(mock_user.id, refresh_token=refresh_token)
 
-        mock_uow.tokens.revoke.assert_called_once_with(stored_token.id, TokenRevokeReason.LOGOUT)
+        mock_uow.tokens.revoke_family.assert_called_once_with(
+            stored_token.family_id, TokenRevokeReason.LOGOUT
+        )
 
     async def test_logout_all_sessions(
         self,

@@ -296,17 +296,17 @@ class TestFKClassificationStrict:
         await repo.create_user_plan(user_id=uuid4(), plan_id=uuid4())
 
     async def test_user_fk_constraint_classified_as_user_id(self) -> None:
-        """Real FK violation on user_plans_user_id_fkey -> user_id constraint."""
+        """Real FK violation on fk_user_plans_user_id_users -> user_id constraint."""
         with pytest.raises(ForeignKeyViolationError) as exc_info:
             await self._run_create(
-                'insert violates foreign key constraint "user_plans_user_id_fkey"'
+                'insert violates foreign key constraint "fk_user_plans_user_id_users"'
             )
         assert exc_info.value.constraint_name == "user_id"
 
     async def test_plan_fk_constraint_classified_as_plan_id(self) -> None:
         with pytest.raises(ForeignKeyViolationError) as exc_info:
             await self._run_create(
-                'insert violates foreign key constraint "user_plans_plan_id_fkey"'
+                'insert violates foreign key constraint "fk_user_plans_plan_id_plans"'
             )
         assert exc_info.value.constraint_name == "plan_id"
 

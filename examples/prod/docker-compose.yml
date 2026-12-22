@@ -19,7 +19,7 @@
 #   docker-compose -f examples/prod/docker-compose.yml logs -f app
 #
 #   # Run database migrations
-#   docker-compose -f examples/prod/docker-compose.yml exec app alembic upgrade head
+#   docker-compose -f examples/prod/docker-compose.yml exec app python -m identity_plan_kit.cli db upgrade
 # =============================================================================
 
 services:
@@ -58,7 +58,7 @@ services:
       redis:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/health/live"]
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/v1/health/live"]
       interval: 30s
       timeout: 10s
       retries: 3

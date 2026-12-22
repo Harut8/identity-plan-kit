@@ -28,11 +28,14 @@ from __future__ import annotations
 
 import contextlib
 import secrets
+from dataclasses import replace
 from enum import Enum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from pydantic import SecretStr
 from sqladmin.authentication import AuthenticationBackend
+from starlette.middleware import Middleware
+from starlette.middleware.sessions import SessionMiddleware
 from starlette.requests import Request
 from starlette.responses import RedirectResponse
 
@@ -46,9 +49,40 @@ from identity_plan_kit.shared.logging import get_logger
 from identity_plan_kit.shared.state_store import get_state_store
 
 if TYPE_CHECKING:
-    from sqlalchemy.ext.asyncio import async_sessionmaker
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+    from starlette.types import ASGIApp, Receive, Scope, Send
+
+    from identity_plan_kit.auth.models.user import UserModel
 
 logger = get_logger(__name__)
+
+ADMIN_SESSION_COOKIE = "ipk_admin_session"
+ADMIN_SESSION_MAX_AGE_SECONDS = 8 * 60 * 60
+
+
+class _AdminSessionMiddleware:
+    """
+    SessionMiddleware with a hardened cookie, for SQLAdmin's mounted app.
+
+    SQLAdmin's default is a Lax cookie for the whole host that is never Secure.
+    This one is Strict and limited to the admin's own path. Secure follows the
+    request's scheme, so admin over plain http (local development) still works.
+    """
+
+    def __init__(self, app: ASGIApp, **session_kwargs: Any) -> None:
+        self._app = app
+        self._session_kwargs = session_kwargs
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        session_app = SessionMiddleware(
+            self._app,
+            session_cookie=ADMIN_SESSION_COOKIE,
+            same_site="strict",
+            path=scope.get("root_path") or "/",
+            https_only=scope.get("scheme") in ("https", "wss"),
+            **self._session_kwargs,
+        )
+        await session_app(scope, receive, send)
 
 
 class AdminRole(str, Enum):
@@ -85,6 +119,7 @@ class AdminAuthBackend(AuthenticationBackend):
         admin_password: SecretStr | str | None = None,
         session_factory: async_sessionmaker | None = None,
         lockout_config: LockoutConfig | None = None,
+        session_max_age_seconds: int = ADMIN_SESSION_MAX_AGE_SECONDS,
     ) -> None:
         """
         Initialize the admin authentication backend.
@@ -97,8 +132,17 @@ class AdminAuthBackend(AuthenticationBackend):
                 ``SecretStr`` so it does not appear in ``repr()`` or debug logs.
             session_factory: SQLAlchemy async session factory for DB admin lookup
             lockout_config: Optional lockout config (uses defaults otherwise)
+            session_max_age_seconds: How long an admin stays logged in
+
+        The backend brings its own session middleware. If your app already runs
+        one for the admin path, set ``backend.middlewares = []``.
         """
         super().__init__(secret_key)
+        self.middlewares = [
+            Middleware(
+                _AdminSessionMiddleware, secret_key=secret_key, max_age=session_max_age_seconds
+            )
+        ]
         self._admin_email = admin_email
         if admin_password is None:
             self._admin_password: SecretStr | None = None
@@ -107,7 +151,12 @@ class AdminAuthBackend(AuthenticationBackend):
         else:
             self._admin_password = SecretStr(admin_password)
         self._session_factory = session_factory
-        self._lockout_config = lockout_config or LockoutConfig()
+        # Own key prefix: failed admin logins must not lock the same email out
+        # of Google sign-in, nor the other way round.
+        config = lockout_config or LockoutConfig()
+        self._lockout_config = replace(
+            config, key_prefix=f"admin_{config.key_prefix}", fail_closed=True
+        )
         self._lockout_manager: LockoutManager | None = None
 
     def _get_lockout_manager(self) -> LockoutManager:
@@ -149,6 +198,11 @@ class AdminAuthBackend(AuthenticationBackend):
                 "admin_login_locked",
                 email=mask_email(email_str),
             )
+            return False
+        except Exception:
+            # Can't tell whether the account is locked: deny, or a store outage
+            # would allow unlimited password guesses.
+            logger.exception("admin_login_lockout_unavailable")
             return False
 
         # Check superadmin credentials first (from env vars)
@@ -201,11 +255,18 @@ class AdminAuthBackend(AuthenticationBackend):
         """
         Check if user is authenticated.
 
+        A database admin is checked against the database on every request, so
+        deactivating them or removing the admin role ends their session.
+
         Returns:
             True if authenticated, RedirectResponse to login page otherwise
         """
         if request.session.get("admin_authenticated"):
-            return True
+            email = str(request.session.get("admin_email", ""))
+            if self.is_superadmin(request) or await self._is_current_db_admin(email):
+                return True
+            logger.warning("admin_session_revoked", email=mask_email(email))
+            request.session.clear()
         return RedirectResponse(request.url_for("admin:login"), status_code=302)
 
     async def _authenticate_superadmin(self, email: str, password: str) -> bool:
@@ -229,6 +290,34 @@ class AdminAuthBackend(AuthenticationBackend):
 
         return email_match and password_match
 
+    async def _is_current_db_admin(self, email: str) -> bool:
+        """Whether the email still belongs to an active database user with the admin role."""
+        if not self._session_factory:
+            return False
+        async with self._session_factory() as session:
+            return await self._find_db_admin(session, email) is not None
+
+    @staticmethod
+    async def _find_db_admin(session: AsyncSession, email: str) -> UserModel | None:
+        """Active user with the admin role, by email in any casing."""
+        # Import here to avoid circular imports
+        from sqlalchemy import func, select
+
+        from identity_plan_kit.auth.models.user import UserModel
+        from identity_plan_kit.rbac.models.role import RoleModel
+
+        stmt = (
+            select(UserModel)
+            .join(RoleModel, UserModel.role_id == RoleModel.id)
+            .where(
+                func.lower(UserModel.email) == email.lower(),
+                RoleModel.code == "admin",
+                UserModel.is_active.is_(True),
+            )
+        )
+        result = await session.execute(stmt)
+        return result.scalar_one_or_none()
+
     async def _authenticate_db_admin(self, email: str, password: str) -> bool:
         """
         Authenticate against database admin users.
@@ -247,27 +336,11 @@ class AdminAuthBackend(AuthenticationBackend):
 
         try:
             # Import here to avoid circular imports
-            from sqlalchemy import func, select
-
-            from identity_plan_kit.auth.models.user import UserModel
             from identity_plan_kit.auth.services.auth_service import _timing_padding_hash
-            from identity_plan_kit.rbac.models.role import RoleModel
             from identity_plan_kit.shared.security import verify_password
 
             async with self._session_factory() as session:
-                # Query user with admin role. Use case-insensitive email match
-                # so logins work regardless of the casing the user registered with.
-                stmt = (
-                    select(UserModel)
-                    .join(RoleModel, UserModel.role_id == RoleModel.id)
-                    .where(
-                        func.lower(UserModel.email) == email.lower(),
-                        RoleModel.code == "admin",
-                        UserModel.is_active.is_(True),
-                    )
-                )
-                result = await session.execute(stmt)
-                user = result.scalar_one_or_none()
+                user = await self._find_db_admin(session, email)
 
                 if not user:
                     # Pad with bcrypt against a dummy hash to keep timing

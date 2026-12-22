@@ -15,8 +15,9 @@ from tenacity import (
     wait_exponential,
 )
 
-from identity_plan_kit.auth.domain.exceptions import OAuthError
+from identity_plan_kit.auth.domain.exceptions import OAuthError, OAuthUnavailableError
 from identity_plan_kit.config import IdentityPlanKitConfig
+from identity_plan_kit.shared.audit import mask_email
 from identity_plan_kit.shared.circuit_breaker import CircuitBreaker, CircuitBreakerError
 from identity_plan_kit.shared.constants import (
     DEFAULT_RETRY_ATTEMPTS,
@@ -51,6 +52,10 @@ RETRYABLE_EXCEPTIONS = (
     OSError,
     ConnectionError,
 )
+
+# Google can't be reached or answered 5xx (a 4xx is an OAuthError by then). The
+# circuit breaker counts these; callers get them as OAuthUnavailableError.
+UNAVAILABLE_EXCEPTIONS = (httpx2.TransportError, httpx2.HTTPStatusError, OSError)
 
 MAX_RETRY_ATTEMPTS = DEFAULT_RETRY_ATTEMPTS
 
@@ -225,7 +230,7 @@ class GoogleOAuthService:
                 provider="google",
                 retry_after=e.retry_after,
             )
-            raise OAuthError(
+            raise OAuthUnavailableError(
                 message="Google OAuth service temporarily unavailable",
                 provider="google",
             ) from e
@@ -234,8 +239,13 @@ class GoogleOAuthService:
                 "oauth_semaphore_timeout",
                 provider="google",
             )
-            raise OAuthError(
+            raise OAuthUnavailableError(
                 message="Google OAuth service is overloaded, please try again later",
+                provider="google",
+            ) from e
+        except UNAVAILABLE_EXCEPTIONS as e:
+            raise OAuthUnavailableError(
+                message="Google OAuth service temporarily unavailable",
                 provider="google",
             ) from e
 
@@ -277,10 +287,11 @@ class GoogleOAuthService:
                         )
                         logger.debug("oauth_code_exchanged", provider="google")
                         return dict(token)
-                    except httpx2.TimeoutException:
+                    except (httpx2.TransportError, OSError) as e:
                         logger.warning(
-                            "oauth_code_exchange_timeout",
+                            "oauth_code_exchange_network_error",
                             provider="google",
+                            error_type=type(e).__name__,
                         )
                         raise
                     except httpx2.HTTPStatusError as e:
@@ -341,7 +352,7 @@ class GoogleOAuthService:
                 provider="google",
                 retry_after=e.retry_after,
             )
-            raise OAuthError(
+            raise OAuthUnavailableError(
                 message="Google OAuth service temporarily unavailable",
                 provider="google",
             ) from e
@@ -350,8 +361,13 @@ class GoogleOAuthService:
                 "oauth_semaphore_timeout",
                 provider="google",
             )
-            raise OAuthError(
+            raise OAuthUnavailableError(
                 message="Google OAuth service is overloaded, please try again later",
+                provider="google",
+            ) from e
+        except UNAVAILABLE_EXCEPTIONS as e:
+            raise OAuthUnavailableError(
+                message="Google OAuth service temporarily unavailable",
                 provider="google",
             ) from e
 
@@ -384,7 +400,7 @@ class GoogleOAuthService:
                         logger.debug(
                             "oauth_user_info_fetched",
                             provider="google",
-                            email=data.get("email"),
+                            email=mask_email(data.get("email")),
                         )
 
                         return GoogleUserInfo(
@@ -396,10 +412,11 @@ class GoogleOAuthService:
                             family_name=data.get("family_name"),
                             picture=data.get("picture"),
                         )
-                    except httpx2.TimeoutException:
+                    except (httpx2.TransportError, OSError) as e:
                         logger.warning(
-                            "oauth_user_info_timeout",
+                            "oauth_user_info_network_error",
                             provider="google",
+                            error_type=type(e).__name__,
                         )
                         # Re-raise for retry
                         raise

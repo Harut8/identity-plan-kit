@@ -4,7 +4,7 @@ import hashlib
 import re
 import secrets
 from typing import Annotated
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 from uuid import UUID
 
 from fastapi import APIRouter, Cookie, Depends, HTTPException, Query, Request, Response, status
@@ -35,6 +35,10 @@ logger = get_logger(__name__)
 # values reach several hundred characters. We enforce a wide but bounded charset
 # and reject control characters / null bytes.
 OAUTH_CODE_PATTERN = re.compile(r"^[a-zA-Z0-9_\-./=+%]{10,512}$")
+
+# Ties a sign-in to the browser that started it: /google/start sets it, the
+# callback requires it. Another browser can't complete the flow (login CSRF).
+OAUTH_BROWSER_COOKIE = "oauth_browser"
 
 # Standard OAuth 2.0 error codes (RFC 6749 §4.1.2.1) plus widely-used providers.
 # Anything outside this set is normalized to "unknown_error" before being shown.
@@ -75,7 +79,7 @@ def create_auth_router(config: IdentityPlanKitConfig) -> APIRouter:
         "/google/login",
         response_model=ResponseModel[AuthURLResponse],
         summary="Get Google OAuth URL",
-        description="Get URL to redirect user for Google authentication",
+        description="Get the URL to navigate the browser to for Google authentication",
     )
     @rate_limiter.limit(config.rate_limit_login, methods=["GET"])
     async def google_login(
@@ -85,44 +89,66 @@ def create_auth_router(config: IdentityPlanKitConfig) -> APIRouter:
             Query(description="URL to redirect to after successful authentication"),
         ] = None,
     ) -> ResponseModel[AuthURLResponse]:
-        """Get Google OAuth authorization URL."""
-        # Validate redirect URL if provided (prevent open redirect)
-        validated_redirect_url = None
-        if redirect_url:
-            validated_redirect_url = _validate_redirect_url(redirect_url, config)
-            if validated_redirect_url is None:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Invalid redirect URL",
+        """Get the URL that starts Google sign-in."""
+        validated_redirect_url = _require_valid_redirect_url(redirect_url, config)
+
+        if config.oauth_bind_state_to_browser:
+            # This response is read by fetch, often cross-origin, where a cookie
+            # may be dropped. Hand out a link to our own /google/start instead:
+            # the browser navigates to it, so the cookie it sets is first-party.
+            # The real state is created there and never returned here; a state
+            # known to the caller could be planted in someone else's browser.
+            return ResponseModel.ok(
+                data=AuthURLResponse(
+                    url=_google_start_url(request, validated_redirect_url, config),
+                    state=secrets.token_urlsafe(32),
                 )
+            )
 
-        kit = request.app.state.identity_plan_kit
-        oauth = kit.auth_service.google_oauth
+        url, state = await _create_google_authorization(request, validated_redirect_url, config)
+        return ResponseModel.ok(data=AuthURLResponse(url=url, state=state))
 
-        url, state = oauth.get_authorization_url()
+    @router.get(
+        "/google/start",
+        status_code=status.HTTP_302_FOUND,
+        response_class=RedirectResponse,
+        summary="Start Google sign-in",
+        description="Navigate the browser here (not fetch): sets a short-lived cookie "
+        "and redirects to Google",
+    )
+    @rate_limiter.limit(config.rate_limit_login, methods=["GET"])
+    async def google_start(
+        request: Request,
+        redirect_url: Annotated[
+            str | None,
+            Query(description="URL to redirect to after successful authentication"),
+        ] = None,
+        browser_token: Annotated[
+            str | None,
+            Cookie(alias=OAUTH_BROWSER_COOKIE, include_in_schema=False),
+        ] = None,
+    ) -> RedirectResponse:
+        """Bind the sign-in to this browser and redirect to Google."""
+        validated_redirect_url = _require_valid_redirect_url(redirect_url, config)
 
-        # SECURITY FIX: Store state with additional entropy for defense-in-depth
-        # Include IP, user agent hash, and nonce to prevent state reuse attacks
-        user_agent = get_user_agent(request) or ""
-        user_agent_hash = hashlib.sha256(user_agent.encode()).hexdigest()[:16]
-        nonce = secrets.token_urlsafe(8)
-
-        # Get state store lazily to ensure Redis is connected after startup()
-        state_store = get_state_store()
-        await state_store.set(
-            f"oauth_state:{state}",
-            {
-                "ip": get_client_ip(request, trust_proxy=config.trust_proxy_headers),
-                "ua_hash": user_agent_hash,
-                "nonce": nonce,
-                "redirect_url": validated_redirect_url,
-            },
-            ttl_seconds=config.oauth_state_ttl_seconds,
+        # Reuse the browser's token so sign-ins started in two tabs both work.
+        browser_token = browser_token or secrets.token_urlsafe(32)
+        url, _state = await _create_google_authorization(
+            request, validated_redirect_url, config, browser_token=browser_token
         )
 
-        logger.debug("oauth_state_stored")
-
-        return ResponseModel.ok(data=AuthURLResponse(url=url, state=state))
+        response = RedirectResponse(url=url, status_code=status.HTTP_302_FOUND)
+        response.set_cookie(
+            key=OAUTH_BROWSER_COOKIE,
+            value=browser_token,
+            max_age=config.oauth_state_ttl_seconds,
+            httponly=True,
+            secure=config.cookie_secure,
+            # Never "strict": the callback is a navigation coming from Google.
+            samesite="none" if config.cookie_samesite == "none" else "lax",
+            path="/",
+        )
+        return response
 
     @router.get(
         "/google/callback",
@@ -137,6 +163,10 @@ def create_auth_router(config: IdentityPlanKitConfig) -> APIRouter:
         code: Annotated[str, Query(description="Authorization code")],
         state: Annotated[str | None, Query(description="State parameter")] = None,
         error: Annotated[str | None, Query(description="Error code")] = None,
+        browser_token: Annotated[
+            str | None,
+            Cookie(alias=OAUTH_BROWSER_COOKIE, include_in_schema=False),
+        ] = None,
     ) -> ResponseModel[TokenResponse] | RedirectResponse:
         """Handle Google OAuth callback."""
         if error:
@@ -185,6 +215,26 @@ def create_auth_router(config: IdentityPlanKitConfig) -> APIRouter:
                 hint="If running multiple instances, ensure Redis is configured (IPK_REDIS_URL)"
                 if backend_type == "memory"
                 else None,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid or expired state parameter",
+            )
+
+        # The browser finishing the sign-in must be the one that started it.
+        # Otherwise an attacker can send a victim their own callback URL and
+        # sign the victim in to the attacker's account.
+        browser_hash = stored_state.get("browser_hash")
+        if browser_hash is None:
+            is_same_browser = not config.oauth_bind_state_to_browser
+        else:
+            is_same_browser = browser_token is not None and secrets.compare_digest(
+                str(browser_hash), _hash_browser_token(browser_token)
+            )
+        if not is_same_browser:
+            logger.warning(
+                "oauth_callback_browser_mismatch",
+                has_cookie=browser_token is not None,
             )
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -452,6 +502,81 @@ def create_auth_router(config: IdentityPlanKitConfig) -> APIRouter:
     return router
 
 
+async def _create_google_authorization(
+    request: Request,
+    redirect_url: str | None,
+    config: IdentityPlanKitConfig,
+    browser_token: str | None = None,
+) -> tuple[str, str]:
+    """Create the Google authorization URL and store its one-time state."""
+    kit = request.app.state.identity_plan_kit
+    url, state = kit.auth_service.google_oauth.get_authorization_url()
+
+    # SECURITY FIX: Store state with additional entropy for defense-in-depth
+    # Include IP, user agent hash, and nonce to prevent state reuse attacks
+    user_agent = get_user_agent(request) or ""
+
+    # Get state store lazily to ensure Redis is connected after startup()
+    state_store = get_state_store()
+    await state_store.set(
+        f"oauth_state:{state}",
+        {
+            "ip": get_client_ip(request, trust_proxy=config.trust_proxy_headers),
+            "ua_hash": hashlib.sha256(user_agent.encode()).hexdigest()[:16],
+            "nonce": secrets.token_urlsafe(8),
+            "redirect_url": redirect_url,
+            "browser_hash": _hash_browser_token(browser_token) if browser_token else None,
+        },
+        ttl_seconds=config.oauth_state_ttl_seconds,
+    )
+
+    logger.debug("oauth_state_stored")
+    return url, state
+
+
+def _hash_browser_token(browser_token: str) -> str:
+    """Hash the browser cookie so the state store never holds its value."""
+    return hashlib.sha256(browser_token.encode()).hexdigest()
+
+
+def _google_start_url(
+    request: Request,
+    redirect_url: str | None,
+    config: IdentityPlanKitConfig,
+) -> str:
+    """
+    Build the public URL of /google/start.
+
+    It must be on the host that receives the callback, or the cookie won't come
+    back. google_redirect_uri is that host's public URL (correct behind a proxy).
+    Only an app with a callback path of its own falls back to the request's host.
+    """
+    callback_uri = config.google_redirect_uri
+    if callback_uri.endswith("/google/callback"):
+        start_url = callback_uri.removesuffix("callback") + "start"
+    else:
+        start_url = str(request.url_for("google_start"))
+    if redirect_url is None:
+        return start_url
+    return f"{start_url}?{urlencode({'redirect_url': redirect_url})}"
+
+
+def _require_valid_redirect_url(
+    redirect_url: str | None,
+    config: IdentityPlanKitConfig,
+) -> str | None:
+    """Return the redirect URL if allowed, None if not given; 400 otherwise (open redirect)."""
+    if not redirect_url:
+        return None
+    validated_redirect_url = _validate_redirect_url(redirect_url, config)
+    if validated_redirect_url is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid redirect URL",
+        )
+    return validated_redirect_url
+
+
 def _validate_redirect_url(
     redirect_url: str,
     config: IdentityPlanKitConfig,
@@ -558,16 +683,27 @@ def _clear_auth_cookies(
     response: Response,
     config: IdentityPlanKitConfig,
 ) -> None:
-    """Clear authentication cookies — must match path used in _set_auth_cookies."""
+    """
+    Clear authentication cookies; the attributes must match _set_auth_cookies.
+
+    Browsers ignore a cross-site Set-Cookie without SameSite=None and Secure, so
+    a bare delete would leave the cookies in place when cookie_samesite is "none".
+    """
     access_path = config.api_prefix or "/"
     response.delete_cookie(
         key="access_token",
         domain=config.cookie_domain,
         path=access_path,
+        secure=config.cookie_secure,
+        httponly=True,
+        samesite=config.cookie_samesite,
     )
     refresh_path = f"{config.api_prefix}{config.auth_prefix}" or "/"
     response.delete_cookie(
         key="refresh_token",
         domain=config.cookie_domain,
         path=refresh_path,
+        secure=config.cookie_secure,
+        httponly=True,
+        samesite=config.cookie_samesite,
     )

@@ -234,6 +234,12 @@ class CircuitBreaker:
                     if self._state == CircuitState.HALF_OPEN and self._half_open_calls > 0:
                         self._half_open_calls -= 1
                 raise
+            except asyncio.CancelledError:
+                # No verdict: free the probe slot. No lock, because awaiting it
+                # in a cancelled task can be cancelled again.
+                if self._state == CircuitState.HALF_OPEN and self._half_open_calls > 0:
+                    self._half_open_calls -= 1
+                raise
             except Exception as e:
                 async with self._lock:
                     self._record_failure()

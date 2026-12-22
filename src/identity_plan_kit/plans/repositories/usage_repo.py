@@ -5,7 +5,7 @@ from datetime import UTC, date, datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import func, select, update
+from sqlalchemy import case, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -22,6 +22,28 @@ logger = get_logger(__name__)
 # Default lifetime period boundaries (can be overridden via config)
 DEFAULT_LIFETIME_START_YEAR = 2000
 DEFAULT_LIFETIME_END_YEAR = 2100
+
+
+def period_range(period: PeriodType | None, on: date | None = None) -> tuple[date, date]:
+    """
+    First and last day of the period that contains ``on`` (default: today, UTC).
+
+    Uses UTC so daily/monthly period boundaries don't shift with the
+    deploy server's local timezone — every other date computation in the
+    codebase uses ``datetime.now(UTC).date()``.
+    """
+    day = on or datetime.now(UTC).date()
+
+    if period == PeriodType.DAILY:
+        return day, day
+    if period == PeriodType.MONTHLY:
+        _, last_day = monthrange(day.year, day.month)
+        return day.replace(day=1), day.replace(day=last_day)
+    # No period = lifetime (use far future date)
+    return (
+        date(DEFAULT_LIFETIME_START_YEAR, 1, 1),
+        date(DEFAULT_LIFETIME_END_YEAR, 12, 31),
+    )
 
 
 class QuotaExceededInRepoError(BaseError):
@@ -122,7 +144,7 @@ class UsageRepository(BaseRepository[FeatureUsageModel, FeatureUsage]):
         )
         stmt = stmt.on_conflict_do_update(
             constraint="uq_usage_plan_feature_period",
-            set_={"feature_usage": FeatureUsageModel.feature_usage + amount},
+            set_={"feature_usage": self._usage_after_adding(amount, end), "end_period": end},
         ).returning(FeatureUsageModel.feature_usage)
 
         result = await self._session.execute(stmt)
@@ -200,9 +222,9 @@ class UsageRepository(BaseRepository[FeatureUsageModel, FeatureUsage]):
 
         upsert_stmt = upsert_stmt.on_conflict_do_update(
             constraint="uq_usage_plan_feature_period",
-            set_={"feature_usage": FeatureUsageModel.feature_usage + amount},
+            set_={"feature_usage": self._usage_after_adding(amount, end), "end_period": end},
             # Only update if the new total is within the limit
-            where=FeatureUsageModel.feature_usage + amount <= limit,
+            where=self._usage_after_adding(amount, end) <= limit,
         ).returning(FeatureUsageModel.feature_usage)
 
         result = await self._session.execute(upsert_stmt)
@@ -224,15 +246,17 @@ class UsageRepository(BaseRepository[FeatureUsageModel, FeatureUsage]):
         feature_id: UUID,
         amount: int,
         period: PeriodType | None,
+        on: date | None = None,
     ) -> int:
         """
-        Give back usage in the current period, never going below zero.
+        Give back usage in one period, never going below zero.
 
         Args:
             user_plan_id: User plan UUID
             feature_id: Feature UUID
             amount: Amount to give back
             period: Period type
+            on: A day in the period to give back to (default: today)
 
         Returns:
             New total usage (0 when the period has no usage record)
@@ -243,7 +267,7 @@ class UsageRepository(BaseRepository[FeatureUsageModel, FeatureUsage]):
         if amount <= 0:
             raise ValidationError(message=f"amount must be a positive integer, got {amount}")
 
-        start, end = self._get_period_range(period)
+        start, end = period_range(period, on)
 
         stmt = (
             update(FeatureUsageModel)
@@ -346,32 +370,21 @@ class UsageRepository(BaseRepository[FeatureUsageModel, FeatureUsage]):
         return affected_rows(result)
 
     def _get_period_range(self, period: PeriodType | None) -> tuple[date, date]:
+        """Get start and end dates of the current period."""
+        return period_range(period)
+
+    @staticmethod
+    def _usage_after_adding(amount: int, end: date) -> Any:
         """
-        Get start and end dates for a period.
+        New counter value when the insert hits an existing row.
 
-        Uses UTC so daily/monthly period boundaries don't shift with the
-        deploy server's local timezone — every other date computation in the
-        codebase uses ``datetime.now(UTC).date()``.
-
-        Args:
-            period: Period type
-
-        Returns:
-            Tuple of (start_date, end_date)
+        The unique key has no end_period, so on the 1st of a month a daily and a
+        monthly period share a row. After an admin changes a limit's period, a
+        row that covers the other period starts over instead of being added to.
         """
-        today = datetime.now(UTC).date()
-
-        if period == PeriodType.DAILY:
-            return today, today
-        if period == PeriodType.MONTHLY:
-            start = today.replace(day=1)
-            _, last_day = monthrange(today.year, today.month)
-            end = today.replace(day=last_day)
-            return start, end
-        # No period = lifetime (use far future date)
-        return (
-            date(DEFAULT_LIFETIME_START_YEAR, 1, 1),
-            date(DEFAULT_LIFETIME_END_YEAR, 12, 31),
+        return case(
+            (FeatureUsageModel.end_period == end, FeatureUsageModel.feature_usage + amount),
+            else_=amount,
         )
 
     def _to_entity(

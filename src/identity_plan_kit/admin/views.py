@@ -10,7 +10,8 @@ Provides pre-configured admin views for all models:
 from __future__ import annotations
 
 import os
-from typing import TYPE_CHECKING, Any
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID
 
 from sqladmin import Admin, ModelView
@@ -19,16 +20,20 @@ from sqlalchemy.exc import IntegrityError
 from starlette.requests import Request
 from wtforms import validators
 
+from identity_plan_kit.auth.domain.entities import TokenRevokeReason
 from identity_plan_kit.auth.models.refresh_token import RefreshTokenModel
 from identity_plan_kit.auth.models.user import UserModel
 from identity_plan_kit.auth.models.user_provider import UserProviderModel
+from identity_plan_kit.auth.uow import AuthUnitOfWork
 from identity_plan_kit.config import Environment
+from identity_plan_kit.plans.domain.entities import find_invalid_custom_limits
 from identity_plan_kit.plans.models.feature import FeatureModel
 from identity_plan_kit.plans.models.feature_usage import FeatureUsageModel
 from identity_plan_kit.plans.models.plan import PlanModel
 from identity_plan_kit.plans.models.plan_limit import PlanLimitModel
 from identity_plan_kit.plans.models.plan_permission import PlanPermissionModel
 from identity_plan_kit.plans.models.user_plan import UserPlanModel
+from identity_plan_kit.plans.uow import PlansUnitOfWork
 from identity_plan_kit.rbac.models.permission import PermissionModel
 from identity_plan_kit.rbac.models.role import RoleModel
 from identity_plan_kit.rbac.models.role_permission import RolePermissionModel
@@ -43,7 +48,7 @@ _WRITE_ACTIONS = frozenset({Action.CREATE, Action.EDIT, Action.DELETE, Action.IM
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
-    from sqlalchemy.ext.asyncio import AsyncEngine
+    from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
 
 # =============================================================================
@@ -429,6 +434,19 @@ class UserAdmin(BaseAdminView, model=UserModel):
         UserModel.is_active: lambda m, a: "Active" if m.is_active else "Inactive",
         UserModel.is_verified: lambda m, a: "Verified" if m.is_verified else "Unverified",
     }
+
+    async def after_model_change(
+        self,
+        data: dict[str, Any],
+        model: Any,
+        is_created: bool,
+        request: Request,
+    ) -> None:
+        """End every session of a user saved as inactive, so reactivating revives none."""
+        await super().after_model_change(data, model, is_created, request)
+        if not is_created and not model.is_active:
+            async with AuthUnitOfWork(cast("async_sessionmaker", self.session_maker)) as uow:
+                await uow.tokens.revoke_all_for_user(model.id, TokenRevokeReason.DEACTIVATED)
 
     async def _invalidate_affected_caches(
         self, caches: dict[str, Any], ids: dict[str, Any]
@@ -835,7 +853,8 @@ class PlanLimitAdmin(_PlanCachesInvalidationMixin, BaseAdminView, model=PlanLimi
     form_args = {
         "plan": {"validators": [validators.DataRequired()]},
         "feature": {"validators": [validators.DataRequired()]},
-        "feature_limit": {"validators": [validators.DataRequired()]},
+        # InputRequired, not DataRequired: 0 (feature off) is a valid limit
+        "feature_limit": {"validators": [validators.InputRequired()]},
         "period": {"filters": [lambda value: value or None]},
     }
 
@@ -923,7 +942,9 @@ class UserPlanAdmin(BaseAdminView, model=UserPlanModel):
     ]
 
     # Form configuration - use relationship for plan dropdown
-    # Note: user_id stays as UUID input since users are looked up by ID
+    # Note: user_id stays as UUID input since users are looked up by ID.
+    # SQLAdmin leaves foreign keys out of forms unless form_include_pk is set.
+    form_include_pk = True
     form_columns = [
         UserPlanModel.user_id,
         UserPlanModel.plan,
@@ -947,6 +968,47 @@ class UserPlanAdmin(BaseAdminView, model=UserPlanModel):
         "started_at": {"validators": [validators.DataRequired()]},
         "ends_at": {"validators": [validators.DataRequired()]},
     }
+
+    async def on_model_change(
+        self, data: dict[str, Any], model: Any, is_created: bool, request: Request
+    ) -> None:
+        """Reject custom limits that quota checks can't use."""
+        await super().on_model_change(data, model, is_created, request)
+        if "custom_limits" not in data:
+            return
+        limits = data["custom_limits"]
+        if limits is None:
+            data["custom_limits"] = {}
+        elif not isinstance(limits, dict):
+            raise AdminValidationError(
+                'Custom limits must be a JSON object, for example {"api_calls": 5000}.'
+            )
+        elif invalid := find_invalid_custom_limits(limits):
+            raise AdminValidationError(
+                "Custom limits must be whole numbers, 0 or more, or -1 for unlimited. "
+                f"Check: {', '.join(invalid)}"
+            )
+
+    async def after_model_change(
+        self,
+        data: dict[str, Any],
+        model: Any,
+        is_created: bool,
+        request: Request,
+    ) -> None:
+        """
+        A new plan replaces the user's current one, like ``PlanService.assign_plan``.
+
+        Otherwise the default plan, which never ends, stays the active one and
+        the new plan is ignored.
+        """
+        if is_created and model.ends_at >= datetime.now(UTC).date():
+            async with PlansUnitOfWork(cast("async_sessionmaker", self.session_maker)) as uow:
+                await uow.plans.acquire_user_plan_assignment_lock(model.user_id)
+                await uow.plans.end_active_plans(
+                    model.user_id, before=model.started_at, exclude_id=model.id
+                )
+        await super().after_model_change(data, model, is_created, request)
 
     def _cache_invalidation_ids(self, model: Any) -> dict[str, Any]:
         """Invalidation targets the subscription owner, not the user_plan pk."""
@@ -1000,6 +1062,7 @@ class FeatureUsageAdmin(BaseAdminView, model=FeatureUsageModel):
     ]
 
     # Form configuration
+    form_include_pk = True  # Needed for user_plan_id: a foreign key without a relationship
     form_columns = [
         FeatureUsageModel.user_plan_id,
         FeatureUsageModel.feature,
@@ -1020,7 +1083,8 @@ class FeatureUsageAdmin(BaseAdminView, model=FeatureUsageModel):
     form_args = {
         "user_plan_id": {"validators": [validators.DataRequired()]},
         "feature": {"validators": [validators.DataRequired()]},
-        "feature_usage": {"validators": [validators.DataRequired()]},
+        # InputRequired, not DataRequired: 0 resets the counter
+        "feature_usage": {"validators": [validators.InputRequired()]},
         "start_period": {"validators": [validators.DataRequired()]},
         "end_period": {"validators": [validators.DataRequired()]},
     }

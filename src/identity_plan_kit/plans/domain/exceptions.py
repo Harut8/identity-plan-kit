@@ -52,7 +52,7 @@ class UserPlanNotFoundError(PlanError):
 
     code = "USER_PLAN_NOT_FOUND"
     message = "No active plan"
-    status_code = 402  # Payment Required
+    status_code = 404
 
 
 class PlanExpiredError(PlanError):
@@ -60,7 +60,7 @@ class PlanExpiredError(PlanError):
 
     code = "PLAN_EXPIRED"
     message = "Plan has expired"
-    status_code = 402  # Payment Required
+    status_code = 403
 
 
 class FeatureNotFoundError(NotFoundError):

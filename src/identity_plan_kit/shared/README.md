@@ -246,7 +246,7 @@ User is not authorized to perform plan-related operations.
 
 ## Plan/Subscription Errors
 
-### PLAN_EXPIRED (402 Payment Required)
+### PLAN_EXPIRED (403 Forbidden)
 The user's subscription plan has expired.
 
 ```json
@@ -709,7 +709,7 @@ Database circuit breaker is open due to repeated failures.
 | `PERMISSION_DENIED` | 403 | Insufficient permissions |
 | `FEATURE_NOT_AVAILABLE` | 403 | Feature not in user's plan |
 | `PLAN_AUTHORIZATION_ERROR` | 403 | Not authorized for plan operation |
-| `PLAN_EXPIRED` | 402 | Subscription has expired |
+| `PLAN_EXPIRED` | 403 | Subscription has expired |
 | `USER_PLAN_NOT_FOUND` | 403/404 | No active subscription |
 | `PLAN_NOT_FOUND` | 404 | Plan does not exist |
 | `QUOTA_EXCEEDED` | 429 | Usage quota exceeded |

@@ -28,7 +28,7 @@ from identity_plan_kit.plans.models.plan_limit import PlanLimitModel
 from identity_plan_kit.plans.models.plan_permission import PlanPermissionModel
 from identity_plan_kit.plans.models.user_plan import UserPlanModel
 from identity_plan_kit.shared.logging import get_logger
-from identity_plan_kit.shared.repository import BaseRepository
+from identity_plan_kit.shared.repository import BaseRepository, affected_rows
 from identity_plan_kit.shared.uuid7 import uuid7
 
 logger = get_logger(__name__)
@@ -482,8 +482,9 @@ class PlanRepository(BaseRepository[PlanModel, Plan]):
 
             # Classify foreign key violations strictly by FK constraint name.
             # Substring matches on "users"/"plans" misclassify any unrelated
-            # constraint whose error text happens to contain those words.
-            if "user_plans_user_id_fkey" in error_msg:
+            # constraint whose error text happens to contain those words. The
+            # names come from NAMING_CONVENTION in shared/database.py.
+            if "fk_user_plans_user_id_users" in error_msg:
                 logger.warning(
                     "user_plan_creation_fk_violation_user",
                     user_id=str(user_id),
@@ -491,7 +492,7 @@ class PlanRepository(BaseRepository[PlanModel, Plan]):
                 )
                 raise ForeignKeyViolationError("user_id", error_msg) from e
 
-            if "user_plans_plan_id_fkey" in error_msg:
+            if "fk_user_plans_plan_id_plans" in error_msg:
                 logger.warning(
                     "user_plan_creation_fk_violation_plan",
                     user_id=str(user_id),
@@ -780,6 +781,42 @@ class PlanRepository(BaseRepository[PlanModel, Plan]):
         )
 
         return True
+
+    async def end_active_plans(
+        self,
+        user_id: UUID,
+        before: date | None = None,
+        exclude_id: UUID | None = None,
+    ) -> int:
+        """
+        End the user's active plans to make room for one that starts on ``before``.
+
+        They end yesterday, or the day before ``before`` when that is in the
+        future. Never extends a plan.
+
+        Args:
+            user_id: User UUID
+            before: Start date of the plan that takes over (default: today)
+            exclude_id: UserPlan to leave alone (the new one)
+
+        Returns:
+            Number of plans ended
+        """
+        today = datetime.now(UTC).date()
+        cutoff = max(before or today, today)
+        stmt = update(UserPlanModel).where(
+            UserPlanModel.user_id == user_id,
+            UserPlanModel.started_at <= today,
+            UserPlanModel.ends_at >= cutoff,
+        )
+        if exclude_id is not None:
+            stmt = stmt.where(UserPlanModel.id != exclude_id)
+        result = await self._session.execute(stmt.values(ends_at=cutoff - timedelta(days=1)))
+        await self._session.flush()
+
+        count = affected_rows(result)
+        logger.info("user_plans_ended", user_id=str(user_id), count=count)
+        return count
 
     async def delete_user_plan(
         self,

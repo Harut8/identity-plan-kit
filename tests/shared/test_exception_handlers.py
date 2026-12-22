@@ -772,10 +772,10 @@ class TestStatusCodes:
         assert RoleNotFoundError.status_code == 404
         assert PlanNotFoundError.status_code == 404
 
-    def test_plan_expired_returns_402(self):
-        """Plan expired should return 402 Payment Required."""
-        assert PlanExpiredError.status_code == 402
-        assert UserPlanNotFoundError.status_code == 402
+    def test_plan_errors_declare_what_their_handlers_answer(self):
+        """The handlers answer 403 and 404; the classes used to say 402."""
+        assert PlanExpiredError.status_code == 403
+        assert UserPlanNotFoundError.status_code == 404
 
     def test_quota_exceeded_returns_429(self):
         """Quota exceeded should return 429 Too Many Requests."""

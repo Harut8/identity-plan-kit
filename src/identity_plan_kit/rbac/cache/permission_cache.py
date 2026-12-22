@@ -25,6 +25,7 @@ from identity_plan_kit.shared.constants import (
 )
 from identity_plan_kit.shared.exceptions import BaseError
 from identity_plan_kit.shared.logging import get_logger
+from identity_plan_kit.shared.missed_invalidations import MissedInvalidations
 
 logger = get_logger(__name__)
 
@@ -369,6 +370,8 @@ class RedisPermissionCache(AbstractPermissionCache):
         self._circuit_half_open_calls = 0
         self._circuit_lock = asyncio.Lock()
 
+        self._missed = MissedInvalidations(self._invalidate, self._invalidate_all)
+
     def get_fetch_timestamp(self) -> float:
         """Get a wall-clock timestamp for stale write prevention.
 
@@ -472,6 +475,27 @@ class RedisPermissionCache(AbstractPermissionCache):
             logger.warning(f"permission_cache_{operation}_circuit_open")
             return None
 
+        try:
+            return await self._run_with_retry(operation, func, *args, **kwargs)
+        except asyncio.CancelledError:
+            # No verdict from a cancelled half-open probe: free its slot, or the
+            # circuit stays half-open. No lock, because awaiting it in a
+            # cancelled task can be cancelled again.
+            if (
+                self._circuit_state == CacheCircuitState.HALF_OPEN
+                and self._circuit_half_open_calls > 0
+            ):
+                self._circuit_half_open_calls -= 1
+            raise
+
+    async def _run_with_retry(
+        self,
+        operation: str,
+        func: Callable[..., Awaitable[Any]],
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        """Run the operation with retries and record the outcome on the circuit."""
         last_error: Exception | None = None
 
         for attempt in range(REDIS_RETRY_ATTEMPTS):
@@ -563,6 +587,8 @@ class RedisPermissionCache(AbstractPermissionCache):
         """Get cached permissions for user."""
         if not self._enabled or not self._client:
             return None
+        if not await self._missed.catch_up():
+            return None
         # Capture the narrowed client: a closure does not preserve the
         # None-narrowing of `self._client` from the guard above.
         client = self._client
@@ -631,24 +657,8 @@ class RedisPermissionCache(AbstractPermissionCache):
 
     async def invalidate(self, user_id: UUID) -> None:
         """Invalidate cached permissions for user (records timestamp for stale-write check)."""
-        if not self._client:
-            return
-
-        # Wall clock (time.time()) — comparable across processes/hosts.
-        timestamp = time.time()
-        inv_key = self._make_invalidation_key(user_id)
-        key = self._make_key(user_id)
-        client = self._client
-
-        async def _invalidate_pipe() -> None:
-            # setex (stale-write stamp) + delete (cached value) in one
-            # round-trip. Pipeline preserves order, so the stamp lands first.
-            async with client.pipeline(transaction=False) as pipe:
-                pipe.setex(inv_key, self._ttl_seconds * 2, str(timestamp))
-                pipe.delete(key)
-                await pipe.execute()
-
-        await self._execute_with_retry("invalidate", _invalidate_pipe)
+        if self._client:
+            await self._missed.invalidate(user_id)
 
     async def invalidate_all(self) -> None:
         """
@@ -657,13 +667,39 @@ class RedisPermissionCache(AbstractPermissionCache):
         Writes the global invalidation timestamp FIRST so in-flight set() calls
         are rejected by the Lua script even if the SCAN+DEL phase fails partway.
         """
+        if self._client:
+            await self._missed.invalidate_all()
+
+    async def _invalidate(self, user_id: UUID) -> bool:
         if not self._client:
-            return
+            return False
+
+        # Wall clock (time.time()) — comparable across processes/hosts.
+        timestamp = time.time()
+        inv_key = self._make_invalidation_key(user_id)
+        key = self._make_key(user_id)
+        client = self._client
+
+        async def _invalidate_pipe() -> bool:
+            # setex (stale-write stamp) + delete (cached value) in one
+            # round-trip. Pipeline preserves order, so the stamp lands first.
+            async with client.pipeline(transaction=False) as pipe:
+                pipe.setex(inv_key, self._ttl_seconds * 2, str(timestamp))
+                pipe.delete(key)
+                await pipe.execute()
+            return True
+
+        done = await self._execute_with_retry("invalidate", _invalidate_pipe)
+        return bool(done)
+
+    async def _invalidate_all(self) -> bool:
+        if not self._client:
+            return False
 
         # Wall clock (time.time()) — comparable across processes/hosts.
         timestamp = time.time()
         global_inv_key = self._make_global_invalidation_key()
-        await self._execute_with_retry(
+        stamped = await self._execute_with_retry(
             "setex",
             self._client.setex,
             global_inv_key,
@@ -697,6 +733,7 @@ class RedisPermissionCache(AbstractPermissionCache):
         deleted = await self._execute_with_retry("invalidate_all", _invalidate_all_in_redis)
         if deleted is not None:
             logger.info("permission_cache_cleared", deleted=deleted)
+        return deleted is not None and stamped is not None
 
 
 class RedisRequiredError(BaseError):
@@ -751,6 +788,8 @@ class PermissionCache(AbstractPermissionCache):
             RedisRequiredError: If require_redis=True and Redis is not available.
         """
         self._redis_url = redis_url
+        self._require_redis = require_redis
+        self._ttl_seconds = ttl_seconds
         self._ttl_seconds = ttl_seconds
         self._key_prefix = key_prefix
 
@@ -785,9 +824,16 @@ class PermissionCache(AbstractPermissionCache):
             self._is_redis = False
 
     async def connect(self) -> None:
-        """Connect to Redis (if using Redis backend)."""
+        """Connect to Redis, or use memory if it is down and ``require_redis`` is False."""
         if self._is_redis and isinstance(self._backend, RedisPermissionCache):
-            await self._backend.connect()
+            try:
+                await self._backend.connect()
+            except ConnectionError:
+                if self._require_redis:
+                    raise
+                logger.exception("redis_unavailable_using_memory", component="permission_cache")
+                self._backend = InMemoryPermissionCache(ttl_seconds=self._ttl_seconds)
+                self._is_redis = False
 
     async def disconnect(self) -> None:
         """Disconnect from Redis (if using Redis backend)."""

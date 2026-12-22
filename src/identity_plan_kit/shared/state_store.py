@@ -121,6 +121,14 @@ class StateStore(ABC):
         """Get a value by key. Returns None if not found or expired."""
         pass
 
+    async def get_strict(self, key: str) -> JsonValue | None:
+        """
+        Like ``get``, but raises when the store can't answer.
+
+        For security checks, where "unknown" must not read as "not found".
+        """
+        return await self.get(key)
+
     @abstractmethod
     async def delete(self, key: str) -> bool:
         """Delete a key. Returns True if key existed."""
@@ -560,6 +568,27 @@ return value
             )
             raise CircuitBreakerError(name="redis_state_store", retry_after=0.0)
 
+        try:
+            return await self._run_with_retry(operation, func, *args, **kwargs)
+        except asyncio.CancelledError:
+            # No verdict from a cancelled half-open probe: free its slot, or the
+            # circuit stays half-open. No lock, because awaiting it in a
+            # cancelled task can be cancelled again.
+            if (
+                self._circuit_state == RedisCircuitState.HALF_OPEN
+                and self._circuit_half_open_calls > 0
+            ):
+                self._circuit_half_open_calls -= 1
+            raise
+
+    async def _run_with_retry(
+        self,
+        operation: str,
+        func: Callable[..., Awaitable[_R]],
+        *args: object,
+        **kwargs: object,
+    ) -> _R:
+        """Run the operation with retries and record the outcome on the circuit."""
         # Record a single failure after the retry budget is exhausted —
         # matches the pattern used by RedisAuthCache / RedisPlanCache. Recording
         # per-attempt would inflate the failure counter and trip the circuit
@@ -654,17 +683,21 @@ return value
 
     async def get(self, key: str) -> JsonValue | None:
         """Get a value by key with retry and circuit breaker."""
+        try:
+            return await self.get_strict(key)
+        except CircuitBreakerError:
+            # Circuit breaker open - return None (graceful degradation)
+            logger.warning("redis_get_circuit_open", key=key[:50])
+            return None
+
+    async def get_strict(self, key: str) -> JsonValue | None:
+        """Get a value by key; raises ``CircuitBreakerError`` while the circuit is open."""
         _validate_key(key)
         if not self._client:
             raise StateStoreNotInitializedError("Redis client not connected. Call start() first.")
 
         full_key = self._make_key(key)
-        try:
-            value = await self._execute_with_retry("get", self._client.get, full_key)
-        except CircuitBreakerError:
-            # Circuit breaker open - return None (graceful degradation)
-            logger.warning("redis_get_circuit_open", key=key[:50])
-            return None
+        value = await self._execute_with_retry("get", self._client.get, full_key)
         if value is None:
             return None
         return json_codec.loads(value)
@@ -843,7 +876,19 @@ class StateStoreManager:
         else:
             self._store = InMemoryStateStore()
 
-        await self._store.start()
+        try:
+            await self._store.start()
+        except Exception:
+            if require_redis or not isinstance(self._store, RedisStateStore):
+                raise
+            logger.exception(
+                "redis_unavailable_using_memory",
+                component="state_store",
+                message="State stays in this process until it restarts.",
+            )
+            await self._store.stop()
+            self._store = InMemoryStateStore()
+            await self._store.start()
         return self._store
 
     def _init_sync_in_memory(self) -> None:

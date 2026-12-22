@@ -15,10 +15,11 @@ from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from identity_plan_kit.auth.cache.auth_cache import AbstractAuthCache
-from identity_plan_kit.auth.domain.entities import TokenRevokeReason, User
+from identity_plan_kit.auth.domain.entities import RefreshToken, TokenRevokeReason, User
 from identity_plan_kit.auth.domain.exceptions import (
     MetadataValidationError,
     OAuthError,
+    OAuthUnavailableError,
     PasswordValidationError,
     TokenExpiredError,
     TokenInvalidError,
@@ -252,6 +253,9 @@ class AuthService:
 
         try:
             google_user = await self._google_oauth.authenticate(code)
+        except OAuthUnavailableError:
+            # Google's outage says nothing about the client: don't lock it out.
+            raise
         except Exception as e:
             logger.warning(
                 "google_oauth_authentication_failed",
@@ -408,6 +412,11 @@ class AuthService:
         if payload.get("type") != "refresh":
             raise TokenInvalidError("Invalid token type")
 
+        try:
+            token_user_id = UUID(str(payload.get("sub")))
+        except ValueError:
+            raise TokenInvalidError("Missing user ID in token") from None
+
         token_hash = hash_token(refresh_token)
         idempotency_key = f"{REFRESH_IDEMPOTENCY_PREFIX}{token_hash}"
         state_store = get_state_store()
@@ -432,6 +441,9 @@ class AuthService:
         concurrent_retry = False
 
         async with self._create_uow() as uow:
+            # User row before token row: the lock order of every session change.
+            await uow.tokens.lock_user(token_user_id)
+
             # Use get_by_hash_any so revoked tokens are observable here —
             # required for the reuse-detection branch below. Check is_revoked
             # BEFORE is_expired so a stolen-and-expired token still triggers
@@ -503,6 +515,33 @@ class AuthService:
                     concurrent_retry = True
 
                 if not concurrent_retry:
+                    # End the session the replayed token belongs to: the
+                    # thief and the real client both lose it, and the real
+                    # user signs in again. The account stays active — a lost
+                    # refresh response replays a rotated token too, so this
+                    # signal cannot justify locking anyone out. Tokens issued
+                    # before family_id existed have no family: end every
+                    # session of the user instead.
+                    if stored_token.family_id is not None:
+                        ended = await uow.tokens.revoke_family(
+                            stored_token.family_id, TokenRevokeReason.REUSE_DETECTED
+                        )
+                    else:
+                        ended = await uow.tokens.revoke_all_for_user(
+                            stored_token.user_id, TokenRevokeReason.REUSE_DETECTED
+                        )
+
+                    # Logout ends a session by revoking its live token; the older
+                    # ones keep saying "rotated". Nothing live means the session
+                    # was over already, so this is a stale client, not theft.
+                    if ended == 0:
+                        logger.info(
+                            "refresh_token_used_after_session_end",
+                            user_id=str(stored_token.user_id),
+                            revoked_reason=stored_token.revoked_reason,
+                        )
+                        raise TokenInvalidError("Session ended")
+
                     logger.critical(
                         "refresh_token_reuse_detected",
                         user_id=str(stored_token.user_id),
@@ -518,22 +557,6 @@ class AuthService:
                         original_ip=stored_token.ip_address,
                         original_user_agent=stored_token.user_agent,
                     )
-
-                    # End the session the replayed token belongs to: the
-                    # thief and the real client both lose it, and the real
-                    # user signs in again. The account stays active — a lost
-                    # refresh response replays a rotated token too, so this
-                    # signal cannot justify locking anyone out. Tokens issued
-                    # before family_id existed have no family: end every
-                    # session of the user instead.
-                    if stored_token.family_id is not None:
-                        await uow.tokens.revoke_family(
-                            stored_token.family_id, TokenRevokeReason.REUSE_DETECTED
-                        )
-                    else:
-                        await uow.tokens.revoke_all_for_user(
-                            stored_token.user_id, TokenRevokeReason.REUSE_DETECTED
-                        )
                     reuse_detected = True
                 # Fall through — UoW commits the revocation, then we raise
                 # outside the block.
@@ -687,10 +710,12 @@ class AuthService:
             await asyncio.sleep(REFRESH_CONCURRENT_POLL_SECONDS)
 
     async def get_refresh_token_owner(self, refresh_token: str) -> UUID | None:
-        """Owner of a live (signed, unexpired, unrevoked) refresh token, else None.
+        """Owner of a signed, unexpired refresh token whose session may be live, else None.
 
         Lets logout end a session whose access token already expired: the
-        refresh cookie is httponly, so the client cannot drop it itself.
+        refresh cookie is httponly, so the client cannot drop it itself. A
+        rotated token counts: a client that lost a refresh response still holds
+        it, and its session lives on in the newer token.
         """
         try:
             payload = decode_token(refresh_token, self._secret_key, self._algorithm)
@@ -700,8 +725,10 @@ class AuthService:
             return None
 
         async with self._create_uow(auto_commit=False) as uow:
-            stored = await uow.tokens.get_by_hash(hash_token(refresh_token))
+            stored = await uow.tokens.get_by_hash_any(hash_token(refresh_token))
         if stored is None or stored.is_expired:
+            return None
+        if stored.is_revoked and stored.revoked_reason != TokenRevokeReason.ROTATED:
             return None
         return stored.user_id
 
@@ -727,10 +754,9 @@ class AuthService:
                 )
             elif refresh_token:
                 token_hash = hash_token(refresh_token)
-                stored_token = await uow.tokens.get_by_hash(token_hash)
+                stored_token = await uow.tokens.get_by_hash_any(token_hash)
                 if stored_token:
-                    await uow.tokens.revoke(stored_token.id, TokenRevokeReason.LOGOUT)
-                    tokens_revoked = 1
+                    tokens_revoked = await self._end_session(uow, stored_token)
                     logger.info("user_logged_out", user_id=str(user_id))
 
                     # NOTE: no idempotency-cache delete here. Rotation keys the
@@ -754,6 +780,32 @@ class AuthService:
             tokens_revoked=tokens_revoked,
             ip_address=ip_address,
         )
+
+    async def _end_session(self, uow: AuthUnitOfWork, token: RefreshToken) -> int:
+        """Revoke every live token of the session ``token`` belongs to, for logout.
+
+        ``token`` may be rotated already (a concurrent refresh, a lost refresh
+        response); the live token is then a newer one of the same family.
+        """
+        await uow.tokens.lock_user(token.user_id)
+        if token.family_id is not None:
+            return await uow.tokens.revoke_family(token.family_id, TokenRevokeReason.LOGOUT)
+
+        # Issued before family_id existed. Rotating it roots a family at its own id.
+        revoked = await uow.tokens.revoke_family(token.id, TokenRevokeReason.LOGOUT)
+        current = await uow.tokens.get_by_hash_any(token.token_hash, for_update=True)
+        if current is not None and not current.is_revoked:
+            await uow.tokens.revoke(current.id, TokenRevokeReason.LOGOUT)
+            return revoked + 1
+        if (
+            revoked == 0
+            and current is not None
+            and current.revoked_reason == TokenRevokeReason.ROTATED
+        ):
+            # Its successor has no family either, so it can't be told apart from
+            # the user's other sessions: end them all, like reuse detection does.
+            return await uow.tokens.revoke_all_for_user(token.user_id, TokenRevokeReason.LOGOUT)
+        return revoked
 
     async def _create_and_store_tokens(
         self,

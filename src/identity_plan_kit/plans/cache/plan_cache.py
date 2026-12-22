@@ -28,6 +28,7 @@ from identity_plan_kit.shared.constants import (
     REDIS_SOCKET_TIMEOUT,
 )
 from identity_plan_kit.shared.logging import get_logger
+from identity_plan_kit.shared.missed_invalidations import MissedInvalidations
 
 logger = get_logger(__name__)
 
@@ -467,6 +468,8 @@ class RedisPlanCache(AbstractPlanCache):
         self._circuit_half_open_calls = 0
         self._circuit_lock = asyncio.Lock()
 
+        self._missed = MissedInvalidations(self._invalidate, self._invalidate_all)
+
     def get_fetch_timestamp(self) -> float:
         """Get a wall-clock timestamp for stale write prevention.
 
@@ -557,6 +560,27 @@ class RedisPlanCache(AbstractPlanCache):
             logger.debug("plan_cache_circuit_rejected", operation=operation)
             return None
 
+        try:
+            return await self._run_with_retry(operation, func, *args, **kwargs)
+        except asyncio.CancelledError:
+            # No verdict from a cancelled half-open probe: free its slot, or the
+            # circuit stays half-open. No lock, because awaiting it in a
+            # cancelled task can be cancelled again.
+            if (
+                self._circuit_state == CacheCircuitState.HALF_OPEN
+                and self._circuit_half_open_calls > 0
+            ):
+                self._circuit_half_open_calls -= 1
+            raise
+
+    async def _run_with_retry(
+        self,
+        operation: str,
+        func: Callable[..., Awaitable[Any]],
+        *args: object,
+        **kwargs: object,
+    ) -> Any:
+        """Run the operation with retries and record the outcome on the circuit."""
         last_error: Exception | None = None
         for attempt in range(REDIS_RETRY_ATTEMPTS):
             try:
@@ -651,6 +675,8 @@ class RedisPlanCache(AbstractPlanCache):
         """Get cached plan by code with retry and circuit breaker."""
         if not self._enabled or not self._client:
             return None
+        if not await self._missed.catch_up():
+            return None
 
         key = self._make_key(plan_code)
         value = await self._execute_with_retry("get", self._client.get, key)
@@ -718,6 +744,8 @@ class RedisPlanCache(AbstractPlanCache):
     async def get_all(self) -> list[Plan] | None:
         """Get cached list of all plans with retry and circuit breaker."""
         if not self._enabled or not self._client:
+            return None
+        if not await self._missed.catch_up():
             return None
 
         key = self._make_key(ALL_PLANS_KEY)
@@ -794,8 +822,17 @@ class RedisPlanCache(AbstractPlanCache):
 
     async def invalidate(self, plan_code: str) -> None:
         """Invalidate cached plan by code with timestamp storage."""
+        if self._client:
+            await self._missed.invalidate(plan_code)
+
+    async def invalidate_all(self) -> None:
+        """Invalidate all cached plans with global timestamp."""
+        if self._client:
+            await self._missed.invalidate_all()
+
+    async def _invalidate(self, plan_code: str) -> bool:
         if not self._client:
-            return
+            return False
 
         # Store invalidation timestamps (2x TTL to outlive in-flight writes).
         # Wall clock (time.time()) because fetched_at may come from another
@@ -809,7 +846,7 @@ class RedisPlanCache(AbstractPlanCache):
         all_key = self._make_key(ALL_PLANS_KEY)
         client = self._client
 
-        async def _invalidate_pipe() -> None:
+        async def _invalidate_pipe() -> bool:
             # Two stale-write stamps + delete of both cached keys in one
             # round-trip. Pipeline preserves order: stamps land before deletes.
             async with client.pipeline(transaction=False) as pipe:
@@ -817,22 +854,23 @@ class RedisPlanCache(AbstractPlanCache):
                 pipe.setex(all_inv_key, self._ttl_seconds * 2, str(timestamp))
                 pipe.delete(key, all_key)
                 await pipe.execute()
+            return True
 
-        await self._execute_with_retry("invalidate", _invalidate_pipe)
+        done = await self._execute_with_retry("invalidate", _invalidate_pipe)
+        if done:
+            logger.debug("plan_cache_invalidated", plan_code=plan_code)
+        return bool(done)
 
-        logger.debug("plan_cache_invalidated", plan_code=plan_code)
-
-    async def invalidate_all(self) -> None:
-        """Invalidate all cached plans with global timestamp."""
+    async def _invalidate_all(self) -> bool:
         if not self._client:
-            return
+            return False
 
         # Store global invalidation timestamp FIRST
         # This ensures in-flight writes are rejected even if SCAN fails mid-way.
         # Wall clock (time.time()) — comparable across processes/hosts.
         timestamp = time.time()
         global_inv_key = self._make_global_invalidation_key()
-        await self._execute_with_retry(
+        stamped = await self._execute_with_retry(
             "setex",
             self._client.setex,
             global_inv_key,
@@ -844,12 +882,14 @@ class RedisPlanCache(AbstractPlanCache):
         pattern = f"{self._key_prefix}*"
         cursor = 0
         deleted = 0
+        completed = stamped is not None
 
         while True:
             result = await self._execute_with_retry(
                 "scan", self._client.scan, cursor, match=pattern, count=100
             )
             if result is None:
+                completed = False
                 break
             cursor, keys = result
             if keys:
@@ -864,12 +904,15 @@ class RedisPlanCache(AbstractPlanCache):
                     del_result = await self._execute_with_retry(
                         "delete", self._client.delete, *plan_keys
                     )
-                    if del_result is not None:
+                    if del_result is None:
+                        completed = False
+                    else:
                         deleted += del_result
             if cursor == 0:
                 break
 
         logger.info("plan_cache_cleared", deleted=deleted)
+        return completed
 
 
 class PlanCache(AbstractPlanCache):
@@ -914,6 +957,8 @@ class PlanCache(AbstractPlanCache):
             RedisRequiredError: If require_redis=True and Redis is not available.
         """
         self._redis_url = redis_url
+        self._require_redis = require_redis
+        self._ttl_seconds = ttl_seconds
         self._ttl_seconds = ttl_seconds
         self._key_prefix = key_prefix
 
@@ -947,9 +992,16 @@ class PlanCache(AbstractPlanCache):
             self._is_redis = False
 
     async def connect(self) -> None:
-        """Connect to Redis (if using Redis backend)."""
+        """Connect to Redis, or use memory if it is down and ``require_redis`` is False."""
         if self._is_redis and isinstance(self._backend, RedisPlanCache):
-            await self._backend.connect()
+            try:
+                await self._backend.connect()
+            except ConnectionError:
+                if self._require_redis:
+                    raise
+                logger.exception("redis_unavailable_using_memory", component="plan_cache")
+                self._backend = InMemoryPlanCache(ttl_seconds=self._ttl_seconds)
+                self._is_redis = False
 
     async def disconnect(self) -> None:
         """Disconnect from Redis (if using Redis backend)."""

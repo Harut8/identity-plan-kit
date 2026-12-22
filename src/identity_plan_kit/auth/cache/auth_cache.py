@@ -29,6 +29,7 @@ from identity_plan_kit.shared.constants import (
 )
 from identity_plan_kit.shared.exceptions import BaseError
 from identity_plan_kit.shared.logging import get_logger
+from identity_plan_kit.shared.missed_invalidations import MissedInvalidations
 
 logger = get_logger(__name__)
 
@@ -402,6 +403,8 @@ class RedisAuthCache(AbstractAuthCache):
         self._circuit_half_open_calls = 0
         self._circuit_lock = asyncio.Lock()
 
+        self._missed = MissedInvalidations(self._invalidate, self._invalidate_all)
+
     def get_fetch_timestamp(self) -> float:
         """Get a wall-clock timestamp for stale write prevention.
 
@@ -505,6 +508,27 @@ class RedisAuthCache(AbstractAuthCache):
             logger.debug("auth_cache_circuit_rejected", operation=operation)
             return None
 
+        try:
+            return await self._run_with_retry(operation, func, *args, **kwargs)
+        except asyncio.CancelledError:
+            # No verdict from a cancelled half-open probe: free its slot, or the
+            # circuit stays half-open. No lock, because awaiting it in a
+            # cancelled task can be cancelled again.
+            if (
+                self._circuit_state == CacheCircuitState.HALF_OPEN
+                and self._circuit_half_open_calls > 0
+            ):
+                self._circuit_half_open_calls -= 1
+            raise
+
+    async def _run_with_retry(
+        self,
+        operation: str,
+        func: Callable[..., Awaitable[_R]],
+        *args: object,
+        **kwargs: object,
+    ) -> _R | None:
+        """Run the operation with retries and record the outcome on the circuit."""
         last_error: Exception | None = None
         for attempt in range(REDIS_RETRY_ATTEMPTS):
             try:
@@ -596,6 +620,8 @@ class RedisAuthCache(AbstractAuthCache):
         """Get cached user by ID with retry and circuit breaker."""
         if not self._enabled or not self._client:
             return None
+        if not await self._missed.catch_up():
+            return None
 
         key = self._make_key(user_id)
         value = await self._execute_with_retry("get", self._client.get, key)
@@ -665,8 +691,17 @@ class RedisAuthCache(AbstractAuthCache):
 
     async def invalidate(self, user_id: UUID) -> None:
         """Invalidate cached user by ID with retry and timestamp storage."""
+        if self._client:
+            await self._missed.invalidate(user_id)
+
+    async def invalidate_all(self) -> None:
+        """Invalidate all cached users with retry and global timestamp."""
+        if self._client:
+            await self._missed.invalidate_all()
+
+    async def _invalidate(self, user_id: UUID) -> bool:
         if not self._client:
-            return
+            return False
 
         # Store invalidation timestamp (2x TTL to outlive in-flight writes).
         # Wall clock (time.time()) — comparable across processes/hosts.
@@ -675,27 +710,29 @@ class RedisAuthCache(AbstractAuthCache):
         key = self._make_key(user_id)
         client = self._client
 
-        async def _invalidate_pipe() -> None:
+        async def _invalidate_pipe() -> bool:
             # setex (stale-write stamp) + delete (cached value) in one
             # round-trip. Pipeline preserves order, so the stamp lands first.
             async with client.pipeline(transaction=False) as pipe:
                 pipe.setex(inv_key, self._ttl_seconds * 2, str(timestamp))
                 pipe.delete(key)
                 await pipe.execute()
+            return True
 
-        await self._execute_with_retry("invalidate", _invalidate_pipe)
-        logger.debug("auth_cache_invalidated", user_id=str(user_id))
+        done = await self._execute_with_retry("invalidate", _invalidate_pipe)
+        if done:
+            logger.debug("auth_cache_invalidated", user_id=str(user_id))
+        return bool(done)
 
-    async def invalidate_all(self) -> None:
-        """Invalidate all cached users with retry and global timestamp."""
+    async def _invalidate_all(self) -> bool:
         if not self._client:
-            return
+            return False
 
         # Store global invalidation timestamp FIRST.
         # Wall clock (time.time()) — comparable across processes/hosts.
         timestamp = time.time()
         global_inv_key = self._make_global_invalidation_key()
-        await self._execute_with_retry(
+        stamped = await self._execute_with_retry(
             "setex",
             self._client.setex,
             global_inv_key,
@@ -742,6 +779,7 @@ class RedisAuthCache(AbstractAuthCache):
                 deleted=deleted,
                 reason="circuit_breaker_or_redis_error",
             )
+        return scan_completed and stamped is not None
 
 
 class RedisRequiredError(BaseError):
@@ -794,6 +832,8 @@ class AuthCache(AbstractAuthCache):
             RedisRequiredError: If require_redis=True and Redis is not available.
         """
         self._redis_url = redis_url
+        self._require_redis = require_redis
+        self._ttl_seconds = ttl_seconds
         self._ttl_seconds = ttl_seconds
         self._key_prefix = key_prefix
 
@@ -827,9 +867,16 @@ class AuthCache(AbstractAuthCache):
             self._is_redis = False
 
     async def connect(self) -> None:
-        """Connect to Redis (if using Redis backend)."""
+        """Connect to Redis, or use memory if it is down and ``require_redis`` is False."""
         if self._is_redis and isinstance(self._backend, RedisAuthCache):
-            await self._backend.connect()
+            try:
+                await self._backend.connect()
+            except ConnectionError:
+                if self._require_redis:
+                    raise
+                logger.exception("redis_unavailable_using_memory", component="auth_cache")
+                self._backend = InMemoryAuthCache(ttl_seconds=self._ttl_seconds)
+                self._is_redis = False
 
     async def disconnect(self) -> None:
         """Disconnect from Redis (if using Redis backend)."""

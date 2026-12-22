@@ -173,6 +173,9 @@ if config.is_production:
         allowed_hosts=[
             "api.yourdomain.com",
             "*.yourdomain.com",
+            "localhost",  # container health checks (Dockerfile, docker-compose.yml)
+            "app",  # prometheus.yml
+            "app_servers",  # nginx.conf health and metrics locations
         ],
     )
 

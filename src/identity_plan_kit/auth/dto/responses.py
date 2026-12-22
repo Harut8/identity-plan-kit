@@ -14,11 +14,12 @@ class AuthURLResponse(BaseResponse):
 
     url: str = Field(
         ...,
-        description="URL to redirect user for OAuth authentication",
+        description="URL to navigate the browser to (not fetch) for OAuth authentication",
     )
     state: str = Field(
         ...,
-        description="State parameter for CSRF protection",
+        description="Opaque value, safe to ignore. It is the state sent to Google only when "
+        "oauth_bind_state_to_browser is False",
     )
 
 

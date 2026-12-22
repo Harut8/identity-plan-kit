@@ -483,10 +483,10 @@ class TestInFlightDuplicates:
 
         service, mock_uow = _create_service_with_state_store(mock_config, state_store_manager)
         # A first attempt that is still running (or whose process died mid-charge).
-        lock_key = (
-            f"{plan_service_module.QUOTA_IDEMPOTENCY_PREFIX}{TEST_USER_ID}:api_calls:10:double-click"
-            f"{plan_service_module.QUOTA_IDEMPOTENCY_IN_FLIGHT_SUFFIX}"
+        cache_key = plan_service_module._quota_idempotency_cache_key(
+            TEST_USER_ID, "api_calls", 10, "double-click"
         )
+        lock_key = f"{cache_key}{plan_service_module.QUOTA_IDEMPOTENCY_IN_FLIGHT_SUFFIX}"
         await state_store_manager.store.increment(lock_key, ttl_seconds=60)
 
         with patch.object(plan_service_module, "QUOTA_IDEMPOTENCY_WAIT_SECONDS", 0.2):

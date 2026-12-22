@@ -40,6 +40,7 @@ from identity_plan_kit.shared.exceptions import (
     BaseError,
 )
 from identity_plan_kit.shared.logging import get_logger
+from identity_plan_kit.shared.rate_limiter import RateLimiterUnavailableError
 
 if TYPE_CHECKING:
     from starlette.types import ExceptionHandler
@@ -175,6 +176,15 @@ async def base_error_handler(request: Request, exc: BaseError) -> JSONResponse:
     )
 
 
+async def rate_limiter_unavailable_handler(
+    request: Request, exc: RateLimiterUnavailableError
+) -> JSONResponse:
+    """Handle rate limits that can't be checked because Redis is away."""
+    response = await base_error_handler(request, exc)
+    response.headers["Retry-After"] = str(exc.retry_after)
+    return response
+
+
 async def auth_error_handler(request: Request, exc: AuthError) -> JSONResponse:
     """Handle authentication errors."""
     logger.warning(
@@ -290,7 +300,7 @@ async def oauth_error_handler(request: Request, exc: OAuthError) -> JSONResponse
     )
     return create_error_response(
         request=request,
-        status_code=401,
+        status_code=exc.status_code,
         code=exc.code,
         message=exc.message,
         details={"provider": exc.provider} if exc.provider else None,
@@ -678,6 +688,8 @@ def register_exception_handlers(
     _add_handler(app, UserPlanNotFoundError, user_plan_not_found_handler)
     _add_handler(app, PlanNotFoundError, plan_not_found_handler)
     _add_handler(app, PlanAuthorizationError, plan_authorization_error_handler)
+
+    _add_handler(app, RateLimiterUnavailableError, rate_limiter_unavailable_handler)
 
     # Base error (catch-all for domain errors)
     _add_handler(app, BaseError, base_error_handler)

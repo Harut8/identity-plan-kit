@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 from datetime import date, timedelta
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlparse
 from uuid import UUID, uuid4
 
 import anyio
@@ -1037,8 +1038,12 @@ class TestGoogleLogin:
         assert resp.status_code == 200
         data = resp.json()["data"]
         assert "url" in data
-        assert "accounts.google.com" in data["url"]
+        assert data["url"] == "http://localhost:8000/auth/google/start"
         assert "state" in data
+
+        start = await client.get("/auth/google/start")
+        assert start.status_code == 302
+        assert start.headers["location"].startswith("https://accounts.google.com/")
 
     async def test_invalid_redirect_url_400(self, client: AsyncClient, seed_data):
         resp = await client.get(
@@ -1260,14 +1265,15 @@ class TestGoogleCallback:
     async def test_state_consumed_once(self, client: AsyncClient, seed_data):
         """Same state token should not be reusable."""
         # First get a valid state
-        login_resp = await client.get("/auth/google/login")
-        state = login_resp.json()["data"]["state"]
+        start_resp = await client.get("/auth/google/start")
+        state = parse_qs(urlparse(start_resp.headers["location"]).query)["state"][0]
 
         # First callback attempt with valid state (will fail at Google auth, but state gets consumed)
-        await client.get(
+        resp1 = await client.get(
             "/auth/google/callback",
             params={"code": "a" * 30, "state": state},
         )
+        assert "state" not in resp1.json()["error"]["message"].lower()
         # State got consumed (even if callback fails for other reasons)
 
         # Second attempt with same state should fail with invalid state

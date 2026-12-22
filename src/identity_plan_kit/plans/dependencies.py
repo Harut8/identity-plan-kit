@@ -149,11 +149,9 @@ def requires_feature(
         idempotency_key: str | None = None
 
         if consume > 0:
-            # Extract idempotency key from header for safe retries.
-            # Cap length so an attacker cannot mint giant state-store keys
-            # via the X-Idempotency-Key header.
-            raw_idempotency_key = request.headers.get("X-Idempotency-Key")
-            idempotency_key = raw_idempotency_key[:128] if raw_idempotency_key else None
+            # Extract idempotency key from header for safe retries. Any length
+            # and characters: the service hashes it into the state-store key.
+            idempotency_key = request.headers.get("X-Idempotency-Key") or None
 
             usage_info, charged = await plan_service.charge_quota(
                 user_id=user.id,
@@ -201,6 +199,7 @@ def requires_feature(
                     feature_code=feature_code,
                     amount=consume,
                     idempotency_key=idempotency_key,
+                    charge=usage_info,
                 )
             except Exception:
                 # Never hide the endpoint's own exception behind a refund failure.

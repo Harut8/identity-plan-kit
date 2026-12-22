@@ -112,6 +112,10 @@ class LockoutConfig:
     # Key prefix for state store
     key_prefix: str = "lockout:"
 
+    # Raise when the state store can't say whether the account is locked,
+    # instead of treating it as not locked
+    fail_closed: bool = False
+
 
 class LockoutManager:
     """
@@ -192,10 +196,14 @@ class LockoutManager:
 
         Raises:
             AccountLockedError: If account is currently locked
+            CircuitBreakerError: If ``fail_closed`` is set and the store is unavailable
         """
         # Check lockout status
         lockout_key = self._make_lockout_key(identifier)
-        lockout_data = await self._store.get(lockout_key)
+        if self._config.fail_closed:
+            lockout_data = await self._store.get_strict(lockout_key)
+        else:
+            lockout_data = await self._store.get(lockout_key)
 
         entry = _parse_lockout_entry(lockout_data) if lockout_data is not None else None
         if entry is not None:

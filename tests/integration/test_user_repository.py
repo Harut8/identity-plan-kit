@@ -170,7 +170,7 @@ class TestUserRepositoryConcurrency:
             email="concurrent@example.com",
             role_id=role_id,
             provider_code="google",
-            external_user_id="google_2",  # Different provider ID
+            external_user_id="google_1",
             is_verified=True,
         )
 

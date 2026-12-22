@@ -219,6 +219,7 @@ class IdentityPlanKit:
         init_rate_limiter(
             storage_uri=config.redis_url,
             trust_proxy=config.trust_proxy_headers,
+            require_redis=config.require_redis or False,
         )
 
         # Caches: constructed eagerly so the same instances can be injected

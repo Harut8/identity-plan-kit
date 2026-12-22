@@ -1,6 +1,8 @@
 """Usage-related DTOs."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import date
+from uuid import UUID
 
 
 @dataclass(frozen=True)
@@ -34,6 +36,15 @@ class UsageInfo:
     Remaining usage in the period.
     -1 indicates unlimited remaining.
     """
+
+    user_plan_id: UUID | None = field(default=None, repr=False, compare=False)
+    """The plan assignment that was charged. Set only by ``charge_quota``, for refunds."""
+
+    feature_id: UUID | None = field(default=None, repr=False, compare=False)
+    """The feature that was charged. Set only by ``charge_quota``, for refunds."""
+
+    period_start: date | None = field(default=None, repr=False, compare=False)
+    """First day of the period that was charged. Set only by ``charge_quota``, for refunds."""
 
     @property
     def is_unlimited(self) -> bool:

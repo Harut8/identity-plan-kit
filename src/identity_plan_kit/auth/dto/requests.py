@@ -1,10 +1,25 @@
 """Auth request DTOs."""
 
+import math
+import re
 from typing import Any
 
 from pydantic import Field, field_validator
 
 from identity_plan_kit.shared.schemas import BaseRequest
+
+
+def _is_storable(value: Any) -> bool:
+    """Whether PostgreSQL accepts every string and number in a JSON value."""
+    if isinstance(value, str):
+        return not re.search("[\x00\ud800-\udfff]", value)
+    if isinstance(value, float):
+        return math.isfinite(value)
+    if isinstance(value, dict):
+        return all(_is_storable(key) and _is_storable(item) for key, item in value.items())
+    if isinstance(value, list):
+        return all(_is_storable(item) for item in value)
+    return True
 
 
 class OAuthCallbackRequest(BaseRequest):
@@ -64,6 +79,14 @@ class UpdateProfileRequest(BaseRequest):
         default=None,
         description="Metadata to merge into existing metadata, or null to clear all metadata",
     )
+
+    @field_validator("display_name", "picture_url", "metadata")
+    @classmethod
+    def _reject_unstorable(cls, value: Any) -> Any:
+        """PostgreSQL can't store NUL characters, lone surrogates, NaN or Infinity."""
+        if not _is_storable(value):
+            raise ValueError("contains characters or numbers that can't be stored")
+        return value
 
     @field_validator("picture_url", mode="before")
     @classmethod

@@ -25,6 +25,15 @@ def parse_period(value: str | None) -> PeriodType | None:
     return PeriodType(value)
 
 
+def find_invalid_custom_limits(custom_limits: dict[str, Any]) -> list[str]:
+    """Features whose custom limit isn't an integer >= -1. ``True`` isn't an integer here."""
+    return [
+        feature_code
+        for feature_code, limit in custom_limits.items()
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < -1
+    ]
+
+
 @dataclass
 class Feature:
     """

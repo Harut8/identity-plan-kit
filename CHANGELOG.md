@@ -7,6 +7,118 @@ data. Lines marked **Action** need something from you.
 
 ## [Unreleased]
 
+## [1.12.0] - 2026-12-22
+
+- **Security:** Google sign-in is bound to the browser that started it. Before, an attacker
+  could send someone their own callback URL and sign them in to the attacker's account (login
+  CSRF). `GET /auth/google/login` now returns a link to the new `GET /auth/google/start`, which
+  sets a short-lived HttpOnly cookie (`oauth_browser`) and redirects to Google; the callback
+  answers `400` without that cookie. Frontends that navigate to `data.url` need no change, with
+  or without `credentials: "include"`.
+- New setting `oauth_bind_state_to_browser` (`IPK_OAUTH_BIND_STATE_TO_BROWSER`, default `true`).
+  `false` restores the old behavior and the vulnerability.
+- **Action:** check your setup if
+  - code reads `data.url` expecting a Google address, or uses `data.state`: the URL is now on
+    your API's host, and `data.state` is no longer the state sent to Google;
+  - a proxy or CDN routes only listed paths: add `/auth/google/start` on the host of
+    `google_redirect_uri`;
+  - `google_redirect_uri` is a page of your frontend that calls the callback with `fetch`: that
+    call must send credentials and be same-site (or use `cookie_samesite="none"`), and if the
+    page's path ends in `/google/callback`, the page's host must also route `/google/start` to the API;
+  - you serve sign-in over plain `http` on a host other than `localhost`: set `cookie_secure=False`.
+
+  Sign-ins in progress while you deploy fail once with `400`; the user starts again.
+
+Sign-in and sessions:
+
+- **Security:** a Google account whose email matches a user already linked to a different Google
+  account is refused (`401 OAUTH_ERROR`) instead of being linked. Users without a Google identity
+  are still linked by email.
+- Emails match in any casing, so an account created as `ops@x.com` and a Google sign-in as
+  `Ops@x.com` are one user. New users are stored in lowercase; existing rows are not changed. If
+  several users already differ only in casing, the exact match wins, and without one sign-in
+  answers `409 AMBIGUOUS_EMAIL` instead of picking a user. **Action:** look for such users with
+  `SELECT lower(email), count(*) FROM users GROUP BY 1 HAVING count(*) > 1`.
+- Two first sign-ins of the same person at the same moment (two tabs) both succeed; one of them
+  used to answer `500`.
+- `PATCH /auth/profile` answers `422` for NUL characters, lone surrogates and `NaN` in the display
+  name or metadata, instead of `500`.
+- **Security:** logout revokes the whole session, also when the token presented was already
+  rotated, and `everywhere=true` no longer misses a token that a refresh is issuing at that moment.
+- An old token replayed after logout is no longer reported as theft
+  (`refresh_token_reuse_detected`); the log has `refresh_token_used_after_session_end`.
+- Google outages are retried, counted by the circuit breaker and answered with
+  `503 OAUTH_UNAVAILABLE` (`OAuthUnavailableError`, a subclass of `OAuthError`) instead of `401`,
+  and no longer lock out the client's IP.
+- Logout deletes the cookies with the attributes they were set with, so it works with
+  `cookie_samesite="none"`.
+- Google sign-in logs mask the email.
+
+Admin panel:
+
+- **Security:** a database admin who is deactivated or loses the `admin` role loses an open panel
+  session at once. This costs one query per panel request.
+- **Security:** saving a user as inactive revokes their refresh tokens (reason `deactivated`).
+- **Security:** panel login is denied while the lockout store is unavailable. Its failure
+  counter is separate from Google sign-in's, so one cannot lock out the other.
+- **Security:** `AdminAuthBackend` brings its own session cookie, `ipk_admin_session`: `Strict`,
+  limited to the panel's path, `Secure` on https, 8 hours (`session_max_age_seconds`). Admins sign
+  in once more after the upgrade. `backend.middlewares = []` still turns it off. **Action:** behind
+  a TLS proxy, forward the scheme (uvicorn `--proxy-headers`), or the cookie is not `Secure`.
+- Adding a user plan or a usage row works; the forms had no field for the user or the plan.
+  A new plan ends the user's current one, as `assign_plan` does.
+- Limits and usage accept `0`; custom limits that are not whole numbers from `-1` up are refused.
+
+Redis outages:
+
+- Rate-limited routes (`/auth/*`, `/plans`, ...) no longer answer `500` while Redis is down. With
+  `require_redis=False` limits are counted in memory until Redis is back. With `require_redis=True`
+  (the production default) they answer `503 SERVICE_UNAVAILABLE` with `Retry-After`, because
+  separate counters would multiply the limits by the number of instances.
+- A hanging Redis no longer freezes the whole process: rate-limit checks run outside the event loop
+  and give up after 1 s.
+- With `require_redis=False` the app starts while Redis is down and keeps its state in memory until
+  the next restart, as the setting always said.
+- A cache invalidation that Redis missed is repeated before that cache is read again. Before, a
+  plan cancelled during an outage worked again afterwards until its cache entry expired; the user,
+  permission and plan caches had the same flaw. Other instances can still serve such an entry for
+  up to the cache's TTL.
+
+Plans and quota:
+
+- `X-Idempotency-Key` accepts any characters and any length. Before, keys with other characters
+  than letters, digits and `_-:.` turned idempotency off, so a retry was charged twice, and long
+  keys were compared by their first 128 characters.
+- `release_quota(..., charge=usage)` refunds the plan and period that were charged, also after a
+  plan change, a cancellation or midnight. `refund_on_error` does this by itself. `UsageInfo` has
+  new optional fields `user_plan_id`, `feature_id` and `period_start`. **Action:** pass
+  `charge=` where you call `release_quota` yourself; without it the current plan and period are
+  refunded, as before.
+- Changing a limit between daily and monthly on the 1st of a month starts a new counter instead
+  of reusing the other period's row, which hid usage and blocked refunds.
+- `assign_plan` with a future `started_at` keeps the current plan until the day before, and it
+  ends every active plan, not just one.
+- `remaining` is `0`, not negative, when usage is above a lowered limit; `-1` means unlimited only.
+- `assign_plan` with an unknown user raises `UserNotFoundError` instead of `PlanAssignmentError`.
+- Custom limits reject `true` and `false`.
+- Cache writes no longer hold a database connection.
+- A request cancelled while a circuit breaker was probing no longer keeps the circuit half-open
+  until restart (Redis caches, state store, Google).
+- `PlanExpiredError.status_code` is `403` and `UserPlanNotFoundError.status_code` is `404`, which is
+  what their handlers always answered; the classes said `402`. **Action:** only if you register your
+  own handlers and read `status_code`.
+- **Database:** none. Upgrading from 1.10 or earlier: `ipk_010_align_schema` stops if a plan has two
+  limits for one feature. It names the pair and changes nothing; delete the wrong row in
+  `plan_limits` and run the upgrade again.
+
+Examples and packaging:
+
+- `examples/prod`: the image builds again (dependencies only, with Redis support and uvicorn),
+  the health check, nginx and Prometheus use the app's `/api/v1` paths and hosts it accepts, and
+  the documented migration command is `python -m identity_plan_kit.cli db upgrade`.
+- `make publish-test` finds the TestPyPI index (`[[tool.uv.index]]` in `pyproject.toml`). For IPK's
+  maintainers; nothing changes for users.
+
 ## [1.11.1] - 2026-12-20
 
 - README, "Your own tables and changes next to IPK's": tables that point at users, extra

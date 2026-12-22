@@ -526,11 +526,12 @@ class TestIdempotencyHitVerifiesDbRow:
             token_hash=token_hash,
             expires_at=datetime.now(UTC) + timedelta(days=30),
             created_at=datetime.now(UTC),
+            family_id=uuid4(),
         )
 
         mock_uow = _mock_uow()
-        mock_uow.tokens.get_by_hash = AsyncMock(return_value=stored_token)
-        mock_uow.tokens.revoke = AsyncMock()
+        mock_uow.tokens.get_by_hash_any = AsyncMock(return_value=stored_token)
+        mock_uow.tokens.revoke_family = AsyncMock(return_value=1)
 
         mock_state_store = AsyncMock()
 
@@ -545,6 +546,8 @@ class TestIdempotencyHitVerifiesDbRow:
         ):
             await service.logout(mock_user.id, refresh_token=refresh_tok)
 
-        mock_uow.tokens.revoke.assert_called_once_with(stored_token.id, TokenRevokeReason.LOGOUT)
+        mock_uow.tokens.revoke_family.assert_called_once_with(
+            stored_token.family_id, TokenRevokeReason.LOGOUT
+        )
         # No wrong-key delete.
         mock_state_store.delete.assert_not_called()

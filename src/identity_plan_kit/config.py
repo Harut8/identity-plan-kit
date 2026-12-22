@@ -355,6 +355,15 @@ class IdentityPlanKitConfig(BaseSettings):
         description="OAuth state token TTL in seconds (5 minutes default)",
     )
 
+    # OAuth security - login CSRF protection
+    oauth_bind_state_to_browser: bool = Field(
+        default=True,
+        description="If True, only the browser that started a Google sign-in can finish it. "
+        "/google/login returns a link to /google/start, which sets a short-lived cookie the "
+        "callback requires. False returns the Google URL directly and allows login CSRF: "
+        "an attacker can sign a victim in to the attacker's account.",
+    )
+
     # OAuth security - strict user-agent verification
     oauth_strict_ua_verification: bool = Field(
         default=False,

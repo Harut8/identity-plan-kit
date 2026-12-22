@@ -28,6 +28,11 @@ DEFAULT_MAX_CACHE_ENTRIES = 10000
 REDIS_SOCKET_TIMEOUT = 5.0
 REDIS_SOCKET_CONNECT_TIMEOUT = 5.0
 
+# Rate limiting runs before every limited request, so it gives up sooner. After a
+# failure, requests don't wait for Redis again until the retry interval has passed.
+RATE_LIMITER_REDIS_TIMEOUT = 1.0
+RATE_LIMITER_RETRY_SECONDS = 5
+
 # Retry configuration for Redis operations
 REDIS_RETRY_ATTEMPTS = 3
 REDIS_RETRY_BASE_DELAY = 0.5  # seconds

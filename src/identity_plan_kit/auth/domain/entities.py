@@ -112,6 +112,7 @@ class TokenRevokeReason(StrEnum):
     LOGOUT = "logout"
     LOGOUT_ALL = "logout_all"
     REUSE_DETECTED = "reuse_detected"
+    DEACTIVATED = "deactivated"
 
 
 @dataclass

@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from identity_plan_kit.auth.domain.entities import RefreshToken, TokenRevokeReason
 from identity_plan_kit.auth.models.refresh_token import RefreshTokenModel
+from identity_plan_kit.auth.models.user import UserModel
 from identity_plan_kit.shared.logging import get_logger
 from identity_plan_kit.shared.repository import BaseRepository, affected_rows
 
@@ -127,7 +128,9 @@ class RefreshTokenRepository(BaseRepository[M, E]):
         )
 
         if for_update:
-            stmt = stmt.with_for_update()
+            # populate_existing: the row may be loaded already, and what counts
+            # is its state after waiting for the lock.
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
 
         result = await self._session.execute(stmt)
         model = result.scalar_one_or_none()
@@ -136,6 +139,18 @@ class RefreshTokenRepository(BaseRepository[M, E]):
             return None
 
         return self._to_entity(model)
+
+    async def lock_user(self, user_id: UUID) -> None:
+        """
+        Lock the token owner's row, so changes to the user's sessions run one at a time.
+
+        Lock order is user row first, token rows second, everywhere. A bulk
+        revoke doesn't see a token that a concurrent refresh inserted but has not
+        committed; waiting for the refresh here makes that token visible.
+        """
+        await self._session.execute(
+            select(UserModel.id).where(UserModel.id == user_id).with_for_update()
+        )
 
     async def revoke(self, token_id: UUID, reason: TokenRevokeReason) -> None:
         """Revoke a refresh token."""
@@ -172,7 +187,8 @@ class RefreshTokenRepository(BaseRepository[M, E]):
         return count
 
     async def revoke_all_for_user(self, user_id: UUID, reason: TokenRevokeReason) -> int:
-        """Revoke all refresh tokens for a user."""
+        """Revoke all refresh tokens for a user, including one being issued by a refresh."""
+        await self.lock_user(user_id)
         stmt = (
             update(self._model_class)
             .where(

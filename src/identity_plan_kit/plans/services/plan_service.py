@@ -1,6 +1,7 @@
 """Plan service for subscription and usage management."""
 
 import asyncio
+import hashlib
 import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
@@ -14,7 +15,13 @@ from identity_plan_kit.auth.domain.exceptions import UserNotFoundError
 from identity_plan_kit.config import IdentityPlanKitConfig
 from identity_plan_kit.plans.cache.plan_cache import PlanCache
 from identity_plan_kit.plans.cache.user_plan_cache import UserPlanCache
-from identity_plan_kit.plans.domain.entities import Feature, Plan, UserPlan
+from identity_plan_kit.plans.domain.entities import (
+    Feature,
+    Plan,
+    UserPlan,
+    find_invalid_custom_limits,
+    parse_period,
+)
 from identity_plan_kit.plans.domain.exceptions import (
     FeatureNotAvailableError,
     FeatureNotFoundError,
@@ -29,7 +36,10 @@ from identity_plan_kit.plans.domain.exceptions import (
     UserPlanNotFoundError,
 )
 from identity_plan_kit.plans.dto.usage import UsageInfo
-from identity_plan_kit.plans.repositories.usage_repo import QuotaExceededInRepoError
+from identity_plan_kit.plans.repositories.usage_repo import (
+    QuotaExceededInRepoError,
+    period_range,
+)
 from identity_plan_kit.plans.uow import PlansUnitOfWork
 from identity_plan_kit.shared.exceptions import ValidationError
 from identity_plan_kit.shared.logging import get_logger
@@ -91,8 +101,17 @@ def _quota_idempotency_cache_key(
     The raw key is client-controlled: an unscoped key would let any
     authenticated user replay another user's key (or another feature/amount)
     and receive a cached success without any plan/quota check.
+
+    Hashed, because the state store rejects long keys and most punctuation
+    (base64, spaces), and a rejected key would mean no idempotency at all.
     """
-    return f"{QUOTA_IDEMPOTENCY_PREFIX}{user_id}:{feature_code}:{amount}:{idempotency_key}"
+    digest = hashlib.sha256(f"{feature_code}\0{amount}\0{idempotency_key}".encode()).hexdigest()
+    return f"{QUOTA_IDEMPOTENCY_PREFIX}{user_id}:{digest}"
+
+
+def _remaining(limit: int, used: int) -> int:
+    """Quota left; -1 only for unlimited. Usage can exceed a limit that was lowered."""
+    return -1 if limit == -1 else max(0, limit - used)
 
 
 def _usage_info_from_cached(cached: dict[str, object], feature_code: str) -> UsageInfo | None:
@@ -392,24 +411,36 @@ class PlanService:
                 if plan is None:
                     raise PlanNotFoundError(plan_code)
 
-                # Cache result with fetch timestamp to prevent stale writes.
-                # Best-effort: a cache failure must not turn a successful
-                # DB read into an error (cache-standards.md).
-                try:
-                    await self._plan_cache.set(plan_code, plan, fetched_at=fetch_ts)
-                except Exception:
-                    logger.warning(
-                        "plan_cache_set_failed",
-                        plan_code=plan_code,
-                        exc_info=True,
-                    )
-
-                logger.debug(
-                    "plan_loaded",
+            # Cache after the UoW, with the fetch timestamp to prevent stale
+            # writes. Best-effort: a cache failure must not turn a successful
+            # DB read into an error (cache-standards.md).
+            try:
+                await self._plan_cache.set(plan_code, plan, fetched_at=fetch_ts)
+            except Exception:
+                logger.warning(
+                    "plan_cache_set_failed",
                     plan_code=plan_code,
+                    exc_info=True,
                 )
 
-                return plan
+            logger.debug(
+                "plan_loaded",
+                plan_code=plan_code,
+            )
+
+            return plan
+
+    async def _cache_user_plan(
+        self, user_id: UUID, user_plan: UserPlan, plan: Plan, fetched_at: float
+    ) -> None:
+        """Best-effort: a cache failure must not fail a request the database served.
+
+        Call it after the UoW, so a slow cache doesn't hold a database connection.
+        """
+        try:
+            await self._user_plan_cache.set(user_id, user_plan, plan, fetched_at=fetched_at)
+        except Exception:
+            logger.warning("user_plan_cache_set_failed", user_id=str(user_id), exc_info=True)
 
     async def check_feature_access(
         self,
@@ -452,17 +483,15 @@ class PlanService:
                 if result is None:
                     return False
 
-                user_plan, plan = result
+            user_plan, plan = result
 
-                # Cache the result. Skip with an external session: the
-                # caller owns the transaction, so we could be caching data
-                # that is never committed.
-                if session is None:
-                    await self._user_plan_cache.set(user_id, user_plan, plan, fetched_at=fetch_ts)
+            # After the UoW. Skip with an external session: the caller owns the
+            # transaction, so we could be caching data that is never committed.
+            if session is None:
+                await self._cache_user_plan(user_id, user_plan, plan, fetch_ts)
 
-                # Extract limit from already-loaded plan (no extra query needed)
-                limit = plan.get_feature_limit(feature_code)
-                return limit is not None
+            # Extract limit from already-loaded plan (no extra query needed)
+            return plan.get_feature_limit(feature_code) is not None
 
         except (UserPlanNotFoundError, FeatureNotAvailableError):
             # Expected business exceptions - user doesn't have access
@@ -673,6 +702,7 @@ class PlanService:
                     effective_limit = custom_limit if custom_limit is not None else limit.limit
 
                     # Atomic check-and-consume (fixes TOCTOU race condition)
+                    period_start, _ = period_range(limit.period)
                     try:
                         new_usage = await uow.usage.atomic_check_and_consume(
                             user_plan_id=user_plan.id,
@@ -705,7 +735,6 @@ class PlanService:
                             feature=feature_code,
                             amount=amount,
                         )
-                        remaining = -1
                     else:
                         logger.info(
                             "quota_consumed",
@@ -715,14 +744,16 @@ class PlanService:
                             used=new_usage,
                             limit=effective_limit,
                         )
-                        remaining = effective_limit - new_usage
 
                     usage_info = UsageInfo(
                         feature_code=feature_code,
                         used=new_usage,
                         limit=effective_limit,
                         period=limit.period.value if limit.period else None,
-                        remaining=remaining,
+                        remaining=_remaining(effective_limit, new_usage),
+                        user_plan_id=user_plan.id,
+                        feature_id=limit.feature_id,
+                        period_start=period_start,
                     )
             except PlanExpiredError:
                 # Cache invalidation happens AFTER the UoW exits and rolls back.
@@ -738,19 +769,7 @@ class PlanService:
             # caching data the caller still rolls back.
             if plan_to_cache is not None and session is None:
                 cached_user_plan, cached_plan, cached_fetch_ts = plan_to_cache
-                try:
-                    await self._user_plan_cache.set(
-                        user_id,
-                        cached_user_plan,
-                        cached_plan,
-                        fetched_at=cached_fetch_ts,
-                    )
-                except Exception:
-                    logger.warning(
-                        "user_plan_cache_set_failed",
-                        user_id=str(user_id),
-                        exc_info=True,
-                    )
+                await self._cache_user_plan(user_id, cached_user_plan, cached_plan, cached_fetch_ts)
 
             # Cache idempotency result AFTER UoW commit. If we wrote inside the
             # UoW and the commit later failed, retries would return a phantom
@@ -799,6 +818,7 @@ class PlanService:
         feature_code: str,
         amount: int = 1,
         idempotency_key: str | None = None,
+        charge: UsageInfo | None = None,
     ) -> UsageInfo:
         """
         Give back quota taken by :meth:`charge_quota`, e.g. when the work it paid for failed.
@@ -807,6 +827,10 @@ class PlanService:
         ``amount`` the charge used: its cached result is dropped, so a retry
         with that key is charged again instead of replaying a success.
 
+        Pass the charge's own result as ``charge``. Without it the quota goes to
+        the user's current plan and period, which is the wrong counter when the
+        plan changed or a new day or month began while the work ran.
+
         Example::
 
             usage, charged = await kit.plan_service.charge_quota(user_id, "ai_generation")
@@ -814,7 +838,9 @@ class PlanService:
                 result = await call_llm(prompt)
             except Exception:
                 if charged:
-                    await kit.plan_service.release_quota(user_id, "ai_generation")
+                    await kit.plan_service.release_quota(
+                        user_id, "ai_generation", charge=usage
+                    )
                 raise
 
         Args:
@@ -822,36 +848,59 @@ class PlanService:
             feature_code: Feature code
             amount: Amount to give back
             idempotency_key: Key the charge was made with, if any
+            charge: ``UsageInfo`` returned by :meth:`charge_quota`
 
         Returns:
             UsageInfo after the release
 
         Raises:
-            UserPlanNotFoundError: If user has no active plan
-            FeatureNotAvailableError: If feature not in plan
-            ValidationError: If amount is not a positive integer
+            UserPlanNotFoundError: If user has no active plan (without ``charge``)
+            FeatureNotAvailableError: If feature not in plan (without ``charge``)
+            ValidationError: If amount is not a positive integer, or ``charge``
+                is for another feature
         """
         if amount <= 0:
             raise ValidationError(message=f"amount must be a positive integer, got {amount}")
 
-        async with self._create_uow() as uow:
-            plan_result = await uow.plans.get_user_active_plan_with_details(user_id)
-            if plan_result is None:
-                raise UserPlanNotFoundError()
-            user_plan, plan = plan_result
-
-            limit = plan.get_feature_limit(feature_code)
-            if limit is None:
-                raise FeatureNotAvailableError(feature_code, user_plan.plan_code)
-            custom_limit = user_plan.get_custom_limit(feature_code)
-            effective_limit = custom_limit if custom_limit is not None else limit.limit
-
-            new_usage = await uow.usage.release_usage(
-                user_plan_id=user_plan.id,
-                feature_id=limit.feature_id,
-                amount=amount,
-                period=limit.period,
+        if charge is not None and charge.feature_code != feature_code:
+            raise ValidationError(
+                message=f"charge is for feature '{charge.feature_code}', not '{feature_code}'"
             )
+
+        async with self._create_uow() as uow:
+            if (
+                charge is not None
+                and charge.user_plan_id is not None
+                and charge.feature_id is not None
+            ):
+                effective_limit = charge.limit
+                period = parse_period(charge.period)
+                new_usage = await uow.usage.release_usage(
+                    user_plan_id=charge.user_plan_id,
+                    feature_id=charge.feature_id,
+                    amount=amount,
+                    period=period,
+                    on=charge.period_start,
+                )
+            else:
+                plan_result = await uow.plans.get_user_active_plan_with_details(user_id)
+                if plan_result is None:
+                    raise UserPlanNotFoundError()
+                user_plan, plan = plan_result
+
+                limit = plan.get_feature_limit(feature_code)
+                if limit is None:
+                    raise FeatureNotAvailableError(feature_code, user_plan.plan_code)
+                custom_limit = user_plan.get_custom_limit(feature_code)
+                effective_limit = custom_limit if custom_limit is not None else limit.limit
+                period = limit.period
+
+                new_usage = await uow.usage.release_usage(
+                    user_plan_id=user_plan.id,
+                    feature_id=limit.feature_id,
+                    amount=amount,
+                    period=period,
+                )
 
         # After commit, like the charge path writes it.
         idem_store = self._idempotency_store() if idempotency_key else None
@@ -878,8 +927,8 @@ class PlanService:
             feature_code=feature_code,
             used=new_usage,
             limit=effective_limit,
-            period=limit.period.value if limit.period else None,
-            remaining=-1 if effective_limit == -1 else effective_limit - new_usage,
+            period=period.value if period else None,
+            remaining=_remaining(effective_limit, new_usage),
         )
 
     def _idempotency_store(self) -> StateStore | None:
@@ -997,14 +1046,12 @@ class PlanService:
                 custom_limit = user_plan.get_custom_limit(feature_code)
                 effective_limit = custom_limit if custom_limit is not None else limit.limit
 
-                remaining = -1 if effective_limit == -1 else effective_limit - current_usage
-
                 usage_info = UsageInfo(
                     feature_code=feature_code,
                     used=current_usage,
                     limit=effective_limit,
                     period=limit.period.value if limit.period else None,
-                    remaining=remaining,
+                    remaining=_remaining(effective_limit, current_usage),
                 )
         except PlanExpiredError:
             await self._user_plan_cache.invalidate(user_id)
@@ -1013,19 +1060,7 @@ class PlanService:
         # Cache the user plan after UoW commit (cache-standards.md).
         if plan_to_cache is not None:
             cached_user_plan_e, cached_plan_e, cached_fetch_ts = plan_to_cache
-            try:
-                await self._user_plan_cache.set(
-                    user_id,
-                    cached_user_plan_e,
-                    cached_plan_e,
-                    fetched_at=cached_fetch_ts,
-                )
-            except Exception:
-                logger.warning(
-                    "user_plan_cache_set_failed",
-                    user_id=str(user_id),
-                    exc_info=True,
-                )
+            await self._cache_user_plan(user_id, cached_user_plan_e, cached_plan_e, cached_fetch_ts)
 
         return usage_info
 
@@ -1071,11 +1106,7 @@ class PlanService:
         if custom_limits is None:
             return
 
-        invalid_keys: list[str] = []
-        for key, value in custom_limits.items():
-            if not isinstance(value, int) or value < -1:
-                invalid_keys.append(key)
-
+        invalid_keys = find_invalid_custom_limits(custom_limits)
         if invalid_keys:
             raise InvalidCustomLimitsError(
                 message=f"Custom limits must be integers >= -1. Invalid keys: {invalid_keys}",
@@ -1147,7 +1178,8 @@ class PlanService:
             started_at: Plan start date (defaults to today)
             ends_at: Plan end date (defaults to 100 years for "lifetime")
             custom_limits: Optional custom limits override (e.g., {"api_calls": 5000})
-            expire_current: If True, expires any current plan before assigning new one
+            expire_current: If True, expires any current plan before assigning new one.
+                With a future ``started_at`` it stays active until the day before
             session: Optional external session for transaction participation
             auth_context: Optional dict with caller info for authorization callback.
                 Common keys: ``caller_user_id``, ``is_admin``, ``is_webhook``
@@ -1190,20 +1222,11 @@ class PlanService:
             if plan is None:
                 raise PlanNotFoundError(plan_code)
 
-            # Optionally expire current plan. The active-plan query also
-            # returns scheduled-cancel-but-not-yet-expired plans, so those
-            # are force-expired too — otherwise they would stay in the DB
-            # alongside the new plan until their original ends_at.
-            # Use FOR UPDATE to prevent concurrent assignments creating duplicates.
+            # End every plan that is active now, including ones already scheduled
+            # to cancel: any left over could win over the new plan. With a future
+            # start they run until the day before.
             if expire_current:
-                current_plan = await uow.plans.get_user_active_plan(user_id, for_update=True)
-                if current_plan is not None:
-                    await uow.plans.expire_user_plan(current_plan.id)
-                    logger.info(
-                        "previous_plan_expired",
-                        user_id=str(user_id),
-                        previous_plan_id=str(current_plan.id),
-                    )
+                await uow.plans.end_active_plans(user_id, before=started_at)
 
             # Create new plan assignment
             # Repository raises ForeignKeyViolationError for FK violations
@@ -1695,15 +1718,13 @@ class PlanService:
             async with self._create_uow(session=session, auto_commit=False) as uow:
                 result = await uow.plans.get_user_active_plan_with_details(user_id)
 
-                # Cache the result. Skip with an external session: the caller
-                # owns the transaction, so we could be caching data that is
-                # never committed.
-                if result is not None and session is None:
-                    user_plan, plan = result
-                    await self._user_plan_cache.set(user_id, user_plan, plan, fetched_at=fetch_ts)
-                    logger.debug("user_plan_cached", user_id=str(user_id))
+            # After the UoW. Skip with an external session: the caller owns the
+            # transaction, so we could be caching data that is never committed.
+            if result is not None and session is None:
+                user_plan, plan = result
+                await self._cache_user_plan(user_id, user_plan, plan, fetch_ts)
 
-                return result
+            return result
 
     # =========================================================================
     # Cache Management
@@ -1803,23 +1824,23 @@ class PlanService:
             async with self._create_uow(session=session, auto_commit=False) as uow:
                 plans = await uow.plans.get_all_plans()
 
-                # Cache the complete list and individual plans. Best-effort:
-                # a cache failure must not turn a successful DB read into an
-                # error (cache-standards.md). Skip with an external session:
-                # the caller owns the transaction, so we could be caching
-                # data that is never committed.
-                if session is None:
-                    try:
-                        await self._plan_cache.set_all(plans, fetched_at=fetch_ts)
-                    except Exception:
-                        logger.warning("plan_cache_set_all_failed", exc_info=True)
+            # Cache the complete list and individual plans after the UoW.
+            # Best-effort: a cache failure must not turn a successful DB read
+            # into an error (cache-standards.md). Skip with an external session:
+            # the caller owns the transaction, so we could be caching data that
+            # is never committed.
+            if session is None:
+                try:
+                    await self._plan_cache.set_all(plans, fetched_at=fetch_ts)
+                except Exception:
+                    logger.warning("plan_cache_set_all_failed", exc_info=True)
 
-                logger.debug(
-                    "all_plans_loaded",
-                    count=len(plans),
-                )
+            logger.debug(
+                "all_plans_loaded",
+                count=len(plans),
+            )
 
-                return plans
+            return plans
 
     async def get_all_features(
         self,

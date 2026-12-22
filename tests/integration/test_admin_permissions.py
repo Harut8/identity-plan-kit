@@ -7,17 +7,19 @@ Button visibility and the write routes both come from
 
 from collections.abc import AsyncGenerator
 from http import HTTPStatus
-from typing import Any
 from uuid import uuid4
 
 import pytest
 from fastapi import FastAPI
 from httpx2 import ASGITransport, AsyncClient
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from identity_plan_kit.admin.auth import AdminAuthBackend
 from identity_plan_kit.admin.views import RoleAdmin, setup_admin
+from identity_plan_kit.auth.models.user import UserModel
 from identity_plan_kit.rbac.models.role import RoleModel
+from identity_plan_kit.shared.security import hash_password
 
 SUPERADMIN_EMAIL = "root@example.com"
 SUPERADMIN_PASSWORD = "root-password-123"  # noqa: S105
@@ -43,7 +45,6 @@ def role_id(role: RoleModel) -> str:
 async def admin_client(
     db_engine: AsyncEngine,
     session_factory: async_sessionmaker[AsyncSession],
-    monkeypatch: pytest.MonkeyPatch,
 ) -> AsyncGenerator[AsyncClient, None]:
     backend = AdminAuthBackend(
         secret_key="s" * 32,
@@ -52,17 +53,32 @@ async def admin_client(
         session_factory=session_factory,
     )
 
-    # DB-admin lookup is covered elsewhere; here we only need a session that
-    # carries the view-only "admin" role.
-    async def _fake_db_admin(_self: Any, email: str, password: str) -> bool:
-        return email == DB_ADMIN_EMAIL and password == DB_ADMIN_PASSWORD
-
-    monkeypatch.setattr(AdminAuthBackend, "_authenticate_db_admin", _fake_db_admin)
+    async with session_factory() as session:
+        admin_role_id = await session.scalar(select(RoleModel.id).where(RoleModel.code == "admin"))
+        if admin_role_id is None:
+            admin_role = RoleModel(code="admin", name="Admin")
+            session.add(admin_role)
+            await session.flush()
+            admin_role_id = admin_role.id
+        session.add(
+            UserModel(
+                email=DB_ADMIN_EMAIL,
+                role_id=admin_role_id,
+                display_name="Viewer",
+                password_hash=hash_password(DB_ADMIN_PASSWORD),
+                is_active=True,
+                is_verified=True,
+            )
+        )
+        await session.commit()
 
     app = FastAPI()
     setup_admin(app, db_engine, authentication_backend=backend)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         yield client
+    async with session_factory() as session:
+        await session.execute(delete(UserModel).where(UserModel.email == DB_ADMIN_EMAIL))
+        await session.commit()
 
 
 async def _login(client: AsyncClient, email: str, password: str) -> None:

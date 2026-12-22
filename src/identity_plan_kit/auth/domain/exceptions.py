@@ -15,6 +15,14 @@ class AuthError(AuthenticationError):
     message = "Authentication error"
 
 
+class AmbiguousEmailError(AuthError):
+    """Several users have this email in different casings, so none can be picked."""
+
+    code = "AMBIGUOUS_EMAIL"
+    message = "Several accounts use this email address. Contact support to merge them."
+    status_code = 409
+
+
 class InvalidCredentialsError(AuthError):
     """Invalid credentials provided."""
 
@@ -91,6 +99,14 @@ class OAuthError(AuthError):
     ) -> None:
         self.provider = provider
         super().__init__(message=message, details={"provider": provider} if provider else None)
+
+
+class OAuthUnavailableError(OAuthError):
+    """The provider can't be reached or is failing. Not the client's fault; retry later."""
+
+    code = "OAUTH_UNAVAILABLE"
+    message = "OAuth provider is temporarily unavailable"
+    status_code = 503
 
 
 class ProviderNotConfiguredError(OAuthError):

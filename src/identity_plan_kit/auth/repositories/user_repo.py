@@ -7,13 +7,17 @@ import json
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from identity_plan_kit.auth.domain.entities import User
-from identity_plan_kit.auth.domain.exceptions import MetadataValidationError
+from identity_plan_kit.auth.domain.exceptions import (
+    AmbiguousEmailError,
+    MetadataValidationError,
+    OAuthError,
+)
 from identity_plan_kit.auth.models.user import UserModel
 from identity_plan_kit.auth.models.user_provider import UserProviderModel
 from identity_plan_kit.shared.audit import mask_email
@@ -156,8 +160,20 @@ class UserRepository(BaseRepository[M, E]):
         for_update: bool = False,
         include_role: bool = True,
     ) -> E | None:
-        """Get user by email address."""
-        stmt = select(self._model_class).where(self._model_class.email == email)
+        """
+        Get user by email address, in any casing.
+
+        New users are stored in lowercase, but older rows may differ only in
+        casing. Then the exact match wins.
+
+        Raises:
+            AmbiguousEmailError: Several users match and none exactly
+        """
+        stmt = (
+            select(self._model_class)
+            .where(func.lower(self._model_class.email) == func.lower(email))
+            .order_by(self._model_class.id)  # one lock order for FOR UPDATE
+        )
 
         if include_role:
             stmt = stmt.options(selectinload(self._model_class.role))
@@ -166,12 +182,21 @@ class UserRepository(BaseRepository[M, E]):
             stmt = stmt.with_for_update()
 
         result = await self._session.execute(stmt)
-        model = result.scalar_one_or_none()
+        models = result.scalars().all()
+        exact = [model for model in models if model.email == email]
+        matches = exact or models
 
-        if model is None:
+        if not matches:
             return None
+        if len(matches) > 1:
+            logger.error(
+                "ambiguous_email",
+                email=mask_email(email),
+                user_ids=[str(model.id) for model in matches],
+            )
+            raise AmbiguousEmailError()
 
-        return self._to_entity(model)
+        return self._to_entity(matches[0])
 
     async def get_by_provider(
         self,
@@ -243,7 +268,7 @@ class UserRepository(BaseRepository[M, E]):
             display_name = email.split("@")[0]
 
         model = self._create_model(
-            email=email,
+            email=email.lower(),
             role_id=role_id,
             display_name=display_name,
             picture_url=picture_url,
@@ -272,7 +297,7 @@ class UserRepository(BaseRepository[M, E]):
             display_name = email.split("@")[0]
 
         user_model = self._create_model(
-            email=email,
+            email=email.lower(),
             role_id=role_id,
             display_name=display_name,
             picture_url=picture_url,
@@ -312,7 +337,7 @@ class UserRepository(BaseRepository[M, E]):
 
         user = await self.get_by_email(email, for_update=True)
         if user:
-            await self.add_provider(user.id, provider_code, external_user_id)
+            await self._link_provider(user, provider_code, external_user_id)
             return user, False
 
         try:
@@ -334,21 +359,47 @@ class UserRepository(BaseRepository[M, E]):
                 email=mask_email(email),
                 provider=provider_code,
             )
+            # The winner of the race usually linked this same provider identity
+            user = await self.get_by_provider(provider_code, external_user_id)
+            if user:
+                return user, False
             # Fix P2 #4: Lock the row to prevent further race windows during link
             user = await self.get_by_email(email, for_update=True)
             if user:
-                existing_provider = await self.get_by_provider(provider_code, external_user_id)
-                if not existing_provider:
-                    try:
-                        await self.add_provider(user.id, provider_code, external_user_id)
-                    except IntegrityError:
-                        logger.debug(
-                            "provider_link_race_condition_handled",
-                            email=mask_email(email),
-                            provider=provider_code,
-                        )
+                await self._link_provider(user, provider_code, external_user_id)
                 return user, False
-            raise RuntimeError(f"User creation race condition but user not found: {email}") from e
+            raise RuntimeError(
+                f"User creation race condition but user not found: {mask_email(email)}"
+            ) from e
+
+    async def _link_provider(self, user: E, provider_code: str, external_user_id: str) -> None:
+        """
+        Link a provider identity to a user found by email. The caller holds the user's row lock.
+
+        Refused when the user already has another identity at this provider: the
+        same address with a different provider ID is a different account (a
+        reassigned or recreated mailbox), not the user.
+        """
+        result = await self._session.execute(
+            select(self._provider_model_class.external_user_id).where(
+                self._provider_model_class.user_id == user.id,
+                self._provider_model_class.code == provider_code,
+            )
+        )
+        linked_ids = result.scalars().all()
+        if external_user_id in linked_ids:
+            return  # A concurrent sign-in linked it while we waited for the lock
+        if linked_ids:
+            logger.warning(
+                "provider_link_refused_other_identity",
+                user_id=str(user.id),
+                provider=provider_code,
+            )
+            raise OAuthError(
+                "This email belongs to an account linked to a different provider account",
+                provider=provider_code,
+            )
+        await self.add_provider(user.id, provider_code, external_user_id)
 
     async def add_provider(
         self,

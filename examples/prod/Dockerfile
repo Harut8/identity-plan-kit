@@ -27,8 +27,11 @@ WORKDIR /app
 # Copy dependency files
 COPY pyproject.toml uv.lock ./
 
-# Install dependencies (production only, no dev dependencies)
-RUN uv sync --frozen --no-dev --extra metrics
+# Install dependencies (production only, no dev dependencies). Not the project itself:
+# its source is copied below, and building it here would need README.md and src/.
+RUN uv sync --frozen --no-dev --no-install-project --extra metrics --extra redis
+# The ASGI server is your choice, so identity-plan-kit does not depend on one.
+RUN uv pip install "uvicorn[standard]"
 
 # -----------------------------------------------------------------------------
 # Stage 2: Production image
@@ -67,7 +70,7 @@ EXPOSE 8000
 
 # Health check
 HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
-    CMD curl -f http://localhost:8000/health/live || exit 1
+    CMD curl -f http://localhost:8000/api/v1/health/live || exit 1
 
 # Change to non-root user
 USER appuser

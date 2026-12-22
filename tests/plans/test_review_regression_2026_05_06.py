@@ -144,14 +144,17 @@ class TestRedisUserPlanCacheSet:
     ) -> None:
         """invalidate() must SETEX the per-user invalidation key the Lua reads."""
         cache, mock_client = make_cache()
-        mock_client.setex = AsyncMock(return_value=True)
-        mock_client.delete = AsyncMock(return_value=1)
+        pipe = MagicMock()
+        pipe.execute = AsyncMock(return_value=[True, 1])
+        mock_client.pipeline = MagicMock()
+        mock_client.pipeline.return_value.__aenter__ = AsyncMock(return_value=pipe)
+        mock_client.pipeline.return_value.__aexit__ = AsyncMock(return_value=None)
 
         await cache.invalidate(mock_user_plan.user_id)
 
         # The first SETEX writes the per-key invalidation timestamp.
-        assert mock_client.setex.await_count == 1
-        setex_args = mock_client.setex.call_args.args
+        assert pipe.setex.call_count == 1
+        setex_args = pipe.setex.call_args.args
         assert setex_args[0] == cache._make_invalidation_key(mock_user_plan.user_id)
         assert setex_args[1] == cache._ttl_seconds * 2
 

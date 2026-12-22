@@ -77,6 +77,16 @@ IPK_REDIS_URL=redis://localhost:6379/0
 IPK_REQUIRE_REDIS=true  # Fail-fast if Redis unavailable
 ```
 
+### Admin Panel Sign-in
+
+`AdminAuthBackend` brings its own session cookie (`ipk_admin_session`: HttpOnly, Strict, limited to
+the panel's path, Secure on https, 8 hours; change it with `session_max_age_seconds`). Behind a TLS
+proxy, forward the scheme (uvicorn `--proxy-headers`), or the cookie is not Secure. If your app runs
+its own `SessionMiddleware` for the panel, set `backend.middlewares = []`.
+
+Database admins are checked on every request: deactivating one, or taking the `admin` role away,
+closes their panel session. Saving a user as inactive also revokes their refresh tokens.
+
 ### Token Theft Protection
 
 When a **rotated** refresh token is replayed after the concurrency grace window
@@ -201,9 +211,12 @@ try:
     result = await call_llm(...)
 except Exception:
     if charged:
-        await kit.plan_service.release_quota(user_id, "ai_generations")
+        await kit.plan_service.release_quota(user_id, "ai_generations", charge=usage)
     raise
 ```
+
+`charge=usage` sends the refund to the plan and period that paid, even if the plan
+changed or a new day began meanwhile. Without it, the current ones are refunded.
 
 `charged` is False when an `idempotency_key` replayed an earlier charge: that
 call took nothing, so it must not refund. `release_quota` never takes usage
@@ -228,7 +241,7 @@ async def delete_user(user_id: UUID, current_user: User = Depends(CurrentUser(ki
 With `requires_feature`, clients send `X-Idempotency-Key: <one value per action>`.
 The first request with a key is charged and runs. A repeat of that key (a
 double-click, a proxy retry) gets 409 `IDEMPOTENCY_KEY_REUSED` and the endpoint
-does not run, so one charge never pays for two runs. Repeats that arrive while
+does not run, so one charge never pays for two runs. Any characters and length work. Repeats that arrive while
 the first request is still charging wait for it, then get the same 409. A
 duplicate still waiting after 10 s gets 409 `IDEMPOTENCY_KEY_IN_PROGRESS`.
 
@@ -402,13 +415,27 @@ uvicorn main:app --reload
 
 Your app will have these endpoints automatically:
 
-- `GET /auth/google` - Start Google OAuth flow
+- `GET /auth/google/login` - Get the URL that starts Google sign-in (JSON, for `fetch`)
+- `GET /auth/google/start` - Navigate the browser here: sets a short-lived cookie, redirects to Google
 - `GET /auth/google/callback` - OAuth callback
 - `POST /auth/refresh` - Refresh access token
 - `POST /auth/logout` - Logout (`?everywhere=true` for every device). Works with the access token, or with only the refresh cookie once the access token has expired; always clears both cookies
 - `GET /health` - Full health check
 - `GET /health/live` - Liveness probe
 - `GET /health/ready` - Readiness probe
+
+### Google sign-in from a frontend
+
+Call `GET /auth/google/login?redirect_url=...` and send the browser to `data.url`
+(`window.location.href = data.url`, never `fetch`). The URL points at `/auth/google/start`,
+which sets the `oauth_browser` cookie and redirects to Google. The callback accepts the
+sign-in only from the browser holding that cookie, so nobody can sign a user in to someone
+else's account by sending them a link. The login call itself needs no cookies or credentials.
+
+`data.url` is on the host of `IPK_GOOGLE_REDIRECT_URI`, so a proxy must route
+`/auth/google/start` to the API like `/auth/google/callback`. If Google returns to a page of
+your frontend that then calls the callback with `fetch`, send credentials with that call.
+`IPK_OAUTH_BIND_STATE_TO_BROWSER=false` turns the check off and brings the login CSRF risk back.
 
 ## Database Migrations
 
@@ -649,7 +676,7 @@ All configuration is via environment variables or `IdentityPlanKitConfig`:
 | `IPK_DATABASE_STATEMENT_TIMEOUT_MS` | PostgreSQL statement timeout | `30000` |
 | `IPK_TOKEN_REFRESH_IDEMPOTENCY_TTL_SECONDS` | Token refresh idempotency / reuse-detection grace window (5-600) | `300` |
 | `IPK_QUOTA_IDEMPOTENCY_TTL_SECONDS` | Quota consumption idempotency window | `60` |
-| `IPK_REQUIRE_REDIS` | Fail if Redis unavailable | Auto (true in prod) |
+| `IPK_REQUIRE_REDIS` | `true`: no start without Redis, and rate-limited routes answer 503 while it is down. `false`: fall back to memory, for a single instance only | Auto (true in prod) |
 
 ### Important Configuration Notes
 
