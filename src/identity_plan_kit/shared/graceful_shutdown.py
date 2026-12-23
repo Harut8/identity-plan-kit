@@ -10,9 +10,8 @@ from datetime import UTC, datetime
 from enum import Enum
 from typing import Any
 
-from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.requests import Request
-from starlette.responses import JSONResponse, Response
+from starlette.responses import JSONResponse
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from identity_plan_kit.shared.logging import get_logger
 
@@ -123,7 +122,7 @@ def get_shutdown_state() -> ShutdownState:
     return _shutdown_state
 
 
-class GracefulShutdownMiddleware(BaseHTTPMiddleware):
+class GracefulShutdownMiddleware:
     """
     Middleware for tracking active requests and handling graceful shutdown.
 
@@ -140,18 +139,25 @@ class GracefulShutdownMiddleware(BaseHTTPMiddleware):
         ```
     """
 
-    async def dispatch(self, request: Request, call_next: Callable) -> Response:
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         """Process request with shutdown awareness."""
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
         state = get_shutdown_state()
 
         # Reject new requests during draining/shutdown
         if state.mode in (ServiceMode.DRAINING, ServiceMode.SHUTDOWN):
             logger.debug(
                 "request_rejected_draining",
-                path=request.url.path,
+                path=scope["path"],
                 mode=state.mode.value,
             )
-            return JSONResponse(
+            response = JSONResponse(
                 status_code=503,
                 content={
                     "error": "Service is shutting down",
@@ -159,13 +165,28 @@ class GracefulShutdownMiddleware(BaseHTTPMiddleware):
                 },
                 headers={"Retry-After": "30"},
             )
+            await response(scope, receive, send)
+            return
 
-        # Track request
+        # Track request until its response starts, so an open stream doesn't hold up a shutdown
         await state.increment_requests()
+        counted = True
+
+        async def release() -> None:
+            nonlocal counted
+            if counted:
+                counted = False
+                await state.decrement_requests()
+
+        async def send_and_release(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                await release()
+            await send(message)
+
         try:
-            return await call_next(request)
+            await self.app(scope, receive, send_and_release)
         finally:
-            await state.decrement_requests()
+            await release()
 
 
 async def wait_for_requests_to_drain(

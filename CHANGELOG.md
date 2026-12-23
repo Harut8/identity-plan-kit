@@ -7,6 +7,12 @@ data. Lines marked **Action** need something from you.
 
 ## [Unreleased]
 
+## [1.12.1] - 2026-12-23
+
+- `GracefulShutdownMiddleware` is now plain ASGI middleware instead of Starlette's
+  `BaseHTTPMiddleware`, so it uses less CPU per request. Behavior is the same. **Action** only if
+  you subclassed it and overrode `dispatch`: override `__call__(scope, receive, send)` instead.
+
 ## [1.12.0] - 2026-12-22
 
 - **Security:** Google sign-in is bound to the browser that started it. Before, an attacker
