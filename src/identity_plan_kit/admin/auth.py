@@ -26,7 +26,10 @@ Usage:
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import hashlib
+import hmac
 import secrets
 from dataclasses import replace
 from enum import Enum
@@ -58,6 +61,12 @@ logger = get_logger(__name__)
 
 ADMIN_SESSION_COOKIE = "ipk_admin_session"
 ADMIN_SESSION_MAX_AGE_SECONDS = 8 * 60 * 60
+
+_SESSION_ID = "admin_session_id"
+
+
+def _session_key(session_id: str) -> str:
+    return f"admin_session:{session_id}"
 
 
 class _AdminSessionMiddleware:
@@ -110,6 +119,11 @@ class AdminAuthBackend(AuthenticationBackend):
         - admin_authenticated: bool
         - admin_email: str
         - admin_role: AdminRole value
+        - admin_session_id: key of the session's record in the state store
+
+    The cookie is signed, not stored: on its own, a copy of it would work until it
+    expires. So each login also writes a record to the state store, and every request
+    needs it. Signing out deletes the record, and a changed password no longer matches it.
     """
 
     def __init__(
@@ -132,12 +146,15 @@ class AdminAuthBackend(AuthenticationBackend):
                 ``SecretStr`` so it does not appear in ``repr()`` or debug logs.
             session_factory: SQLAlchemy async session factory for DB admin lookup
             lockout_config: Optional lockout config (uses defaults otherwise)
-            session_max_age_seconds: How long an admin stays logged in
+            session_max_age_seconds: How long an admin stays logged in. Set it also when you
+                bring your own session middleware: the server-side record uses it.
 
         The backend brings its own session middleware. If your app already runs
         one for the admin path, set ``backend.middlewares = []``.
         """
         super().__init__(secret_key)
+        self._proof_key = secret_key.encode()
+        self._session_max_age_seconds = session_max_age_seconds
         self.middlewares = [
             Middleware(
                 _AdminSessionMiddleware, secret_key=secret_key, max_age=session_max_age_seconds
@@ -208,9 +225,8 @@ class AdminAuthBackend(AuthenticationBackend):
         # Check superadmin credentials first (from env vars)
         if await self._authenticate_superadmin(email_str, password_str):
             await lockout.clear_failures(email_str, ip_address)
-            request.session["admin_authenticated"] = True
-            request.session["admin_email"] = email_str
-            request.session["admin_role"] = AdminRole.SUPERADMIN.value
+            if not await self._start_session(request, email_str, AdminRole.SUPERADMIN):
+                return False
             logger.info(
                 "admin_login_success",
                 email=mask_email(email_str),
@@ -221,9 +237,8 @@ class AdminAuthBackend(AuthenticationBackend):
         # Check database admin users
         if await self._authenticate_db_admin(email_str, password_str):
             await lockout.clear_failures(email_str, ip_address)
-            request.session["admin_authenticated"] = True
-            request.session["admin_email"] = email_str
-            request.session["admin_role"] = AdminRole.ADMIN.value
+            if not await self._start_session(request, email_str, AdminRole.ADMIN):
+                return False
             logger.info(
                 "admin_login_success",
                 email=mask_email(email_str),
@@ -245,8 +260,13 @@ class AdminAuthBackend(AuthenticationBackend):
         return False
 
     async def logout(self, request: Request) -> bool:
-        """Handle logout - clear session data."""
+        """Handle logout - end the session on the server and clear the cookie."""
         email = request.session.get("admin_email", "unknown")
+        if session_id := request.session.get(_SESSION_ID):
+            try:
+                await get_state_store().delete(_session_key(session_id))
+            except Exception:
+                logger.exception("admin_session_store_unavailable")
         request.session.clear()
         logger.info("admin_logout", email=mask_email(email))
         return True
@@ -256,18 +276,71 @@ class AdminAuthBackend(AuthenticationBackend):
         Check if user is authenticated.
 
         A database admin is checked against the database on every request, so
-        deactivating them or removing the admin role ends their session.
+        deactivating them, removing the admin role or changing their password ends
+        their session. While the state store is down nobody gets in, but the cookie
+        is kept: the session goes on once the store is back.
 
         Returns:
             True if authenticated, RedirectResponse to login page otherwise
         """
         if request.session.get("admin_authenticated"):
             email = str(request.session.get("admin_email", ""))
-            if self.is_superadmin(request) or await self._is_current_db_admin(email):
-                return True
+            session_id = request.session.get(_SESSION_ID)
+            try:
+                record = (
+                    await get_state_store().get_strict(_session_key(session_id))
+                    if session_id
+                    else None
+                )
+            except Exception:
+                logger.exception("admin_session_store_unavailable")
+                return RedirectResponse(request.url_for("admin:login"), status_code=302)
+            if isinstance(record, str):
+                proof = await self._session_proof(email, self.get_admin_role(request))
+                if proof is not None and hmac.compare_digest(record, proof):
+                    return True
             logger.warning("admin_session_revoked", email=mask_email(email))
             request.session.clear()
         return RedirectResponse(request.url_for("admin:login"), status_code=302)
+
+    async def _start_session(self, request: Request, email: str, role: AdminRole) -> bool:
+        """Record the session on the server and put it into the cookie; False if it can't."""
+        proof = await self._session_proof(email, role)
+        if proof is None:
+            return False
+        session_id = secrets.token_urlsafe(32)
+        try:
+            await get_state_store().set(
+                _session_key(session_id), proof, ttl_seconds=self._session_max_age_seconds
+            )
+        except Exception:
+            logger.exception("admin_session_store_unavailable")
+            return False
+        request.session["admin_authenticated"] = True
+        request.session["admin_email"] = email
+        request.session["admin_role"] = role.value
+        request.session[_SESSION_ID] = session_id
+        return True
+
+    async def _session_proof(self, email: str, role: AdminRole | None) -> str | None:
+        """
+        What the session's record must hold: a keyed hash of who signed in and their password.
+
+        Returns None when this admin has no access (any more).
+        """
+        if role == AdminRole.SUPERADMIN:
+            if not self._admin_email or not self._admin_password:
+                return None
+            email = self._admin_email
+            credential: str | None = self._admin_password.get_secret_value()
+        elif role == AdminRole.ADMIN:
+            credential = await self._current_db_admin_hash(email)
+        else:
+            return None
+        if not credential:
+            return None
+        message = f"{role.value}\n{email.lower()}\n{credential}"
+        return hmac.new(self._proof_key, message.encode(), hashlib.sha256).hexdigest()
 
     async def _authenticate_superadmin(self, email: str, password: str) -> bool:
         """
@@ -290,12 +363,13 @@ class AdminAuthBackend(AuthenticationBackend):
 
         return email_match and password_match
 
-    async def _is_current_db_admin(self, email: str) -> bool:
-        """Whether the email still belongs to an active database user with the admin role."""
+    async def _current_db_admin_hash(self, email: str) -> str | None:
+        """Password hash of an active database user with the admin role, else None."""
         if not self._session_factory:
-            return False
+            return None
         async with self._session_factory() as session:
-            return await self._find_db_admin(session, email) is not None
+            user = await self._find_db_admin(session, email)
+            return user.password_hash if user else None
 
     @staticmethod
     async def _find_db_admin(session: AsyncSession, email: str) -> UserModel | None:
@@ -339,28 +413,15 @@ class AdminAuthBackend(AuthenticationBackend):
             from identity_plan_kit.auth.services.auth_service import _timing_padding_hash
             from identity_plan_kit.shared.security import verify_password
 
-            async with self._session_factory() as session:
-                user = await self._find_db_admin(session, email)
-
-                if not user:
-                    # Pad with bcrypt against a dummy hash to keep timing
-                    # constant — otherwise non-existent emails return in
-                    # ~1ms while existing emails take ~100ms (bcrypt).
-                    verify_password(password, _timing_padding_hash())
-                    return False
-
-                # Check if user has password_hash (for password-based auth)
-                if not user.password_hash:
-                    verify_password(password, _timing_padding_hash())
-                    logger.debug(
-                        "admin_auth_no_password",
-                        email=mask_email(email),
-                        message="User has no password hash, cannot authenticate via password",
-                    )
-                    return False
-
-                # Verify password using shared security utilities (bcrypt)
-                return verify_password(password, user.password_hash)
+            # bcrypt takes ~0.2s: in a thread, or every other request waits for it.
+            stored_hash = await self._current_db_admin_hash(email)
+            if not stored_hash:
+                # Pad with bcrypt against a dummy hash to keep timing constant:
+                # otherwise emails without an admin password answer in ~1ms.
+                padding = await asyncio.to_thread(_timing_padding_hash)
+                await asyncio.to_thread(verify_password, password, padding)
+                return False
+            return await asyncio.to_thread(verify_password, password, stored_hash)
 
         except Exception as e:
             logger.exception(

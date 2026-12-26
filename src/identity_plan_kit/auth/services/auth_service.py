@@ -926,6 +926,8 @@ class AuthService:
     ) -> bool:
         """Set password for a user (typically for admin panel access)."""
         self._validate_password(password)
+        # bcrypt takes ~0.2s: in a thread, or every other request waits for it.
+        hashed = await asyncio.to_thread(hash_password, password)
 
         async with self._create_uow() as uow:
             user = await uow.users.get_by_id(user_id, for_update=True)
@@ -951,7 +953,6 @@ class AuthService:
                         "Password can only be set for users with admin role"
                     )
 
-            hashed = hash_password(password)
             success = await uow.users.set_password_hash(user_id, hashed)
 
             if success:
@@ -980,13 +981,14 @@ class AuthService:
 
             if password_hash is None:
                 # Pad with bcrypt against a dummy hash to keep timing constant.
-                verify_password(password, _timing_padding_hash())
+                padding = await asyncio.to_thread(_timing_padding_hash)
+                await asyncio.to_thread(verify_password, password, padding)
                 user = await uow.users.get_by_id(user_id)
                 if user is None:
                     raise UserNotFoundError()
                 return False
 
-            return verify_password(password, password_hash)
+            return await asyncio.to_thread(verify_password, password, password_hash)
 
     async def clear_user_password(
         self,

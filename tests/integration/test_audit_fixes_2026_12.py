@@ -717,6 +717,147 @@ class TestAdminLogin:
             assert set(client.cookies.keys()) == {"mine"}
 
 
+class TestAdminSessionsEndOnTheServer:
+    """The cookie is only signed, so each test replays a copy of it."""
+
+    async def _open_with(self, app: FastAPI, cookies: dict[str, str]) -> int:
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test", cookies=cookies
+        ) as thief:
+            return (await thief.get("/admin/")).status_code
+
+    @pytest.mark.parametrize("who", [ROOT, VIEWER])
+    async def test_a_copied_cookie_dies_on_sign_out(
+        self, world: World, app: FastAPI, client: AsyncClient, who: tuple[str, str]
+    ) -> None:
+        await world.viewer()
+        assert await admin_login(client, who)
+        copy = dict(client.cookies)
+        assert await self._open_with(app, copy) == 200
+        await client.get("/admin/logout")
+        assert await self._open_with(app, copy) == 302
+
+    async def test_signing_out_leaves_other_sessions_alone(
+        self, app: FastAPI, client: AsyncClient
+    ) -> None:
+        assert await admin_login(client)
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as other:
+            assert await admin_login(other)
+            await client.get("/admin/logout")
+            assert (await other.get("/admin/")).status_code == 200
+
+    async def test_a_new_superadmin_password_ends_the_session(
+        self, app: FastAPI, client: AsyncClient, backend: AdminAuthBackend
+    ) -> None:
+        from pydantic import SecretStr
+
+        assert await admin_login(client)
+        backend._admin_password = SecretStr("Changed-password-456!")
+        assert await self._open_with(app, dict(client.cookies)) == 302
+
+    @pytest.mark.parametrize("new_password", ["Changed-password-456!", None])
+    async def test_a_changed_or_removed_database_password_ends_the_session(
+        self, world: World, client: AsyncClient, new_password: str | None
+    ) -> None:
+        user_id = await world.viewer()
+        assert await admin_login(client, VIEWER)
+        if new_password:
+            await world.auth.set_user_password(user_id, new_password)
+        else:
+            await world.auth.clear_user_password(user_id)
+        assert (await client.get("/admin/")).status_code == 302
+
+    async def test_a_store_outage_denies_but_keeps_the_session(self, client: AsyncClient) -> None:
+        assert await admin_login(client)
+        store = RedisStateStore()
+        store._client = MagicMock()
+        store._circuit_state = RedisCircuitState.OPEN
+        store._circuit_opened_at = datetime.now(UTC)
+        with patch("identity_plan_kit.admin.auth.get_state_store", return_value=store):
+            assert (await client.get("/admin/")).status_code == 302
+        assert (await client.get("/admin/")).status_code == 200
+
+
+class TestPasswordHashingLeavesTheEventLoopFree:
+    async def test_other_work_runs_during_a_sign_in(
+        self, world: World, client: AsyncClient
+    ) -> None:
+        import threading
+
+        from identity_plan_kit.shared import security
+
+        await world.viewer()
+        threads: list[bool] = []
+        real = security.verify_password
+
+        def spy(plain: str, hashed: str) -> bool:
+            threads.append(threading.current_thread() is threading.main_thread())
+            return real(plain, hashed)
+
+        with patch("identity_plan_kit.shared.security.verify_password", spy):
+            assert await admin_login(client, VIEWER)
+            await admin_login(client, ("nobody@example.com", "wrong"))
+        assert threads == [False, False]
+
+
+class TestAdminExport:
+    async def test_a_formula_in_an_email_is_exported_as_text(
+        self, world: World, client: AsyncClient
+    ) -> None:
+        await world.user(email="=1+1@example.com")
+        await world.user(email="plain@example.com")
+        assert await admin_login(client)
+        csv_text = (await client.get("/admin/user-model/export/csv")).text
+        assert "'=1+1@example.com" in csv_text
+        assert "plain@example.com" in csv_text
+        assert "'plain" not in csv_text
+
+    @pytest.mark.parametrize(
+        ("cell", "expected"),
+        [("=1", "'=1"), ("@x", "'@x"), ("\t=1", "'\t=1"), ("-1", "-1"), ("a=1", "a=1"), ("", "")],
+    )
+    def test_numbers_and_plain_text_stay_as_they_are(self, cell: str, expected: str) -> None:
+        from identity_plan_kit.admin.csv_export import as_text
+
+        assert as_text(cell) == expected
+
+
+class TestSecretsStayPrivate:
+    async def test_token_and_profile_responses_are_not_cached(
+        self, world: World, client: AsyncClient
+    ) -> None:
+        refresh = await world.login(await world.user())
+        response = await client.post("/auth/refresh", cookies={"refresh_token": refresh})
+        assert response.status_code == 200, response.text
+        assert response.headers["cache-control"] == "no-store"
+        token = response.json()["data"]["accessToken"]
+        me = await client.get("/auth/me", headers={"Authorization": f"Bearer {token}"})
+        assert me.status_code == 200
+        assert me.headers["cache-control"] == "no-store"
+
+    @pytest.mark.parametrize(
+        "bad", [{"secret_key": "short-hunter2"}, {"admin_password": "long-hunter2-password"}]
+    )
+    def test_a_bad_setting_does_not_print_secrets(self, bad: dict[str, str]) -> None:
+        with pytest.raises(ValueError) as error:  # noqa: PT011
+            make_config("postgresql+asyncpg://u:db-hunter2@h/d", **bad)
+        assert "hunter2" not in str(error.value)
+
+    def test_repr_hides_connection_passwords(self) -> None:
+        config = make_config(
+            "postgresql+asyncpg://u:db-hunter2@h/d", redis_url="redis://:redis-hunter2@h/0"
+        )
+        assert "hunter2" not in repr(config)
+
+    def test_weak_production_settings_are_named_without_values(self) -> None:
+        weak = {"admin_email": "a@example.com", "admin_password": "hunter2-x", "secret_key": "a" * 32}
+        problems = make_config("postgresql+asyncpg://h/d", environment="production", **weak)
+        text = " ".join(problems.weak_production_settings())
+        assert all(name in text for name in ("cookie_secure", "secret_key", "admin_password"))
+        assert "hunter2" not in text
+        assert make_config("postgresql+asyncpg://h/d", **weak).weak_production_settings() == []
+
+
 # =============================================================================
 # Admin forms
 # =============================================================================

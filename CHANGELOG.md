@@ -7,6 +7,23 @@ data. Lines marked **Action** need something from you.
 
 ## [Unreleased]
 
+## [1.12.2] - 2026-12-26
+
+- **Security:** signing out of the admin panel ends the session on the server, and changing an
+  admin's password ends their sessions. Before, a copied cookie worked until it expired (8 hours).
+  Everyone signed in to the panel signs in once more. **Action:** the panel now needs the state
+  store on every page, so with several workers or instances set `IPK_REDIS_URL`. If you set
+  `backend.middlewares = []`, pass your cookie's lifetime as `session_max_age_seconds`.
+- **Security:** an invalid setting no longer prints secrets into the startup error (a short
+  `secret_key` or `admin_password` was shown in full), and `repr(config)` hides `database_url` and
+  `redis_url`.
+- **Security:** CSV exports from the admin panel escape cells a spreadsheet would run as formulas.
+- Password hashing runs in a thread. Before, each admin sign-in attempt froze all other requests of
+  that worker for about 0.2 seconds.
+- `/auth` responses are sent with `Cache-Control: no-store`.
+- In production, a warning (`weak_production_settings`) names `cookie_secure=False`, a `secret_key`
+  that repeats a few characters and an `admin_password` under 16 characters.
+
 ## [1.12.1] - 2026-12-23
 
 - `GracefulShutdownMiddleware` is now plain ASGI middleware instead of Starlette's

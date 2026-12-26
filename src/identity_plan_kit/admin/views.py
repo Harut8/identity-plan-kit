@@ -18,8 +18,10 @@ from sqladmin import Admin, ModelView
 from sqladmin.authorization import Action
 from sqlalchemy.exc import IntegrityError
 from starlette.requests import Request
+from starlette.responses import StreamingResponse
 from wtforms import validators
 
+from identity_plan_kit.admin.csv_export import escape_rows
 from identity_plan_kit.auth.domain.entities import TokenRevokeReason
 from identity_plan_kit.auth.models.refresh_token import RefreshTokenModel
 from identity_plan_kit.auth.models.user import UserModel
@@ -178,6 +180,15 @@ class BaseAdminView(ModelView):
         if action in _WRITE_ACTIONS and not self._is_superadmin(request):
             return False
         return super().has_permission(request, action, obj)
+
+    async def export_data(
+        self, data: list[Any], export_type: str = "csv", request: Request | None = None
+    ) -> StreamingResponse:
+        """Export records; CSV cells a spreadsheet would run as formulas are escaped."""
+        response = await super().export_data(data, export_type, request)
+        if export_type == "csv":
+            response.body_iterator = escape_rows(response.body_iterator)
+        return response
 
     async def on_model_change(
         self, data: dict[str, Any], model: Any, is_created: bool, request: Request

@@ -206,6 +206,9 @@ class IdentityPlanKit:
                 log_level=log_level,
             )
 
+        if weak := config.weak_production_settings():
+            logger.warning("weak_production_settings", problems=weak)
+
         # CONSTRUCT-at-init, CONNECT-at-startup:
         # Everything consumed at setup() time (router build, middleware/route
         # registration) must exist BEFORE setup() runs, so it is constructed

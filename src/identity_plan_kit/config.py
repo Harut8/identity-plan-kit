@@ -58,6 +58,11 @@ class Environment(str, Enum):
     PRODUCTION = "production"
 
 
+# Below these, a production config only gets a warning at startup.
+_MIN_SECRET_KEY_DISTINCT_CHARS = 10
+_MIN_PRODUCTION_ADMIN_PASSWORD = 16
+
+
 def _is_collection_annotation(annotation: object) -> bool:
     """
     Check whether a field annotation is (or contains) a collection type.
@@ -153,6 +158,8 @@ class IdentityPlanKitConfig(BaseSettings):
         env_file=os.getenv("IPK_ENV_FILE") or (".env.local", ".env"),
         env_file_encoding="utf-8",
         extra="ignore",
+        # A bad setting must not print the others (passwords) into the startup log.
+        hide_input_in_errors=True,
     )
 
     # Environment
@@ -176,6 +183,7 @@ class IdentityPlanKitConfig(BaseSettings):
     # Database
     database_url: str = Field(
         ...,
+        repr=False,  # holds the password
         description="PostgreSQL async connection string",
         examples=["postgresql+asyncpg://user:pass@localhost:5432/db"],
     )
@@ -301,6 +309,7 @@ class IdentityPlanKitConfig(BaseSettings):
     # Redis (for distributed deployments)
     redis_url: str | None = Field(
         default=None,
+        repr=False,  # holds the password
         description="Redis URL for distributed state storage (OAuth CSRF tokens). "
         "Required for multi-instance deployments. "
         "Example: redis://localhost:6379/0",
@@ -632,6 +641,24 @@ class IdentityPlanKitConfig(BaseSettings):
     def is_production(self) -> bool:
         """Check if running in production mode."""
         return self.environment == Environment.PRODUCTION
+
+    def weak_production_settings(self) -> list[str]:
+        """Settings that are accepted but unsafe in production, for the startup log."""
+        if not self.is_production:
+            return []
+        problems = []
+        if not self.cookie_secure:
+            problems.append("cookie_secure is off: sign-in cookies are sent over plain http")
+        if len(set(self.secret_key.get_secret_value())) < _MIN_SECRET_KEY_DISTINCT_CHARS:
+            problems.append("secret_key repeats a few characters: use secrets.token_urlsafe(64)")
+        if (
+            self.admin_password is not None
+            and len(self.admin_password.get_secret_value()) < _MIN_PRODUCTION_ADMIN_PASSWORD
+        ):
+            problems.append(
+                f"admin_password is shorter than {_MIN_PRODUCTION_ADMIN_PASSWORD} characters"
+            )
+        return problems
 
     @classmethod
     def from_env(

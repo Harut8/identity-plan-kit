@@ -82,10 +82,15 @@ IPK_REQUIRE_REDIS=true  # Fail-fast if Redis unavailable
 `AdminAuthBackend` brings its own session cookie (`ipk_admin_session`: HttpOnly, Strict, limited to
 the panel's path, Secure on https, 8 hours; change it with `session_max_age_seconds`). Behind a TLS
 proxy, forward the scheme (uvicorn `--proxy-headers`), or the cookie is not Secure. If your app runs
-its own `SessionMiddleware` for the panel, set `backend.middlewares = []`.
+its own `SessionMiddleware` for the panel, set `backend.middlewares = []`. and pass the
+same lifetime as `session_max_age_seconds`.
 
-Database admins are checked on every request: deactivating one, or taking the `admin` role away,
-closes their panel session. Saving a user as inactive also revokes their refresh tokens.
+Each sign-in is also recorded in the state store and checked on every request, so signing out or
+changing the password ends the session even for a copied cookie. With several workers or instances
+the panel therefore needs `IPK_REDIS_URL`; while Redis is down, nobody can open it.
+
+Database admins are checked on every request: deactivating one, changing their password, or taking
+the `admin` role away, closes their panel session. Saving a user as inactive also revokes their refresh tokens.
 
 ### Token Theft Protection
 

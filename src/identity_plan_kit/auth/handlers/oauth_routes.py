@@ -58,6 +58,11 @@ _KNOWN_OAUTH_ERRORS: frozenset[str] = frozenset(
 )
 
 
+def _no_store(response: Response) -> None:
+    """Tokens and profiles must not stay in a browser, proxy or CDN cache (RFC 6749 §5.1)."""
+    response.headers["Cache-Control"] = "no-store"
+
+
 def create_auth_router(config: IdentityPlanKitConfig) -> APIRouter:
     """
     Create authentication router with all OAuth endpoints.
@@ -68,7 +73,7 @@ def create_auth_router(config: IdentityPlanKitConfig) -> APIRouter:
     Returns:
         FastAPI router with auth endpoints
     """
-    router = APIRouter(tags=["auth"])
+    router = APIRouter(tags=["auth"], dependencies=[Depends(_no_store)])
 
     rate_limiter = get_rate_limiter()
     # NOTE: Don't capture state_store here - get it lazily inside each endpoint
