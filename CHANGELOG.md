@@ -7,6 +7,12 @@ data. Lines marked **Action** need something from you.
 
 ## [Unreleased]
 
+## [1.12.3] - 2026-12-27
+
+- **Security:** the admin panel's login lockout could be bypassed by sending guesses in parallel:
+  all of them passed the check before any had failed. Each attempt is now counted before the
+  password is checked, so only `max_attempts` passwords are checked per window. No action needed.
+
 ## [1.12.2] - 2026-12-26
 
 - **Security:** signing out of the admin panel ends the session on the server, and changing an

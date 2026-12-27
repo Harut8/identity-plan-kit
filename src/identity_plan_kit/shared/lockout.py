@@ -223,12 +223,67 @@ class LockoutManager:
                 )
             # Lockout expired, will be cleaned up naturally by TTL
 
+    async def _count_attempt(self, identifier: str, ip_address: str | None) -> int:
+        """Atomically count one attempt and return the effective attempt count."""
+        key = self._make_key(identifier, ip_address)
+        ttl_seconds = self._config.attempt_window_seconds
+
+        current_attempts = await self._store.increment(key, ttl_seconds=ttl_seconds)
+
+        # Always also track an email-only counter so an attacker rotating IPs
+        # cannot stay below the per-(email, ip) threshold indefinitely. We
+        # bump both, then take the higher one as the effective attempt count.
+        # Skipped when ip_address is None (key already equals the email-only key).
+        if ip_address and self._config.track_by_ip:
+            identifier_only_key = self._make_key(identifier)
+            id_only_attempts = await self._store.increment(
+                identifier_only_key, ttl_seconds=ttl_seconds
+            )
+            current_attempts = max(current_attempts, id_only_attempts)
+
+        return current_attempts
+
+    async def reserve_attempt(
+        self,
+        identifier: str,
+        ip_address: str | None = None,
+    ) -> int:
+        """
+        Count an attempt before the password is checked.
+
+        ``check_lockout`` followed by ``record_failure`` lets parallel guesses all
+        pass the check while none has failed yet. Counting first means at most
+        ``max_attempts`` of them get through per window. Afterwards call
+        ``clear_failures`` on success, or ``record_failure`` with the returned
+        count as ``attempts`` on failure.
+
+        Args:
+            identifier: Email or user identifier
+            ip_address: Client IP address
+
+        Returns:
+            The attempt count, including this one.
+
+        Raises:
+            AccountLockedError: If more than ``max_attempts`` were made in the window
+        """
+        attempts = await self._count_attempt(identifier, ip_address)
+        if attempts > self._config.max_attempts:
+            raise AccountLockedError(
+                identifier=identifier,
+                unlock_at=datetime.now(UTC)
+                + timedelta(seconds=self._config.lockout_duration_seconds),
+                failed_attempts=attempts,
+            )
+        return attempts
+
     async def record_failure(
         self,
         identifier: str,
         ip_address: str | None = None,
         reason: str = "unknown",
         user_agent: str | None = None,
+        attempts: int | None = None,
     ) -> int:
         """
         Record a failed authentication attempt.
@@ -243,6 +298,8 @@ class LockoutManager:
             ip_address: Client IP address
             reason: Reason for failure (for audit logging)
             user_agent: Client user agent
+            attempts: Count returned by ``reserve_attempt``; the attempt is then
+                not counted again
 
         Returns:
             Current failure count for non-lockout-triggering attempts.
@@ -253,22 +310,11 @@ class LockoutManager:
         Raises:
             AccountLockedError: If this failure triggers a lockout
         """
-        key = self._make_key(identifier, ip_address)
-        ttl_seconds = self._config.attempt_window_seconds
         safe_reason = _sanitize_reason(reason)
 
-        current_attempts = await self._store.increment(key, ttl_seconds=ttl_seconds)
-
-        # Always also track an email-only counter so an attacker rotating IPs
-        # cannot stay below the per-(email, ip) threshold indefinitely. We
-        # bump both, then take the higher one as the effective attempt count.
-        # Skipped when ip_address is None (key already equals the email-only key).
-        if ip_address and self._config.track_by_ip:
-            identifier_only_key = self._make_key(identifier)
-            id_only_attempts = await self._store.increment(
-                identifier_only_key, ttl_seconds=ttl_seconds
-            )
-            current_attempts = max(current_attempts, id_only_attempts)
+        current_attempts = (
+            attempts if attempts is not None else await self._count_attempt(identifier, ip_address)
+        )
 
         # Log the failed attempt
         audit_failed_login_attempt(

@@ -313,6 +313,46 @@ class TestConcurrency(TestLockoutManager):
         assert all(r == "blocked" for r in results)
 
 
+class TestReserveAttempt(TestLockoutManager):
+    """Attempts counted before the password is checked."""
+
+    async def test_parallel_reservations_stop_at_max_attempts(self, manager: LockoutManager):
+        results = await asyncio.gather(
+            *[manager.reserve_attempt("user@example.com", "203.0.113.9") for _ in range(10)],
+            return_exceptions=True,
+        )
+
+        assert sorted(r for r in results if isinstance(r, int)) == [1, 2, 3]
+        assert sum(isinstance(r, AccountLockedError) for r in results) == 7
+
+    async def test_rotating_ips_does_not_get_more_attempts(self, manager: LockoutManager):
+        for i in range(3):
+            await manager.reserve_attempt("user@example.com", f"203.0.113.{i}")
+
+        with pytest.raises(AccountLockedError):
+            await manager.reserve_attempt("user@example.com", "203.0.113.99")
+
+    async def test_recording_a_reserved_attempt_does_not_count_it_twice(
+        self, manager: LockoutManager
+    ):
+        email = "user@example.com"
+        attempts = await manager.reserve_attempt(email)
+
+        assert await manager.record_failure(email, attempts=attempts) == 1
+        assert await manager.get_failure_count(email) == 1
+
+    async def test_last_reserved_attempt_triggers_the_lockout(self, manager: LockoutManager):
+        email = "user@example.com"
+        for _ in range(2):
+            await manager.record_failure(email)
+        attempts = await manager.reserve_attempt(email)
+
+        with pytest.raises(AccountLockedError):
+            await manager.record_failure(email, attempts=attempts)
+        with pytest.raises(AccountLockedError):
+            await manager.check_lockout(email)
+
+
 class TestDefaultConfig:
     """Test default lockout configuration."""
 

@@ -210,6 +210,9 @@ class AdminAuthBackend(AuthenticationBackend):
         # admin-login surface free of timing oracles for locked emails.
         try:
             await lockout.check_lockout(email_str, ip_address)
+            # Counted before the password work, or parallel guesses would all
+            # pass the check above.
+            attempts = await lockout.reserve_attempt(email_str, ip_address)
         except AccountLockedError:
             logger.warning(
                 "admin_login_locked",
@@ -256,6 +259,7 @@ class AdminAuthBackend(AuthenticationBackend):
                 email_str,
                 ip_address,
                 reason="admin_login_failed",
+                attempts=attempts,
             )
         return False
 
