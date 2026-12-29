@@ -7,6 +7,12 @@ data. Lines marked **Action** need something from you.
 
 ## [Unreleased]
 
+## [1.12.4] - 2026-12-29
+
+- **Docs:** the package page now links to the homepage, source, changelog and issues; the clone
+  command and the `env.py` example link work; the README explains how IdentityPlanKit differs from
+  ShipyKit. No code changes, no action needed.
+
 ## [1.12.3] - 2026-12-27
 
 - **Security:** the admin panel's login lockout could be bypassed by sending guesses in parallel:

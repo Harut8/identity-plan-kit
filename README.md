@@ -2,6 +2,9 @@
 
 Modern FastAPI library for authentication, RBAC, subscription plans, and usage tracking.
 
+> **Want the whole backend, not just the library?** [ShipyKit](https://shipykit.com/?ref=ipk-readme) is a paid FastAPI
+> boilerplate for SaaS and AI backends, built on this library by the same author. [See what it adds](#identityplankit-or-shipykit).
+
 ## Features
 
 - **OAuth Authentication**: Google OAuth (extensible for other providers)
@@ -498,7 +501,7 @@ One `alembic upgrade heads` then runs IPK's migrations and yours, in one version
    alembic upgrade heads
    ```
 
-A full `env.py` is in [`examples/integration/sample_alembic_env.py`](examples/integration/sample_alembic_env.py).
+A full `env.py` is in [`examples/integration/sample_alembic_env.py`](https://github.com/Harut8/identity-plan-kit/blob/main/examples/integration/sample_alembic_env.py).
 [ShipyKit](https://shipykit.com) runs IPK this way.
 
 > **Don't autogenerate IPK's tables into your own migrations.** A copy skips IPK's seed
@@ -513,7 +516,7 @@ A full `env.py` is in [`examples/integration/sample_alembic_env.py`](examples/in
 | `ipk_002` to `ipk_009` | Password hash, profile fields, user metadata, timestamps, refresh-token `revoked_reason` and `family_id` |
 | `ipk_010_align_schema` | The schema exactly as the models declare it: foreign-key `ON DELETE` rules, indexes, constraint names |
 
-[CHANGELOG.md](CHANGELOG.md) lists each release's migrations, the locks they take, and
+[CHANGELOG.md](https://github.com/Harut8/identity-plan-kit/blob/main/CHANGELOG.md) lists each release's migrations, the locks they take, and
 whether their downgrade loses data. Migrations only ship in minor and major releases, never
 in a patch. A new IPK feature (another sign-in provider, a new quota type) arrives the same
 way: upgrade the package, apply its migrations on the next deploy.
@@ -777,11 +780,27 @@ deleted = await kit.cleanup_expired_tokens()
 print(f"Cleaned up {deleted} expired tokens")
 ```
 
+## IdentityPlanKit or ShipyKit?
+
+IdentityPlanKit is free, MIT licensed and complete on its own: add it to a FastAPI app you already have.
+[ShipyKit](https://shipykit.com/?ref=ipk-readme) is a paid, ready-made backend that already has it wired in.
+
+| | IdentityPlanKit | ShipyKit |
+|---|---|---|
+| **What you get** | A Python package | The source code of a full FastAPI backend |
+| **Google sign-in, roles, plans, usage limits** | Yes | Yes, through IdentityPlanKit |
+| **Payments** | You connect your provider's webhooks | Polar or Stripe billing |
+| **Background jobs** | No | Yes, stored in Postgres |
+| **Deployment** | You set it up | Docker and nginx, one-command deploy to your own server |
+| **Coding agents** | No | Set up for Claude Code |
+| **Frontend** | No | No |
+| **Price** | Free | One-time payment |
+
 ## Development
 
 ```bash
 # Clone repository
-git clone https://github.com/yourusername/identity-plan-kit.git
+git clone https://github.com/Harut8/identity-plan-kit.git
 cd identity-plan-kit
 
 # Install with dev dependencies
