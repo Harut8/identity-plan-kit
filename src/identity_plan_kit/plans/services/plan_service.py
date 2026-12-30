@@ -5,6 +5,7 @@ import hashlib
 import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from datetime import date
 from typing import Any, TypeVar
 from uuid import UUID
@@ -16,11 +17,12 @@ from identity_plan_kit.config import IdentityPlanKitConfig
 from identity_plan_kit.plans.cache.plan_cache import PlanCache
 from identity_plan_kit.plans.cache.user_plan_cache import UserPlanCache
 from identity_plan_kit.plans.domain.entities import (
+    CREDITS_FEATURE_CODE,
     Feature,
     Plan,
+    PlanLimit,
     UserPlan,
     find_invalid_custom_limits,
-    parse_period,
 )
 from identity_plan_kit.plans.domain.exceptions import (
     FeatureNotAvailableError,
@@ -39,6 +41,7 @@ from identity_plan_kit.plans.dto.usage import UsageInfo
 from identity_plan_kit.plans.repositories.usage_repo import (
     QuotaExceededInRepoError,
     period_range,
+    utc_today,
 )
 from identity_plan_kit.plans.uow import PlansUnitOfWork
 from identity_plan_kit.shared.exceptions import ValidationError
@@ -114,39 +117,114 @@ def _remaining(limit: int, used: int) -> int:
     return -1 if limit == -1 else max(0, limit - used)
 
 
+def _usage_info(user_plan: UserPlan, limit: PlanLimit, used: int, today: date) -> UsageInfo:
+    """Usage of one limit in the period that contains ``today``."""
+    # Explicit None check: a custom limit of 0 is a limit.
+    custom_limit = user_plan.get_custom_limit(limit.feature_code)
+    effective_limit = custom_limit if custom_limit is not None else limit.limit
+    period_start, period_end = period_range(limit.period, on=today, anchor=user_plan.started_at)
+    return UsageInfo(
+        feature_code=limit.feature_code,
+        used=used,
+        limit=effective_limit,
+        period=limit.period.value if limit.period else None,
+        remaining=_remaining(effective_limit, used),
+        period_start=period_start,
+        period_end=period_end,
+    )
+
+
+def _credit_pool(user_plan: UserPlan, plan: Plan, limit: PlanLimit) -> PlanLimit | None:
+    """The credits limit this feature also charges, or None when it costs no credits.
+
+    Fails closed: a plan that has the feature but no credits limit doesn't grant it.
+    """
+    if limit.credit_cost is None:
+        return None
+    pool = plan.get_feature_limit(CREDITS_FEATURE_CODE)
+    if pool is None:
+        logger.warning(
+            "credits_limit_missing",
+            feature=limit.feature_code,
+            plan_code=user_plan.plan_code,
+        )
+        raise FeatureNotAvailableError(limit.feature_code, user_plan.plan_code)
+    return pool
+
+
+def _usage_info_to_cached(info: UsageInfo) -> dict[str, object]:
+    """JSON payload of a charge's result, for idempotency replays."""
+    return {
+        "feature_code": info.feature_code,
+        "used": info.used,
+        "limit": info.limit,
+        "period": info.period,
+        "remaining": info.remaining,
+        "period_end": info.period_end.isoformat() if info.period_end else None,
+        "credit_cost": info.credit_cost,
+        "credits": _usage_info_to_cached(info.credits) if info.credits else None,
+    }
+
+
 def _usage_info_from_cached(cached: dict[str, object], feature_code: str) -> UsageInfo | None:
     """
     Rebuild a ``UsageInfo`` from a cached idempotency payload.
 
     The payload comes back from the state store as untyped JSON; an
     unexpected shape degrades to a cache miss (``None``) instead of crashing
-    or constructing a ``UsageInfo`` with wrongly-typed fields.
+    or constructing a ``UsageInfo`` with wrongly-typed fields. Payloads written
+    by the previous version lack the period end and the credits fields.
     """
     used = cached.get("used", 0)
     limit = cached.get("limit", 0)
     remaining = cached.get("remaining", 0)
     period = cached.get("period")
+    period_end = cached.get("period_end")
+    credit_cost = cached.get("credit_cost")
+    credits_payload = cached.get("credits")
     if not (
         isinstance(used, int)
         and isinstance(limit, int)
         and isinstance(remaining, int)
         and (period is None or isinstance(period, str))
+        and (period_end is None or isinstance(period_end, str))
+        and (credit_cost is None or isinstance(credit_cost, int))
     ):
         return None
+
+    try:
+        end = date.fromisoformat(period_end) if period_end else None
+    except ValueError:
+        return None
+
+    pool: UsageInfo | None = None
+    if credits_payload is not None:
+        if not isinstance(credits_payload, dict):
+            return None
+        pool = _usage_info_from_cached(
+            {str(key): value for key, value in credits_payload.items()}, CREDITS_FEATURE_CODE
+        )
+        if pool is None:
+            return None
+
     return UsageInfo(
         feature_code=feature_code,
         used=used,
         limit=limit,
         period=period,
         remaining=remaining,
+        period_end=end,
+        credit_cost=credit_cost,
+        credits=pool,
     )
 
 
 class PlanService:
     """Service for plan and usage operations.
 
-    Plan management methods (assign_plan, cancel_plan, extend_plan, update_plan_limits,
-    reset_usage) are **privileged operations** that modify user subscriptions.
+    Plan management methods (assign_plan, change_plan, cancel_plan, resume_plan,
+    extend_plan, update_plan_limits, reset_usage) are **privileged operations** that
+    modify user subscriptions.
 
     **SECURITY: Authorization Responsibility**
 
@@ -244,7 +322,8 @@ class PlanService:
             logger.warning(
                 "plan_service_no_authorization_callback",
                 operations=(
-                    "assign_plan, cancel_plan, extend_plan, update_plan_limits, reset_usage"
+                    "assign_plan, change_plan, cancel_plan, resume_plan, extend_plan, "
+                    "update_plan_limits, reset_usage"
                 ),
                 message=(
                     "PlanService has no authorization_callback configured. "
@@ -473,8 +552,7 @@ class PlanService:
                 if user_plan.is_expired:
                     await self._user_plan_cache.invalidate(user_id)
                     return False
-                limit = plan.get_feature_limit(feature_code)
-                return limit is not None
+                return self._grants(user_plan, plan, feature_code)
 
             async with self._create_uow(session=session, auto_commit=False) as uow:
                 # Fetch from database and cache
@@ -490,13 +568,24 @@ class PlanService:
             if session is None:
                 await self._cache_user_plan(user_id, user_plan, plan, fetch_ts)
 
-            # Extract limit from already-loaded plan (no extra query needed)
-            return plan.get_feature_limit(feature_code) is not None
+            return self._grants(user_plan, plan, feature_code)
 
         except (UserPlanNotFoundError, FeatureNotAvailableError):
             # Expected business exceptions - user doesn't have access
             return False
         # Other exceptions (DB errors, etc.) propagate to caller
+
+    def _grants(self, user_plan: UserPlan, plan: Plan, feature_code: str) -> bool:
+        """Whether the plan grants the feature, from already-loaded data.
+
+        Raises:
+            FeatureNotAvailableError: The feature costs credits and the plan has none
+        """
+        limit = plan.get_feature_limit(feature_code)
+        if limit is None:
+            return False
+        _credit_pool(user_plan, plan, limit)
+        return True
 
     async def check_and_consume_quota(
         self,
@@ -538,6 +627,14 @@ class PlanService:
 
         P0 FIX: Uses atomic check-and-consume to prevent TOCTOU race conditions.
         Two concurrent requests cannot both pass the quota check anymore.
+
+        **Credits:**
+
+        A feature with a ``credit_cost`` charges two counters, both or neither:
+        its own by ``amount``, and the plan's ``credits`` limit by
+        ``amount * credit_cost``. ``usage_info.credits`` is the pool afterwards.
+        When the pool runs out, ``QuotaExceededError`` names the feature
+        ``"credits"``. For a variable cost, charge ``"credits"`` itself.
 
         **Idempotency Support:**
 
@@ -590,8 +687,9 @@ class PlanService:
         Raises:
             UserPlanNotFoundError: If user has no active plan
             PlanExpiredError: If plan has expired
-            FeatureNotAvailableError: If feature not in plan
-            QuotaExceededError: If quota would be exceeded
+            FeatureNotAvailableError: If feature not in plan, or it costs credits
+                and the plan has no ``credits`` limit
+            QuotaExceededError: If quota or credits would be exceeded
             ValidationError: If amount is not a positive integer, or if
                 idempotency_key is combined with an external session
         """
@@ -697,64 +795,33 @@ class PlanService:
                     if limit is None:
                         raise FeatureNotAvailableError(feature_code, user_plan.plan_code)
 
-                    # Check for custom limit override
-                    custom_limit = user_plan.get_custom_limit(feature_code)
-                    effective_limit = custom_limit if custom_limit is not None else limit.limit
-
-                    # Atomic check-and-consume (fixes TOCTOU race condition)
-                    period_start, _ = period_range(limit.period)
-                    try:
-                        new_usage = await uow.usage.atomic_check_and_consume(
-                            user_plan_id=user_plan.id,
-                            feature_id=limit.feature_id,
-                            amount=amount,
-                            limit=effective_limit,
-                            period=limit.period,
-                        )
-                    except QuotaExceededInRepoError as e:
-                        logger.warning(
-                            "quota_exceeded",
-                            user_id=str(user_id),
-                            feature=feature_code,
-                            used=e.current_usage,
-                            limit=e.limit,
-                            requested=e.requested,
-                        )
-                        raise QuotaExceededError(
-                            feature_code=feature_code,
-                            limit=e.limit,
-                            used=e.current_usage,
-                            period=limit.period.value if limit.period else None,
-                        ) from e
-
-                    # UoW commits automatically
-                    if effective_limit == -1:
-                        logger.debug(
-                            "quota_consumed_unlimited",
-                            user_id=str(user_id),
-                            feature=feature_code,
-                            amount=amount,
+                    pool = _credit_pool(user_plan, plan, limit)
+                    cost = limit.credit_cost
+                    # One day for both counters and the result.
+                    today = utc_today()
+                    if pool is None or cost is None:
+                        if feature_code == CREDITS_FEATURE_CODE:
+                            await uow.usage.lock_counters(user_plan.id)
+                        usage_info = await self._consume(
+                            uow, user_id, user_plan, limit, amount, today
                         )
                     else:
-                        logger.info(
-                            "quota_consumed",
-                            user_id=str(user_id),
-                            feature=feature_code,
-                            amount=amount,
-                            used=new_usage,
-                            limit=effective_limit,
+                        # All or nothing, also when an external session's owner
+                        # catches the error and commits.
+                        async with uow.session.begin_nested():
+                            await uow.usage.lock_counters(user_plan.id)
+                            feature_charge = await self._consume(
+                                uow, user_id, user_plan, limit, amount, today
+                            )
+                            credits_charge = await self._consume(
+                                uow, user_id, user_plan, pool, amount * cost, today
+                            )
+                        usage_info = replace(
+                            feature_charge,
+                            credit_cost=cost,
+                            credits=credits_charge,
                         )
-
-                    usage_info = UsageInfo(
-                        feature_code=feature_code,
-                        used=new_usage,
-                        limit=effective_limit,
-                        period=limit.period.value if limit.period else None,
-                        remaining=_remaining(effective_limit, new_usage),
-                        user_plan_id=user_plan.id,
-                        feature_id=limit.feature_id,
-                        period_start=period_start,
-                    )
+                    # UoW commits automatically
             except PlanExpiredError:
                 # Cache invalidation happens AFTER the UoW exits and rolls back.
                 # The cache layer rejects stale writes via fetch-timestamp guards,
@@ -779,13 +846,7 @@ class PlanService:
                 try:
                     await idem_store.set(
                         cache_key,
-                        {
-                            "feature_code": usage_info.feature_code,
-                            "used": usage_info.used,
-                            "limit": usage_info.limit,
-                            "period": usage_info.period,
-                            "remaining": usage_info.remaining,
-                        },
+                        _usage_info_to_cached(usage_info),
                         ttl_seconds=self._config.quota_idempotency_ttl_seconds,
                     )
                     logger.debug(
@@ -812,6 +873,68 @@ class PlanService:
 
         return usage_info, True
 
+    async def _consume(
+        self,
+        uow: PlansUnitOfWork,
+        user_id: UUID,
+        user_plan: UserPlan,
+        limit: PlanLimit,
+        amount: int,
+        today: date,
+    ) -> UsageInfo:
+        """Charge one counter. The result names the charged row, for refunds."""
+        info = _usage_info(user_plan, limit, used=0, today=today)
+        try:
+            new_usage = await uow.usage.atomic_check_and_consume(
+                user_plan_id=user_plan.id,
+                feature_id=limit.feature_id,
+                amount=amount,
+                limit=info.limit,
+                period=limit.period,
+                anchor=user_plan.started_at,
+                on=today,
+            )
+        except QuotaExceededInRepoError as e:
+            logger.warning(
+                "quota_exceeded",
+                user_id=str(user_id),
+                feature=limit.feature_code,
+                used=e.current_usage,
+                limit=e.limit,
+                requested=e.requested,
+            )
+            raise QuotaExceededError(
+                feature_code=limit.feature_code,
+                limit=e.limit,
+                used=e.current_usage,
+                period=info.period,
+            ) from e
+
+        if info.limit == -1:
+            logger.debug(
+                "quota_consumed_unlimited",
+                user_id=str(user_id),
+                feature=limit.feature_code,
+                amount=amount,
+            )
+        else:
+            logger.info(
+                "quota_consumed",
+                user_id=str(user_id),
+                feature=limit.feature_code,
+                amount=amount,
+                used=new_usage,
+                limit=info.limit,
+            )
+
+        return replace(
+            info,
+            used=new_usage,
+            remaining=_remaining(info.limit, new_usage),
+            user_plan_id=user_plan.id,
+            feature_id=limit.feature_id,
+        )
+
     async def release_quota(
         self,
         user_id: UUID,
@@ -823,6 +946,9 @@ class PlanService:
         """
         Give back quota taken by :meth:`charge_quota`, e.g. when the work it paid for failed.
 
+        Release a charge once: releases are not deduplicated, so a second call
+        gives the quota (and credits) back again.
+
         Usage never goes below zero. Pass the same ``idempotency_key`` and
         ``amount`` the charge used: its cached result is dropped, so a retry
         with that key is charged again instead of replaying a success.
@@ -830,6 +956,10 @@ class PlanService:
         Pass the charge's own result as ``charge``. Without it the quota goes to
         the user's current plan and period, which is the wrong counter when the
         plan changed or a new day or month began while the work ran.
+
+        Credits come back with it: with ``charge``, what that charge took
+        (``amount * charge.credit_cost``); without, ``amount`` times the
+        feature's current cost.
 
         Example::
 
@@ -855,7 +985,8 @@ class PlanService:
 
         Raises:
             UserPlanNotFoundError: If user has no active plan (without ``charge``)
-            FeatureNotAvailableError: If feature not in plan (without ``charge``)
+            FeatureNotAvailableError: If feature not in plan, or it costs credits
+                and the plan has no ``credits`` limit (without ``charge``)
             ValidationError: If amount is not a positive integer, or ``charge``
                 is for another feature
         """
@@ -872,16 +1003,10 @@ class PlanService:
                 charge is not None
                 and charge.user_plan_id is not None
                 and charge.feature_id is not None
+                and charge.period_start is not None
+                and charge.period_end is not None
             ):
-                effective_limit = charge.limit
-                period = parse_period(charge.period)
-                new_usage = await uow.usage.release_usage(
-                    user_plan_id=charge.user_plan_id,
-                    feature_id=charge.feature_id,
-                    amount=amount,
-                    period=period,
-                    on=charge.period_start,
-                )
+                target = charge
             else:
                 plan_result = await uow.plans.get_user_active_plan_with_details(user_id)
                 if plan_result is None:
@@ -891,15 +1016,35 @@ class PlanService:
                 limit = plan.get_feature_limit(feature_code)
                 if limit is None:
                     raise FeatureNotAvailableError(feature_code, user_plan.plan_code)
-                custom_limit = user_plan.get_custom_limit(feature_code)
-                effective_limit = custom_limit if custom_limit is not None else limit.limit
-                period = limit.period
-
-                new_usage = await uow.usage.release_usage(
+                pool = _credit_pool(user_plan, plan, limit)
+                today = utc_today()
+                target = replace(
+                    _usage_info(user_plan, limit, used=0, today=today),
                     user_plan_id=user_plan.id,
                     feature_id=limit.feature_id,
-                    amount=amount,
-                    period=period,
+                )
+                if pool is not None:
+                    target = replace(
+                        target,
+                        credit_cost=limit.credit_cost,
+                        credits=replace(
+                            _usage_info(user_plan, pool, used=0, today=today),
+                            user_plan_id=user_plan.id,
+                            feature_id=pool.feature_id,
+                        ),
+                    )
+
+            # Same lock as charging, before any counter.
+            if target.user_plan_id is not None and (
+                target.credits is not None or feature_code == CREDITS_FEATURE_CODE
+            ):
+                await uow.usage.lock_counters(target.user_plan_id)
+            released = await self._release(uow, target, amount)
+            if target.credits is not None and target.credit_cost is not None:
+                released = replace(
+                    released,
+                    credit_cost=target.credit_cost,
+                    credits=await self._release(uow, target.credits, amount * target.credit_cost),
                 )
 
         # After commit, like the charge path writes it.
@@ -921,14 +1066,35 @@ class PlanService:
             user_id=str(user_id),
             feature=feature_code,
             amount=amount,
-            used=new_usage,
+            used=released.used,
+            credits_used=released.credits.used if released.credits else None,
+        )
+        return released
+
+    async def _release(self, uow: PlansUnitOfWork, row: UsageInfo, amount: int) -> UsageInfo:
+        """Give ``amount`` back to the counter that ``row`` names."""
+        if (
+            row.user_plan_id is None
+            or row.feature_id is None
+            or row.period_start is None
+            or row.period_end is None
+        ):
+            raise ValidationError(message="charge does not name the counter it was taken from")
+        new_usage = await uow.usage.release_usage(
+            user_plan_id=row.user_plan_id,
+            feature_id=row.feature_id,
+            amount=amount,
+            period_start=row.period_start,
+            period_end=row.period_end,
         )
         return UsageInfo(
-            feature_code=feature_code,
+            feature_code=row.feature_code,
             used=new_usage,
-            limit=effective_limit,
-            period=period.value if period else None,
-            remaining=_remaining(effective_limit, new_usage),
+            limit=row.limit,
+            period=row.period,
+            remaining=_remaining(row.limit, new_usage),
+            period_start=row.period_start,
+            period_end=row.period_end,
         )
 
     def _idempotency_store(self) -> StateStore | None:
@@ -999,7 +1165,14 @@ class PlanService:
             feature_code: Feature code
 
         Returns:
-            UsageInfo with current usage
+            UsageInfo with current usage, and the credit pool's in ``credits``
+            for a feature with a ``credit_cost``
+
+        Raises:
+            UserPlanNotFoundError: If user has no active plan
+            PlanExpiredError: If plan has expired
+            FeatureNotAvailableError: If feature not in plan, or it costs credits
+                and the plan has no ``credits`` limit
         """
         # Check user plan cache first
         cached_user_plan = await self._user_plan_cache.get(user_id)
@@ -1036,23 +1209,15 @@ class PlanService:
                 if limit is None:
                     raise FeatureNotAvailableError(feature_code, user_plan.plan_code)
 
-                current_usage = await uow.usage.get_current_usage(
-                    user_plan.id,
-                    limit.feature_id,
-                    limit.period,
-                )
-
-                # Use explicit None check to handle custom_limit=0 correctly
-                custom_limit = user_plan.get_custom_limit(feature_code)
-                effective_limit = custom_limit if custom_limit is not None else limit.limit
-
-                usage_info = UsageInfo(
-                    feature_code=feature_code,
-                    used=current_usage,
-                    limit=effective_limit,
-                    period=limit.period.value if limit.period else None,
-                    remaining=_remaining(effective_limit, current_usage),
-                )
+                pool = _credit_pool(user_plan, plan, limit)
+                today = utc_today()
+                usage_info = await self._current_usage(uow, user_plan, limit, today)
+                if pool is not None:
+                    usage_info = replace(
+                        usage_info,
+                        credit_cost=limit.credit_cost,
+                        credits=await self._current_usage(uow, user_plan, pool, today),
+                    )
         except PlanExpiredError:
             await self._user_plan_cache.invalidate(user_id)
             raise
@@ -1063,6 +1228,19 @@ class PlanService:
             await self._cache_user_plan(user_id, cached_user_plan_e, cached_plan_e, cached_fetch_ts)
 
         return usage_info
+
+    async def _current_usage(
+        self, uow: PlansUnitOfWork, user_plan: UserPlan, limit: PlanLimit, today: date
+    ) -> UsageInfo:
+        """One counter as it stands now."""
+        used = await uow.usage.get_current_usage(
+            user_plan.id,
+            limit.feature_id,
+            limit.period,
+            anchor=user_plan.started_at,
+            on=today,
+        )
+        return _usage_info(user_plan, limit, used, today)
 
     # =========================================================================
     # Plan Management Methods (for webhook/payment integration)
@@ -1127,7 +1305,9 @@ class PlanService:
         """
         Assign a user to a plan.
 
-        Use this when a payment webhook indicates a new subscription or upgrade.
+        Use this for a first purchase or a repurchase: it creates a new assignment,
+        so usage starts from zero and the reset day is ``started_at``. To switch
+        between paid plans, use :meth:`change_plan`, which keeps both.
         Optionally expires the current plan to prevent overlap.
 
         .. warning:: **SECURITY: Privileged Operation**
@@ -1264,6 +1444,91 @@ class PlanService:
         )
 
         return user_plan
+
+    async def change_plan(
+        self,
+        user_id: UUID,
+        plan_code: str,
+        ends_at: date | None = None,
+        custom_limits: dict[str, Any] | None = None,
+        session: AsyncSession | None = None,
+        auth_context: dict[str, Any] | None = None,
+    ) -> UserPlan:
+        """
+        Switch the user's active plan to another one, in place.
+
+        Use this for an upgrade or downgrade between paid plans. The assignment
+        keeps its id and ``started_at``, so usage counters and the reset day
+        carry over: 80 of 100 used becomes 80 of 500. After a downgrade below
+        what is already used, nothing remains until the next reset. A scheduled
+        cancellation is cleared. For a first purchase or a repurchase, use
+        :meth:`assign_plan`.
+
+        .. warning:: **SECURITY: Privileged Operation**
+
+            This method modifies a user's subscription. See :meth:`assign_plan`
+            for authorization requirements and ``auth_context`` usage.
+
+        Args:
+            user_id: User UUID
+            plan_code: Plan code to switch to
+            ends_at: New end date (None keeps the current one)
+            custom_limits: Custom limits for the new plan (None clears them)
+            session: Optional external session for transaction participation
+            auth_context: Optional dict with caller info for authorization callback
+
+        Returns:
+            Updated UserPlan entity
+
+        Raises:
+            UserPlanNotFoundError: If user has no active plan
+            PlanNotFoundError: If plan_code doesn't exist
+            InvalidPlanDatesError: If ends_at is before the plan's started_at
+            InvalidCustomLimitsError: If custom_limits values are invalid
+            PlanAuthorizationError: If authorization callback returns False
+        """
+        await self._check_authorization("change_plan", user_id, auth_context)
+        self._validate_custom_limits(custom_limits)
+
+        async with self._create_uow(session=session) as uow:
+            # Same lock as assign_plan: a concurrent assignment must not replace
+            # the row being changed.
+            await uow.plans.acquire_user_plan_assignment_lock(user_id)
+
+            plan = await uow.plans.get_plan_by_code(plan_code)
+            if plan is None:
+                raise PlanNotFoundError(plan_code)
+
+            user_plan = await uow.plans.get_user_active_plan(user_id, for_update=True)
+            if user_plan is None:
+                raise UserPlanNotFoundError()
+
+            new_ends_at = ends_at if ends_at is not None else user_plan.ends_at
+            self._validate_plan_dates(user_plan.started_at, new_ends_at)
+
+            updated_plan = await uow.plans.change_user_plan(
+                user_plan,
+                plan_id=plan.id,
+                plan_code=plan.code,
+                ends_at=new_ends_at,
+                custom_limits=custom_limits or {},
+            )
+
+        # After commit; with an external session the caller owns the
+        # transaction and must invalidate after committing.
+        if session is None:
+            await self._user_plan_cache.invalidate(user_id)
+
+        logger.info(
+            "plan_changed",
+            user_id=str(user_id),
+            user_plan_id=str(updated_plan.id),
+            from_plan_code=user_plan.plan_code,
+            plan_code=plan_code,
+            ends_at=str(updated_plan.ends_at),
+        )
+
+        return updated_plan
 
     async def cancel_plan(
         self,

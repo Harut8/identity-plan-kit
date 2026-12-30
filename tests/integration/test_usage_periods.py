@@ -106,6 +106,7 @@ class TestDailyPeriodBehavior:
                     amount=10,
                     limit=100,
                     period=PeriodType.DAILY,
+                    anchor=date.today(),
                 )
 
         # Verify the period boundaries
@@ -166,6 +167,7 @@ class TestDailyPeriodBehavior:
                     amount=50,
                     limit=100,
                     period=PeriodType.DAILY,
+                    anchor=date.today(),
                 )
 
         # Should start fresh today
@@ -179,7 +181,7 @@ class TestMonthlyPeriodBehavior:
         self,
         db_engine: AsyncEngine,
     ) -> None:
-        """Monthly period should use first and last day of current month."""
+        """A monthly period runs from the anchor day to the day before the next one."""
         session_factory = async_sessionmaker(
             db_engine,
             class_=AsyncSession,
@@ -201,6 +203,7 @@ class TestMonthlyPeriodBehavior:
                     amount=10,
                     limit=100,
                     period=PeriodType.MONTHLY,
+                    anchor=date.today(),
                 )
 
         # Verify the period boundaries
@@ -213,18 +216,12 @@ class TestMonthlyPeriodBehavior:
             )
             record = result.scalar_one()
 
-        today = date.today()
-        _, last_day = monthrange(today.year, today.month)
+        today = date.today()  # the anchor the call passed
+        year, month = (today.year, today.month + 1) if today.month < 12 else (today.year + 1, 1)
+        next_start = date(year, month, min(today.day, monthrange(year, month)[1]))
 
-        expected_start = today.replace(day=1)
-        expected_end = today.replace(day=last_day)
-
-        assert record.start_period == expected_start, (
-            f"Start should be first of month: {expected_start}"
-        )
-        assert record.end_period == expected_end, (
-            f"End should be last of month: {expected_end}"
-        )
+        assert record.start_period == today, f"Start should be the anchor day: {today}"
+        assert record.end_period == next_start - timedelta(days=1)
 
     async def test_monthly_usage_accumulates_within_month(
         self,
@@ -255,6 +252,7 @@ class TestMonthlyPeriodBehavior:
                         amount=20,
                         limit=100,
                         period=PeriodType.MONTHLY,
+                        anchor=date.today(),
                     )
                     assert new_usage == (i + 1) * 20
 
@@ -290,15 +288,13 @@ class TestMonthlyPeriodBehavior:
                     setup_session, f"monthly_iso_{id(db_engine)}"
                 )
 
-                # Create usage record for previous month
+                # Create usage record for the window that ended yesterday
                 today = date.today()
-                if today.month == 1:
-                    prev_month = today.replace(year=today.year - 1, month=12, day=1)
-                else:
-                    prev_month = today.replace(month=today.month - 1, day=1)
-
-                _, last_day = monthrange(prev_month.year, prev_month.month)
-                prev_month_end = prev_month.replace(day=last_day)
+                year, month = (
+                    (today.year, today.month - 1) if today.month > 1 else (today.year - 1, 12)
+                )
+                prev_month = date(year, month, min(today.day, monthrange(year, month)[1]))
+                prev_month_end = today - timedelta(days=1)
 
                 prev_usage = FeatureUsageModel(
                     user_plan_id=user_plan_id,
@@ -320,6 +316,7 @@ class TestMonthlyPeriodBehavior:
                     amount=50,
                     limit=100,
                     period=PeriodType.MONTHLY,
+                    anchor=date.today(),
                 )
 
         assert new_usage == 50, f"This month should start fresh, got {new_usage}"
@@ -354,6 +351,7 @@ class TestLifetimePeriodBehavior:
                     amount=10,
                     limit=100,
                     period=None,  # Lifetime
+                    anchor=date.today(),
                 )
 
         # Verify the period boundaries
@@ -397,6 +395,7 @@ class TestLifetimePeriodBehavior:
                     amount=30,
                     limit=100,
                     period=None,
+                    anchor=date.today(),
                 )
                 assert new_usage == 30
 
@@ -410,6 +409,7 @@ class TestLifetimePeriodBehavior:
                     amount=40,
                     limit=100,
                     period=None,
+                    anchor=date.today(),
                 )
                 assert new_usage == 70
 
@@ -423,6 +423,7 @@ class TestLifetimePeriodBehavior:
                     amount=30,
                     limit=100,
                     period=None,
+                    anchor=date.today(),
                 )
                 assert new_usage == 100
 
@@ -434,6 +435,7 @@ class TestLifetimePeriodBehavior:
                         amount=1,
                         limit=100,
                         period=None,
+                        anchor=date.today(),
                     )
 
 
@@ -459,6 +461,9 @@ class TestConcurrentPeriodOperations:
                     setup_session, f"multi_period_{id(db_engine)}"
                 )
 
+        # A plan started earlier: on the day a monthly window starts it shares the daily row.
+        started_at = date.today() - timedelta(days=1)
+
         async def consume_with_period(period: PeriodType | None) -> tuple[PeriodType | None, int]:
             async with session_factory() as session:
                 async with session.begin():
@@ -469,6 +474,7 @@ class TestConcurrentPeriodOperations:
                         amount=10,
                         limit=100,
                         period=period,
+                        anchor=started_at,
                     )
                     return (period, new_usage)
 
@@ -614,8 +620,7 @@ class TestUsageQueryBehavior:
             async with test_session.begin():
                 repo = UsageRepository(test_session)
                 current = await repo.get_current_usage(
-                    user_plan_id, feature_id, PeriodType.DAILY
-                )
+                    user_plan_id, feature_id, PeriodType.DAILY, anchor=date.today())
 
         assert current == 0, f"Today's usage should be 0, got {current}"
 

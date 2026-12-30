@@ -191,6 +191,7 @@ class TestQuotaExceededFastFailUsesRealUsage:
                 amount=150,  # > limit triggers fast-fail
                 limit=100,
                 period=PeriodType.DAILY,
+                anchor=date.today(),
             )
 
         # Real current_usage propagates, not the old hardcoded 0.

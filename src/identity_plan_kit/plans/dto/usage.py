@@ -1,7 +1,7 @@
 """Usage-related DTOs."""
 
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, timedelta
 from uuid import UUID
 
 
@@ -44,7 +44,23 @@ class UsageInfo:
     """The feature that was charged. Set only by ``charge_quota``, for refunds."""
 
     period_start: date | None = field(default=None, repr=False, compare=False)
-    """First day of the period that was charged. Set only by ``charge_quota``, for refunds."""
+    """First day of the period these numbers are for. Refunds match the charged period by it."""
+
+    period_end: date | None = field(default=None, repr=False, compare=False)
+    """Last day of the period these numbers are for."""
+
+    credit_cost: int | None = None
+    """Credits one use of the feature takes, as charged. None when it takes none."""
+
+    credits: "UsageInfo | None" = None
+    """The credit pool (after the charge), for a feature with a ``credit_cost``."""
+
+    @property
+    def resets_on(self) -> date | None:
+        """The day usage starts over. None for lifetime limits, or when unknown."""
+        if self.period is None or self.period_end is None:
+            return None
+        return self.period_end + timedelta(days=1)
 
     @property
     def is_unlimited(self) -> bool:

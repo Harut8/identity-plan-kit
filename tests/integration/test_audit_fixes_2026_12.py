@@ -1115,13 +1115,15 @@ def set_day(monkeypatch: pytest.MonkeyPatch, now: datetime) -> None:
     monkeypatch.setattr("identity_plan_kit.plans.repositories.usage_repo.datetime", _Clock)
 
 
-class TestPeriodChangeOnTheFirst:
+class TestPeriodChangeOnTheResetDay:
     @pytest.mark.parametrize("limited", [True, False])
     async def test_starts_a_fresh_counter_that_reads_and_refunds_see(
         self, world: World, monkeypatch: pytest.MonkeyPatch, limited: bool
     ) -> None:
         set_day(monkeypatch, datetime(2030, 3, 1, 12, tzinfo=UTC))
-        user_id = await world.user("free")
+        user_id = await world.user()
+        # Started on a 1st, so a monthly window starts on the patched day too.
+        await world.plans.assign_plan(user_id, "free", started_at=date(2026, 3, 1))
         await world.set_free_limit(feature_limit=3 if limited else -1)
         await world.plans.check_and_consume_quota(user_id, FEATURE, amount=3)
         await world.set_free_limit(period=PeriodType.MONTHLY.value)

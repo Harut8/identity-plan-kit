@@ -6,7 +6,7 @@ from datetime import date
 from typing import TYPE_CHECKING
 from uuid import UUID
 
-from sqlalchemy import BigInteger, Date, ForeignKey, Index, UniqueConstraint
+from sqlalchemy import BigInteger, Date, ForeignKey, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from identity_plan_kit.shared.models import BaseModel
@@ -24,16 +24,14 @@ class FeatureUsageModel(BaseModel):
 
     __tablename__ = "feature_usage"
     __table_args__ = (
+        # Both ends: a daily and a monthly period can start on the same day.
+        # Its index also serves the period lookups.
         UniqueConstraint(
-            "user_plan_id", "feature_id", "start_period", name="uq_usage_plan_feature_period"
-        ),
-        # Composite index for period-based queries
-        Index(
-            "ix_feature_usage_period_lookup",
             "user_plan_id",
             "feature_id",
             "start_period",
             "end_period",
+            name="uq_usage_plan_feature_period",
         ),
     )
 

@@ -25,6 +25,7 @@ def plan_to_dict(plan: Plan) -> dict:
                 "feature_code": limit.feature_code,
                 "limit": limit.limit,
                 "period": limit.period.value if limit.period else None,
+                "credit_cost": limit.credit_cost,
             }
             for code, limit in plan.limits.items()
         },
@@ -42,6 +43,9 @@ def dict_to_plan(data: dict) -> Plan:
             feature_code=limit_data["feature_code"],
             limit=limit_data["limit"],
             period=parse_period(limit_data["period"]),
+            # The previous version's entries lack it: a KeyError is a cache miss,
+            # so the cost is read from the database instead of being taken as none.
+            credit_cost=limit_data["credit_cost"],
         )
     return Plan(
         id=UUID(data["id"]),

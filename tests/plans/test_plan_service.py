@@ -11,13 +11,14 @@ Tests cover:
 
 import asyncio
 from datetime import date, timedelta
-from unittest.mock import AsyncMock, MagicMock, patch
-from uuid import UUID
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
+from uuid import UUID, uuid4
 
 import pytest
 
 from identity_plan_kit.auth.domain.entities import User
 from identity_plan_kit.config import IdentityPlanKitConfig
+from identity_plan_kit.plans.cache.serializers import dict_to_plan, plan_to_dict
 from identity_plan_kit.plans.domain.entities import PeriodType, Plan, PlanLimit, UserPlan
 from identity_plan_kit.plans.domain.exceptions import (
     FeatureNotAvailableError,
@@ -28,7 +29,7 @@ from identity_plan_kit.plans.domain.exceptions import (
 )
 from identity_plan_kit.plans.dto.usage import UsageInfo
 from identity_plan_kit.plans.repositories.usage_repo import QuotaExceededInRepoError
-from identity_plan_kit.plans.services.plan_service import PlanService
+from identity_plan_kit.plans.services.plan_service import PlanService, _usage_info_from_cached
 from identity_plan_kit.shared.state_store import InMemoryStateStore, StateStoreManager
 
 pytestmark = pytest.mark.anyio
@@ -424,6 +425,8 @@ class TestQuotaAtomicity:
             amount=5,
             limit=100,
             period=PeriodType.DAILY,
+            anchor=mock_user_plan.started_at,
+            on=ANY,
         )
 
     async def test_service_uses_atomic_operation(
@@ -994,3 +997,69 @@ class TestAuthorizationCallback:
             result = await service.cancel_plan(mock_user.id, auth_context={"is_admin": True})
 
         assert result is True
+
+
+class TestCachedPayloads:
+    """Entries written by the previous version must keep loading."""
+
+    @staticmethod
+    def _plan(credit_cost: int | None) -> Plan:
+        limit = PlanLimit(
+            id=uuid4(),
+            plan_id=uuid4(),
+            feature_id=uuid4(),
+            feature_code="export",
+            limit=10,
+            period=PeriodType.MONTHLY,
+            credit_cost=credit_cost,
+        )
+        return Plan(id=uuid4(), code="pro", name="Pro", limits={"export": limit})
+
+    def test_a_cached_plan_keeps_its_credit_cost(self):
+        plan = self._plan(5)
+
+        assert dict_to_plan(plan_to_dict(plan)) == plan
+
+    def test_a_plan_cached_by_the_previous_version_is_a_miss_not_free(self):
+        data = plan_to_dict(self._plan(5))
+        del data["limits"]["export"]["credit_cost"]
+
+        with pytest.raises(KeyError):  # what the cache readers treat as a miss
+            dict_to_plan(data)
+
+    def test_an_old_idempotency_record_replays(self):
+        old = {"feature_code": "x", "used": 1, "limit": 3, "period": "daily", "remaining": 2}
+
+        usage = _usage_info_from_cached(old, "x")
+
+        assert usage is not None
+        assert (usage.used, usage.resets_on, usage.credits) == (1, None, None)
+
+    @pytest.mark.parametrize(
+        "extra",
+        [
+            {"period_end": 5},
+            {"period_end": "soon"},
+            {"credit_cost": "5"},
+            {"credits": []},
+            {"credits": {"used": "1"}},
+        ],
+    )
+    def test_an_unexpected_shape_is_a_cache_miss(self, extra: dict):
+        payload = {"used": 1, "limit": 3, "period": "daily", "remaining": 2, **extra}
+
+        assert _usage_info_from_cached(payload, "x") is None
+
+    @pytest.mark.parametrize(
+        ("period", "end", "resets_on"),
+        [
+            ("daily", date(2030, 12, 31), date(2031, 1, 1)),
+            ("monthly", date(2030, 2, 27), date(2030, 2, 28)),
+            (None, date(2100, 12, 31), None),
+            ("monthly", None, None),
+        ],
+    )
+    def test_resets_on(self, period: str | None, end: date | None, resets_on: date | None):
+        usage = UsageInfo("x", used=0, limit=1, period=period, remaining=1, period_end=end)
+
+        assert usage.resets_on == resets_on

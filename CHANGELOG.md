@@ -7,6 +7,34 @@ data. Lines marked **Action** need something from you.
 
 ## [Unreleased]
 
+- **Credits:** set `credit_cost` on a feature and using it also takes that many credits from the
+  plan's `credits` limit, both or neither. A plan needs a limit for the feature (`-1`: capped only
+  by credits) and one for `credits`. Refunds return the credits charged, `UsageInfo` has
+  `credit_cost` and `credits`, `requires_feature` adds `X-Credits-Cost`, `X-Credits-Remaining` and
+  `X-Credits-Limit`, the plans and features endpoints return `creditCost`, and the admin panel
+  edits it. Features without a cost behave as before.
+- `plan_service.change_plan()` switches the active plan in place, keeping usage and the reset day,
+  for upgrades and downgrades. `assign_plan` still starts fresh.
+- `UsageInfo.resets_on` is the date a limit next resets.
+- **Changed:** `monthly` limits reset on the day of the month the user's plan started, not on the
+  1st (a plan started on January 30 resets on February 28, then March 30). This applies to every
+  monthly limit; daily and lifetime limits are unchanged. **Action:** after upgrading, a user whose
+  plan did not start on the 1st gets a fresh monthly allowance once, because the period dates move.
+  Code that computes monthly periods itself, or imports `period_range`, must pass the plan's
+  `started_at` as `anchor`; so must direct callers of `UsageRepository`, where `anchor` is now a
+  required keyword (`release_usage` takes `period_start` and `period_end` instead of `period`).
+- **Fix:** a daily and a monthly period that start on the same day no longer share a counter, so
+  changing a limit's period there and back does not start the monthly usage over.
+- **Fix:** a charge that runs across midnight UTC reports the period it charged, so its refund goes
+  to the right one.
+- **Database:** `ipk_011_feature_credit_cost` adds the nullable `features.credit_cost` with a check
+  constraint. It locks `features` for the time it takes to check its rows. The downgrade drops the
+  column, so configured costs are lost. `ipk_012_usage_period_key` adds `end_period` to the unique
+  key of `feature_usage` and drops `ix_feature_usage_period_lookup`, which the key now covers. It
+  locks `feature_usage` while the index builds. Its downgrade keeps the longer period's counter
+  where two start on the same day. **Action:** run the migrations before starting the new code, and
+  set credit costs only once every instance runs this version: older ones don't charge credits.
+
 ## [1.12.4] - 2026-12-29
 
 - **Docs:** the package page now links to the homepage, source, changelog and issues; the clone

@@ -779,6 +779,7 @@ class FeatureAdmin(_PlanCachesInvalidationMixin, BaseAdminView, model=FeatureMod
         FeatureModel.id,
         FeatureModel.code,
         FeatureModel.name,
+        FeatureModel.credit_cost,
     ]
     column_searchable_list = [FeatureModel.code, FeatureModel.name]
     column_sortable_list = [FeatureModel.code, FeatureModel.name]
@@ -787,18 +788,35 @@ class FeatureAdmin(_PlanCachesInvalidationMixin, BaseAdminView, model=FeatureMod
         FeatureModel.id,
         FeatureModel.code,
         FeatureModel.name,
+        FeatureModel.credit_cost,
     ]
 
     form_columns = [
         FeatureModel.code,
         FeatureModel.name,
+        FeatureModel.credit_cost,
     ]
 
     # Form validation
     form_args = {
         "code": {"validators": [validators.DataRequired(), validators.Length(max=255)]},
         "name": {"validators": [validators.DataRequired(), validators.Length(max=255)]},
+        "credit_cost": {
+            "validators": [validators.Optional(), validators.NumberRange(min=1, max=2_147_483_647)],
+            "description": "Credits one use takes from the plan's 'credits' limit. "
+            "Leave empty for none.",
+        },
     }
+
+    async def on_model_change(
+        self, data: dict[str, Any], model: Any, is_created: bool, request: Request
+    ) -> None:
+        """Reject a cost on the ``credits`` feature, which is the balance itself."""
+        await super().on_model_change(data, model, is_created, request)
+        if data.get("code") == "credits" and data.get("credit_cost") is not None:
+            raise AdminValidationError(
+                "The 'credits' feature is the balance itself, so it cannot have a credit cost."
+            )
 
 
 class PlanLimitAdmin(_PlanCachesInvalidationMixin, BaseAdminView, model=PlanLimitModel):

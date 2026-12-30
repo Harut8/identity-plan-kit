@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import date
 
 import pytest
 from sqlalchemy import update
@@ -51,7 +52,7 @@ class TestPeriodBoundaries:
             ("2030-12-31T23:59:59", "2031-01-01T00:00:00"),
         ],
     )
-    async def test_a_monthly_quota_resets_on_the_first(
+    async def test_a_monthly_quota_of_a_plan_started_on_the_first_resets_on_the_first(
         self,
         kit: IdentityPlanKit,
         world: World,
@@ -70,6 +71,38 @@ class TestPeriodBoundaries:
 
         clock.set(next_month)
         assert (await kit.plan_service.check_and_consume_quota(user_id, FEATURE)).used == 1
+
+    @pytest.mark.parametrize(
+        ("started", "last_moment", "reset"),
+        [
+            ("2030-01-15", "2030-02-14T23:59:59", "2030-02-15T00:00:00"),
+            ("2030-01-31", "2030-02-27T23:59:59", "2030-02-28T00:00:00"),
+            ("2032-01-30", "2032-02-28T23:59:59", "2032-02-29T00:00:00"),
+            ("2030-12-20", "2031-01-19T23:59:59", "2031-01-20T00:00:00"),
+        ],
+    )
+    async def test_a_monthly_quota_resets_on_the_day_the_plan_started(
+        self,
+        kit: IdentityPlanKit,
+        world: World,
+        clock: Clock,
+        started: str,
+        last_moment: str,
+        reset: str,
+    ) -> None:
+        clock.set(f"{started}T00:00:00")
+        user_id = await world.user("pro")
+        await kit.plan_service.check_and_consume_quota(user_id, FEATURE, amount=PRO_LIMIT)
+
+        clock.set(last_moment)
+        with pytest.raises(QuotaExceededError):
+            await kit.plan_service.check_and_consume_quota(user_id, FEATURE)
+        before = await kit.plan_service.get_usage_info(user_id, FEATURE)
+        assert (before.used, before.resets_on) == (PRO_LIMIT, date.fromisoformat(reset[:10]))
+
+        clock.set(reset)
+        usage = await kit.plan_service.check_and_consume_quota(user_id, FEATURE)
+        assert (usage.used, usage.period_start) == (1, date.fromisoformat(reset[:10]))
 
     async def test_a_lifetime_quota_never_resets(
         self, kit: IdentityPlanKit, world: World, clock: Clock

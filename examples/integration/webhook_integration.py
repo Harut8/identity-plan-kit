@@ -225,13 +225,20 @@ async def handle_subscription_updated(data: dict[str, Any]) -> None:
     # Check if this is a plan change or just a period extension
     current_plan = await kit.plan_service.get_user_plan_or_none(user_id)
 
-    if current_plan is None or current_plan.plan_code != plan_code:
-        # Plan changed - assign new plan
+    if current_plan is None:
+        # First purchase, or bought again after the plan ended: usage starts fresh
         await kit.plan_service.assign_plan(
             user_id=user_id,
             plan_code=plan_code,
             ends_at=ends_at,
             expire_current=True,
+        )
+    elif current_plan.plan_code != plan_code:
+        # Upgrade or downgrade: usage and the reset day carry over
+        await kit.plan_service.change_plan(
+            user_id=user_id,
+            plan_code=plan_code,
+            ends_at=ends_at,
         )
     else:
         # Same plan - just extend the period
@@ -288,7 +295,6 @@ async def handle_invoice_paid(data: dict[str, Any]) -> None:
         - Renewal payment succeeds
 
     This is a good place to:
-        - Reset usage counters for new billing period
         - Extend plan if not already extended by subscription.updated
     """
     customer_id = data["customer"]
@@ -302,11 +308,11 @@ async def handle_invoice_paid(data: dict[str, Any]) -> None:
     if user_id is None:
         return
 
-    # Option 1: Reset usage on new billing period
-    # This is useful for monthly quotas that reset each billing cycle
-    await kit.plan_service.reset_usage(user_id)
+    # Usage needs nothing here: monthly limits reset by themselves on the day the
+    # plan started. Resetting on every invoice would also wipe usage on the
+    # invoice of a mid-cycle upgrade.
 
-    # Option 2: If you need to sync period end from invoice
+    # If you need to sync period end from invoice
     # (Usually subscription.updated handles this, but just in case)
     # period_end = data.get("period_end")
     # if period_end:

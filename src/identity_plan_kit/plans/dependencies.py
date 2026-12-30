@@ -101,6 +101,15 @@ def requires_feature(
     retry with the same key. A process that is killed mid-request cannot run
     its refund: that charge stays.
 
+    **Credits:**
+
+    For a feature with a ``credit_cost``, ``consume`` also takes
+    ``consume * credit_cost`` from the plan's ``credits`` limit (a refund returns
+    both), ``usage.credits`` is the pool, and ``include_headers`` adds
+    ``X-Credits-Cost`` (what this request took; the cost per unit when
+    ``consume=0``), ``X-Credits-Remaining`` and ``X-Credits-Limit``. The
+    ``X-Quota-*`` headers stay about the feature.
+
     Usage:
         @app.post("/api/generate")
         async def generate(
@@ -123,7 +132,7 @@ def requires_feature(
     Args:
         feature_code: Required feature code
         consume: Amount of quota to consume (0 = just check access)
-        include_headers: If True, adds X-Quota-* headers to the response
+        include_headers: If True, adds X-Quota-* (and X-Credits-*) headers to the response
         refund_on_error: If True, gives the quota back when the endpoint raises
         refund_on_cancel: If True, gives the quota back when the request is cancelled
 
@@ -179,6 +188,12 @@ def requires_feature(
             response.headers["X-Quota-Remaining"] = str(usage_info.remaining)
             if usage_info.period:
                 response.headers["X-Quota-Period"] = usage_info.period
+
+            pool, cost = usage_info.credits, usage_info.credit_cost
+            if pool is not None and cost is not None:
+                response.headers["X-Credits-Cost"] = str(consume * cost if consume > 0 else cost)
+                response.headers["X-Credits-Remaining"] = str(pool.remaining)
+                response.headers["X-Credits-Limit"] = str(pool.limit)
 
         return usage_info, idempotency_key
 

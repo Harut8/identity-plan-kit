@@ -11,6 +11,7 @@ Modern FastAPI library for authentication, RBAC, subscription plans, and usage t
 - **Role-Based Access Control (RBAC)**: Fine-grained permissions system
 - **Subscription Plans**: Plan management with feature limits and quotas
 - **Usage Tracking**: Track feature usage against plan limits
+- **Credits**: One pool per plan that features draw from at their own cost
 - **Production-Ready**: Health checks, graceful shutdown, connection retry
 - **Audit Logging**: Security event logging
 - **Account Lockout**: Brute-force protection
@@ -31,6 +32,7 @@ Modern FastAPI library for authentication, RBAC, subscription plans, and usage t
 | **Default Plans** | Pre-configured `free` and `pro` plans |
 | **Permission Infrastructure** | `check_permission()`, `require_permission()` methods |
 | **Atomic Quota Checking** | Race-condition safe quota consumption (TOCTOU protected) |
+| **Credits** | A per-feature credit cost, taken from the plan's `credits` limit together with the feature's own quota |
 | **Account Lockout** | Brute-force protection with configurable thresholds |
 | **Token Cleanup** | `kit.cleanup_expired_tokens()` + `CleanupScheduler` (you start it). Deletes tokens `token_cleanup_retention_days` after expiry; revoked tokens are kept until then so reuse is still detected |
 | **Health Checks** | Kubernetes-ready `/health/live` and `/health/ready` probes |
@@ -51,7 +53,7 @@ Modern FastAPI library for authentication, RBAC, subscription plans, and usage t
 | **Set Plan Limits** | Your pricing/quota decisions | `{"api_calls": 1000, "ai_generations": 50}` |
 | **Define Permission Codes** | App-specific access control | `"admin.users.delete"`, `"reports.export"` |
 | **Assign Permissions to Roles** | Which roles can do what | Admin gets `"admin.*"`, User gets `"feature.use"` |
-| **Payment Webhook Integration** | IPK doesn't handle payments | Call `plan_service.assign_plan()` from Stripe webhook |
+| **Payment Webhook Integration** | IPK doesn't handle payments | Call `plan_service.assign_plan()` or `change_plan()` from Stripe webhook |
 | **Webhook Deduplication** | Payment providers retry webhooks | Check `event_id` before processing (see below) |
 | **Quota Checks in Routes** | IPK doesn't auto-enforce quotas | Call `check_and_consume_quota()` in your endpoints |
 | **Authorization for Plan Ops** | IPK doesn't verify callers by default | Verify webhook signatures, check admin role |
@@ -147,9 +149,23 @@ async def stripe_webhook(request: Request):
     return {"status": "ok"}
 ```
 
+Pick the method by what was bought:
+
+| Event | Call | Usage and reset day |
+| ----- | ---- | ------------------- |
+| First purchase, or buying again after the plan ended | `assign_plan(user_id, "pro", ends_at=...)` | Start fresh: usage is zero and the month starts today |
+| Upgrade or downgrade of the active plan | `change_plan(user_id, "business")` | Kept: 80 of 100 used becomes 80 of 500 |
+
+Usage carries over per period: give a feature (and `credits`) the same `period` in every plan users
+can switch between, because a daily and a monthly limit are counted separately.
+
+`change_plan` also clears custom limits (unless you pass new ones) and a scheduled cancellation.
+Without `ends_at` the current end date stays. It raises `UserPlanNotFoundError` if the user has no
+active plan.
+
 ### Authorization is Your Responsibility
 
-Plan management methods (`assign_plan`, `cancel_plan`, `resume_plan`, `extend_plan`, `update_plan_limits`, `reset_usage`) are **privileged operations**. IPK does NOT verify the caller is authorized.
+Plan management methods (`assign_plan`, `change_plan`, `cancel_plan`, `resume_plan`, `extend_plan`, `update_plan_limits`, `reset_usage`) are **privileged operations**. IPK does NOT verify the caller is authorized.
 
 **You MUST verify authorization before calling:**
 
@@ -230,6 +246,66 @@ changed or a new day began meanwhile. Without it, the current ones are refunded.
 call took nothing, so it must not refund. `release_quota` never takes usage
 below zero, and it drops the key's cached charge so a retry with the same key
 is charged again.
+
+### When Limits Reset
+
+| `period` | Usage starts over |
+| -------- | ----------------- |
+| `daily` | Every day at 00:00 UTC |
+| `monthly` | On the day of the month the user's plan started (`user_plans.started_at`, UTC). A shorter month uses its last day: a plan started on January 30 resets on February 28, then March 30 |
+| none (lifetime) | Never |
+
+`UsageInfo.resets_on` is the next reset date (`None` for lifetime limits).
+
+### Credits
+
+Give a plan one pool of credits and let each feature take its own share: with 100 credits,
+an image costs 5 and a video 16.
+
+1. Create a feature with the code `credits`. Its plan limit is the pool (for example 100, `monthly`).
+2. Set **credit_cost** on each feature that draws from the pool (admin panel, Features).
+3. Give each plan a limit for the feature and one for `credits`.
+
+| Feature | `credit_cost` | Limit in the `pro` plan |
+| ------- | ------------- | ----------------------- |
+| `credits` | empty | 100, `monthly` |
+| `image` | 5 | -1: capped only by credits |
+| `video` | 16 | 3, `daily`: capped by both |
+
+```python
+@app.post("/videos")
+async def create_video(
+    user: CurrentUser,
+    usage: Annotated[UsageInfo, requires_feature("video", consume=1, refund_on_error=True)],
+):
+    ...  # 16 credits and 1 of today's 3 videos are taken
+    return {"credits_left": usage.credits.remaining, "resets_on": usage.credits.resets_on}
+```
+
+- Using a feature `amount` times takes `amount * credit_cost` credits. The feature's quota and
+  the credits are charged together: both or neither.
+- Out of credits is 429 `QUOTA_EXCEEDED` with the feature `"credits"`.
+- A plan with a limit for the feature but none for `credits` doesn't grant it (`FEATURE_NOT_AVAILABLE`).
+- A refund with `charge=usage` (and `refund_on_error`) returns exactly the credits that were charged,
+  even if the cost changed since. Without it, the current cost is used. Release a charge once.
+- `usage.credit_cost` is the cost of one use and `usage.credits` is the pool. Both are `None` for
+  features without a cost.
+- When the cost is only known per request (tokens, seconds), charge `credits` itself:
+  `await kit.plan_service.charge_quota(user_id, "credits", amount=37)`.
+- A user's balance is `await kit.plan_service.get_usage_info(user_id, "credits")`. The public plans
+  and features endpoints include `creditCost` for pricing pages.
+
+`requires_feature` adds these headers:
+
+| Header | Value |
+| ------ | ----- |
+| `X-Quota-Limit`, `X-Quota-Used`, `X-Quota-Remaining`, `X-Quota-Period` | The feature's own quota |
+| `X-Credits-Cost` | Credits this request took (with `consume=0`, the cost of one use) |
+| `X-Credits-Remaining`, `X-Credits-Limit` | The pool |
+
+The `X-Credits-*` headers are sent only for features with a cost. `include_headers=False` turns
+all of them off. On a 429 the `X-Quota-*` headers describe the limit that ran out, which is the
+pool when the feature in the error is `credits`.
 
 ### Permission Enforcement
 
@@ -515,6 +591,8 @@ A full `env.py` is in [`examples/integration/sample_alembic_env.py`](https://git
 | `ipk_001_initial` | All tables; roles `admin` and `user`; plans `free` and `pro` |
 | `ipk_002` to `ipk_009` | Password hash, profile fields, user metadata, timestamps, refresh-token `revoked_reason` and `family_id` |
 | `ipk_010_align_schema` | The schema exactly as the models declare it: foreign-key `ON DELETE` rules, indexes, constraint names |
+| `ipk_011_feature_credit_cost` | `features.credit_cost` |
+| `ipk_012_usage_period_key` | `end_period` in the unique key of `feature_usage` |
 
 [CHANGELOG.md](https://github.com/Harut8/identity-plan-kit/blob/main/CHANGELOG.md) lists each release's migrations, the locks they take, and
 whether their downgrade loses data. Migrations only ship in minor and major releases, never

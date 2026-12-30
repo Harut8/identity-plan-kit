@@ -82,7 +82,10 @@ class PlanRepository(BaseRepository[PlanModel, Plan]):
         result = await self._session.execute(stmt)
         models = result.scalars().all()
 
-        return [Feature(id=model.id, code=model.code, name=model.name) for model in models]
+        return [
+            Feature(id=model.id, code=model.code, name=model.name, credit_cost=model.credit_cost)
+            for model in models
+        ]
 
     async def get_plan_by_id(self, plan_id: UUID) -> Plan | None:
         """
@@ -328,7 +331,7 @@ class PlanRepository(BaseRepository[PlanModel, Plan]):
         if model is None:
             return None
 
-        return Feature(id=model.id, code=model.code, name=model.name)
+        return Feature(id=model.id, code=model.code, name=model.name, credit_cost=model.credit_cost)
 
     def _to_entity(self, model: PlanModel, extra_fields: dict[str, Any] | None = None) -> Plan:  # noqa: ARG002 - BaseRepository hook signature
         """Override BaseRepository hook so generic callers get a fully-built Plan."""
@@ -425,6 +428,7 @@ class PlanRepository(BaseRepository[PlanModel, Plan]):
             feature_code=model.feature.code,
             limit=model.feature_limit,
             period=period,
+            credit_cost=model.feature.credit_cost,
         )
 
     async def create_user_plan(
@@ -625,6 +629,52 @@ class PlanRepository(BaseRepository[PlanModel, Plan]):
         )
 
         return replace(user_plan, **values)
+
+    async def change_user_plan(
+        self,
+        user_plan: UserPlan,
+        plan_id: UUID,
+        plan_code: str,
+        ends_at: date,
+        custom_limits: dict[str, Any],
+    ) -> UserPlan:
+        """
+        Point an assignment at another plan, clearing a scheduled cancellation.
+
+        The row keeps its id and ``started_at``, so its usage counters and reset
+        day stay.
+
+        Args:
+            user_plan: Already-loaded, row-locked UserPlan entity
+            plan_id: New plan UUID
+            plan_code: New plan's code, for the returned entity
+            ends_at: End date to store
+            custom_limits: Custom limits to store
+
+        Returns:
+            Updated UserPlan entity
+        """
+        stmt = (
+            update(UserPlanModel)
+            .where(UserPlanModel.id == user_plan.id)
+            .values(
+                plan_id=plan_id,
+                ends_at=ends_at,
+                custom_limits=custom_limits,
+                is_cancelled=False,
+                cancelled_at=None,
+            )
+        )
+        await self._session.execute(stmt)
+        await self._session.flush()
+
+        return replace(
+            user_plan,
+            plan_id=plan_id,
+            plan_code=plan_code,
+            ends_at=ends_at,
+            custom_limits=custom_limits,
+        )
 
     async def cancel_user_plan(
         self,

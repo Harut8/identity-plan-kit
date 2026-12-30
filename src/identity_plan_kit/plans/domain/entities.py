@@ -6,6 +6,10 @@ from enum import Enum
 from typing import Any
 from uuid import UUID
 
+# The feature with this code is the credit pool: its limit is the allowance that
+# features with a ``credit_cost`` take from.
+CREDITS_FEATURE_CODE = "credits"
+
 
 class PeriodType(str, Enum):
     """Usage period type. ``None`` (NULL in the DB) means lifetime: never resets."""
@@ -45,6 +49,7 @@ class Feature:
     id: UUID
     code: str
     name: str
+    credit_cost: int | None = None  # credits one use takes, None means none
 
     def __post_init__(self) -> None:
         """Validate entity after initialization."""
@@ -94,6 +99,7 @@ class PlanLimit:
     feature_code: str
     limit: int  # -1 means unlimited
     period: PeriodType | None  # None means lifetime/no reset
+    credit_cost: int | None = None  # credits one use takes, None means none
 
     @property
     def is_unlimited(self) -> bool:

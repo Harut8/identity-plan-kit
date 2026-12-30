@@ -210,6 +210,7 @@ class TestConcurrentPlanAssignment:
                             amount=amount,
                             limit=limit,
                             period=PeriodType.DAILY,
+                            anchor=date.today(),
                         )
                         return (True, new_usage)
                     except QuotaExceededInRepoError:
@@ -289,6 +290,7 @@ class TestConcurrentUsageReset:
                     feature_id=feature_id,
                     amount=50,
                     period=PeriodType.DAILY,
+                    anchor=date.today(),
                 )
 
         async def reset_usage() -> bool:
@@ -311,6 +313,7 @@ class TestConcurrentUsageReset:
                             amount=10,
                             limit=100,
                             period=PeriodType.DAILY,
+                            anchor=date.today(),
                         )
                         return (True, new_usage)
                     except QuotaExceededInRepoError:
@@ -408,6 +411,7 @@ class TestConcurrentMultiFeatureUsage:
                             amount=amount,
                             limit=100,
                             period=PeriodType.DAILY,
+                            anchor=date.today(),
                         )
                         return (feature_id, True, new_usage)
                     except QuotaExceededInRepoError:
@@ -557,6 +561,7 @@ class TestHighConcurrencyScenarios:
                             amount=15,
                             limit=1000,
                             period=PeriodType.DAILY,
+                            anchor=date.today(),
                         )
                         return (True, new_usage)
                     except QuotaExceededInRepoError:
