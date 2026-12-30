@@ -505,12 +505,15 @@ STRIPE WEBHOOK FLOW:
    - kit.plan_service.check_and_consume_quota(user_id, "api_calls")
 
 6. Monthly renewal:
-   - Stripe sends: invoice.paid
-   - You call: kit.plan_service.reset_usage(user_id)
    - Stripe sends: customer.subscription.updated
    - You call: kit.plan_service.extend_plan(user_id, new_period_end)
+   - Monthly limits reset by themselves on the day the plan started
 
-7. User cancels:
+7. Upgrade or downgrade:
+   - Stripe sends: customer.subscription.updated
+   - You call: kit.plan_service.change_plan(user_id, "business", ends_at=...)
+
+8. User cancels:
    - Stripe sends: customer.subscription.deleted
    - You call: kit.plan_service.cancel_plan(user_id, immediate=True)
 
