@@ -42,16 +42,16 @@ data. Lines marked **Action** need something from you.
 - **Fix:** `change_plan` and `update_plan_limits` in your own session read the stored plan, not a
   copy the session loaded earlier, so they no longer undo a renewal or a limit set meanwhile.
   `cancel_plan` and `resume_plan` likewise see a cancellation made meanwhile.
-- **Database:** `ipk_011_feature_credit_cost` adds the nullable `features.credit_cost` with a check
-  constraint. It locks `features` for the time it takes to check its rows. The downgrade drops the
-  column, so configured costs are lost. `ipk_012_usage_period_key` adds `end_period` to the unique
-  key of `feature_usage` and drops `ix_feature_usage_period_lookup`, which the key now covers. It
-  locks `feature_usage` while the index builds. Its downgrade keeps the longer period's counter
-  where two start on the same day. `ipk_013_user_plan_paid_until` adds the nullable
-  `user_plans.paid_until` (a brief lock; the downgrade drops the dates). `ipk db upgrade` now
-  commits each revision on its own, so one revision's locks are released before the next starts; a
-  failed upgrade keeps the revisions already applied. If you run these migrations from your own
-  Alembic `env.py`, set `transaction_per_migration=True` there. **Action:** run the migrations
+- **Database:** one migration, `ipk_011_credits_and_periods`. It adds the nullable
+  `features.credit_cost` with a check constraint and the nullable `user_plans.paid_until`, adds
+  `end_period` to the unique key of `feature_usage`, and drops `ix_feature_usage_period_lookup`,
+  which the key now covers. It runs in one transaction and locks those three tables until it is
+  done, longest for the index on `feature_usage`. Its downgrade drops the two columns, so
+  configured costs and paid dates are lost, and keeps the longer period's counter where two start
+  on the same day. `ipk db upgrade` now commits each revision on its own, so one revision's locks
+  are released before the next starts; a failed upgrade keeps the revisions already applied. If
+  you run these migrations from your own Alembic `env.py`, set `transaction_per_migration=True`
+  there. **Action:** run the migrations
   before starting the new code, and set credit costs only once every instance runs this version:
   older ones don't charge credits.
 - **Known limit:** in your own transaction, once you have charged a feature without a

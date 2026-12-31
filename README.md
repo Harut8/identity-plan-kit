@@ -641,9 +641,7 @@ A full `env.py` is in [`examples/integration/sample_alembic_env.py`](https://git
 | `ipk_001_initial` | All tables; roles `admin` and `user`; plans `free` and `pro` |
 | `ipk_002` to `ipk_009` | Password hash, profile fields, user metadata, timestamps, refresh-token `revoked_reason` and `family_id` |
 | `ipk_010_align_schema` | The schema exactly as the models declare it: foreign-key `ON DELETE` rules, indexes, constraint names |
-| `ipk_011_feature_credit_cost` | `features.credit_cost` |
-| `ipk_012_usage_period_key` | `end_period` in the unique key of `feature_usage` |
-| `ipk_013_user_plan_paid_until` | `user_plans.paid_until` |
+| `ipk_011_credits_and_periods` | `features.credit_cost`, `user_plans.paid_until`, and `end_period` in the unique key of `feature_usage` |
 
 [CHANGELOG.md](https://github.com/Harut8/identity-plan-kit/blob/main/CHANGELOG.md) lists each release's migrations, the locks they take, and
 whether their downgrade loses data. Migrations only ship in minor and major releases, never

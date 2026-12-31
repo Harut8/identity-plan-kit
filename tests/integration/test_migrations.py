@@ -7,7 +7,6 @@ runs `ipk db upgrade`.
 
 import subprocess
 import sys
-import time
 from collections.abc import Generator
 
 import pytest
@@ -127,53 +126,42 @@ def test_counters_that_start_together_survive_and_the_downgrade_keeps_the_longer
             )
         )
 
-    _alembic(db_url, "downgrade", "ipk_011_feature_credit_cost")
+    _alembic(db_url, "downgrade", "ipk_010_align_schema")
 
     with engine.connect() as conn:
         assert conn.execute(text("SELECT feature_usage FROM feature_usage")).scalars().all() == [90]
     _alembic(db_url, "upgrade", "heads")
 
 
-def test_each_revision_releases_its_locks_before_the_next(db_url: str, engine: Engine) -> None:
-    """ipk_011 locks ``features``; that lock must be gone while ipk_012 works on usage."""
-    _alembic(db_url, "upgrade", "ipk_010_align_schema")
-    waiting = text(
-        "SELECT count(*) FROM pg_locks "
-        "WHERE NOT granted AND relation = 'feature_usage'::regclass"
-    )
+def test_a_failed_revision_leaves_no_part_of_itself_and_keeps_the_ones_before(
+    db_url: str, engine: Engine
+) -> None:
+    """Each revision commits on its own (``transaction_per_migration``), and ipk_011 is one."""
+    _alembic(db_url, "upgrade", "ipk_009_token_family_id")
+    with engine.begin() as conn:  # makes the last step of ipk_011 fail
+        conn.execute(text("DROP INDEX ix_feature_usage_period_lookup"))
 
-    with engine.connect() as reader:
-        reader.execute(text("SELECT * FROM feature_usage"))  # holds ipk_012 back until rollback
-        upgrade = subprocess.Popen(  # noqa: S603 - fixed argv, test only
-            [sys.executable, "-m", "alembic", "-c", str(get_alembic_ini_path()), "upgrade", "heads"],
-            env={"PATH": "", "IPK_DATABASE_URL": db_url},
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+    assert _ipk(db_url, "upgrade") != 0
+
+    with engine.connect() as conn:
+        assert conn.execute(text(f"SELECT version_num FROM {VERSION_TABLE}")).scalar_one() == (  # noqa: S608
+            "ipk_010_align_schema"
         )
-        try:
-            with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as other:
-                deadline = time.monotonic() + 60
-                while not other.execute(waiting).scalar_one():
-                    assert upgrade.poll() is None, "the upgrade ended without waiting"
-                    assert time.monotonic() < deadline, "ipk_012 never reached feature_usage"
-                    time.sleep(0.05)
-                other.execute(text("SET lock_timeout = '2s'"))
-                other.execute(text("SELECT credit_cost FROM features"))
-            reader.rollback()
-            assert upgrade.wait(timeout=60) == 0
-        finally:
-            upgrade.kill()
-            upgrade.wait()
-
-
-def test_paid_until_is_added_nullable_and_dropped_again(db_url: str, engine: Engine) -> None:
-    assert _ipk(db_url, "upgrade") == 0
-    columns = {c["name"]: c for c in inspect(engine).get_columns("user_plans")}
-    assert columns["paid_until"]["nullable"] is True
-
-    _alembic(db_url, "downgrade", "ipk_012_usage_period_key")
-
     assert "paid_until" not in {c["name"] for c in inspect(engine).get_columns("user_plans")}
+    assert "credit_cost" not in {c["name"] for c in inspect(engine).get_columns("features")}
+
+
+def test_the_new_columns_are_added_nullable_and_dropped_again(db_url: str, engine: Engine) -> None:
+    added = {"user_plans": "paid_until", "features": "credit_cost"}
+    assert _ipk(db_url, "upgrade") == 0
+    for table, column in added.items():
+        columns = {c["name"]: c for c in inspect(engine).get_columns(table)}
+        assert columns[column]["nullable"] is True
+
+    _alembic(db_url, "downgrade", "ipk_010_align_schema")
+
+    for table, column in added.items():
+        assert column not in {c["name"] for c in inspect(engine).get_columns(table)}
 
 
 def test_revision_lives_in_its_own_version_table(db_url: str, engine: Engine) -> None:
@@ -202,7 +190,7 @@ def test_moves_a_pre_1_11_revision_out_of_alembic_version(db_url: str, engine: E
     assert "alembic_version" not in tables
     with engine.connect() as conn:
         assert conn.execute(text(f"SELECT version_num FROM {VERSION_TABLE}")).scalar_one() == (  # noqa: S608
-            "ipk_013_user_plan_paid_until"
+            "ipk_011_credits_and_periods"
         )
 
 
