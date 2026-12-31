@@ -6,6 +6,10 @@ from enum import Enum
 from typing import Any
 from uuid import UUID
 
+# The feature with this code is the credit pool: its limit is the allowance that
+# features with a ``credit_cost`` take from.
+CREDITS_FEATURE_CODE = "credits"
+
 
 class PeriodType(str, Enum):
     """Usage period type. ``None`` (NULL in the DB) means lifetime: never resets."""
@@ -45,6 +49,7 @@ class Feature:
     id: UUID
     code: str
     name: str
+    credit_cost: int | None = None  # credits one use takes, None means none
 
     def __post_init__(self) -> None:
         """Validate entity after initialization."""
@@ -94,6 +99,7 @@ class PlanLimit:
     feature_code: str
     limit: int  # -1 means unlimited
     period: PeriodType | None  # None means lifetime/no reset
+    credit_cost: int | None = None  # credits one use takes, None means none
 
     @property
     def is_unlimited(self) -> bool:
@@ -116,6 +122,19 @@ class UserPlan:
     started_at: date
     ends_at: date
     custom_limits: dict[str, Any] = field(default_factory=dict)
+    paid_until: date | None = None  # None means the same as ends_at
+
+    @property
+    def paid_through(self) -> date:
+        """Monthly limits don't start over on or after this date."""
+        return self.paid_until or self.ends_at
+
+    @property
+    def is_unpaid(self) -> bool:
+        """Access only: ``paid_until`` says no part of the plan is paid for."""
+        if self.paid_until is None:
+            return False
+        return self.paid_until <= self.started_at and self.paid_until < self.ends_at
 
     @property
     def is_active(self) -> bool:

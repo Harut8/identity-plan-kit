@@ -920,6 +920,55 @@ class TestAdminForms:
         current = await world.plans.get_user_plan(user_id)
         assert (current.plan_code, current.ends_at) == ("free", today() + days(4))
 
+    async def test_a_paid_until_date_can_be_set_and_left_empty(
+        self, world: World, client: AsyncClient
+    ) -> None:
+        user_id = await world.user("free")
+        plan = await world.plans.get_user_plan(user_id)
+        assert await admin_login(client)
+        form = {
+            "user_id": str(user_id),
+            "plan": str(world.ids["pro"]),
+            "started_at": str(today()),
+            "ends_at": str(today() + days(33)),
+            "custom_limits": "{}",
+        }
+        path = f"/admin/user-plan-model/edit/{plan.id}"
+
+        for typed, stored in ((str(today() + days(30)), today() + days(30)), ("", None)):
+            response = await submit(client, path, paid_until=typed, **form)
+            assert response.status_code == 302, response.text
+            await world.plans.invalidate_user_plan_cache(user_id)
+            assert (await world.plans.get_user_plan(user_id)).paid_until == stored
+
+    @pytest.mark.parametrize("action", ["create", "edit"])
+    async def test_a_paid_until_after_ends_at_is_refused(
+        self, world: World, client: AsyncClient, action: str
+    ) -> None:
+        user_id = await world.user("free")
+        plan = await world.plans.get_user_plan(user_id)
+        assert await admin_login(client)
+        path = "/admin/user-plan-model/create"
+        if action == "edit":
+            path = f"/admin/user-plan-model/edit/{plan.id}"
+
+        response = await submit(
+            client,
+            path,
+            user_id=str(user_id),
+            plan=str(world.ids["pro"]),
+            started_at=str(today()),
+            ends_at=str(today() + days(30)),
+            paid_until=str(today() + days(31)),
+            custom_limits="{}",
+        )
+
+        assert response.status_code == 400, response.text
+        assert "can&#39;t be after ends_at" in response.text
+        await world.plans.invalidate_user_plan_cache(user_id)
+        stored = await world.plans.get_user_plan(user_id)
+        assert (stored.id, stored.plan_code, stored.paid_until) == (plan.id, "free", None)
+
     async def test_editing_a_plan_keeps_its_owner(self, world: World, client: AsyncClient) -> None:
         user_id = await world.user("free")
         plan = await world.plans.get_user_plan(user_id)
@@ -1115,13 +1164,15 @@ def set_day(monkeypatch: pytest.MonkeyPatch, now: datetime) -> None:
     monkeypatch.setattr("identity_plan_kit.plans.repositories.usage_repo.datetime", _Clock)
 
 
-class TestPeriodChangeOnTheFirst:
+class TestPeriodChangeOnTheResetDay:
     @pytest.mark.parametrize("limited", [True, False])
     async def test_starts_a_fresh_counter_that_reads_and_refunds_see(
         self, world: World, monkeypatch: pytest.MonkeyPatch, limited: bool
     ) -> None:
         set_day(monkeypatch, datetime(2030, 3, 1, 12, tzinfo=UTC))
-        user_id = await world.user("free")
+        user_id = await world.user()
+        # Started on a 1st, so a monthly window starts on the patched day too.
+        await world.plans.assign_plan(user_id, "free", started_at=date(2026, 3, 1))
         await world.set_free_limit(feature_limit=3 if limited else -1)
         await world.plans.check_and_consume_quota(user_id, FEATURE, amount=3)
         await world.set_free_limit(period=PeriodType.MONTHLY.value)

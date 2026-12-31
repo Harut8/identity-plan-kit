@@ -145,8 +145,9 @@ class IdentityPlanKit:
                 Only used when session_factory is not provided.
             shutdown_drain_timeout: Timeout for draining requests during shutdown (seconds)
             authorization_callback: Optional callback to authorize plan management operations.
-                If provided, the callback will be invoked before assign_plan, cancel_plan,
-                extend_plan, update_plan_limits, and reset_usage operations.
+                If provided, the callback will be invoked before assign_plan, change_plan,
+                cancel_plan, resume_plan, extend_plan, update_plan_limits, and reset_usage
+                operations.
 
         Example with authorization callback:
             ```python

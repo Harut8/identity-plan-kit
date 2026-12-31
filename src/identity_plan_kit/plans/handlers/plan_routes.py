@@ -61,6 +61,7 @@ def create_plans_router(config: IdentityPlanKitConfig) -> APIRouter:
                     feature_code=limit.feature_code,
                     limit=limit.limit,
                     period=limit.period.value if limit.period else None,
+                    credit_cost=limit.credit_cost,
                 )
                 for limit in plan.limits.values()
             ]
@@ -98,6 +99,7 @@ def create_plans_router(config: IdentityPlanKitConfig) -> APIRouter:
                 id=feature.id,
                 code=feature.code,
                 name=feature.name,
+                credit_cost=feature.credit_cost,
             )
             for feature in features
         ]

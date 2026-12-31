@@ -22,6 +22,10 @@ class FeatureResponse(BaseResponse):
         ...,
         description="Human-readable feature name",
     )
+    credit_cost: int | None = Field(
+        default=None,
+        description="Credits one use takes from the plan's 'credits' limit, or null for none",
+    )
 
 
 class PlanLimitResponse(BaseResponse):
@@ -42,6 +46,10 @@ class PlanLimitResponse(BaseResponse):
     period: str | None = Field(
         default=None,
         description="Period type: 'daily', 'monthly', or null for lifetime",
+    )
+    credit_cost: int | None = Field(
+        default=None,
+        description="Credits one use takes from the plan's 'credits' limit, or null for none",
     )
 
 

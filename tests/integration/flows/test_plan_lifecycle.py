@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import date
 from uuid import UUID, uuid4
 
 import pytest
+from sqlalchemy import select
+from sqlalchemy.orm import selectinload
 
 from identity_plan_kit import IdentityPlanKit
 from identity_plan_kit.auth.domain.exceptions import UserNotFoundError
@@ -17,6 +20,9 @@ from identity_plan_kit.plans.domain.exceptions import (
     QuotaExceededError,
     UserPlanNotFoundError,
 )
+from identity_plan_kit.plans.models.plan import PlanModel
+from identity_plan_kit.plans.models.plan_limit import PlanLimitModel
+from identity_plan_kit.plans.models.user_plan import UserPlanModel
 
 from .conftest import KitFactory
 from .support import (
@@ -265,6 +271,171 @@ class TestCustomLimits:
         assert (usage.used, usage.limit, usage.remaining) == (3, 2, 0)
 
 
+class TestChangePlan:
+    async def test_usage_and_the_reset_day_carry_over(
+        self, kit: IdentityPlanKit, world: World, clock: Clock
+    ) -> None:
+        big = PlanModel(code="big", name="Big")
+        await world.add(big)
+        await world.add(
+            PlanLimitModel(
+                plan_id=big.id, feature_id=world.feature_id, feature_limit=500, period="monthly"
+            )
+        )
+        service = kit.plan_service
+        clock.set("2030-01-17T12:00:00")
+        user_id = await world.user("pro")
+        await service.check_and_consume_quota(user_id, FEATURE, amount=80)
+        before = await service.get_user_plan(user_id)
+
+        clock.set("2030-02-05T12:00:00")
+        changed = await service.change_plan(user_id, "big")
+
+        assert (changed.id, changed.plan_code) == (before.id, "big")
+        assert (changed.started_at, changed.ends_at) == (before.started_at, before.ends_at)
+        assert await service.get_user_plan(user_id) == changed
+        usage = await service.get_usage_info(user_id, FEATURE)
+        assert (usage.used, usage.limit, usage.remaining) == (80, 500, 420)
+        assert usage.resets_on == date(2030, 2, 17)
+
+        await service.check_and_consume_quota(user_id, FEATURE, amount=100)
+        await service.change_plan(user_id, "pro")
+        usage = await service.get_usage_info(user_id, FEATURE)
+        assert (usage.used, usage.limit, usage.remaining) == (180, PRO_LIMIT, 0)
+        with pytest.raises(QuotaExceededError):
+            await service.check_and_consume_quota(user_id, FEATURE)
+        assert len(await world.user_plans(user_id)) == 1
+
+        clock.set("2030-02-17T00:00:00")
+        assert (await service.check_and_consume_quota(user_id, FEATURE)).used == 1
+
+    async def test_clears_a_scheduled_cancellation_and_custom_limits(
+        self, kit: IdentityPlanKit, world: World
+    ) -> None:
+        service = kit.plan_service
+        user_id = await world.user("free")
+        await service.update_plan_limits(user_id, {FEATURE: 7})
+        await service.cancel_plan(user_id)
+        ends_at = today() + days(30)
+
+        changed = await service.change_plan(user_id, "pro", ends_at=ends_at)
+
+        assert (changed.custom_limits, changed.ends_at) == ({}, ends_at)
+        row = (await world.user_plans(user_id))[0]
+        assert (row.is_cancelled, row.cancelled_at, row.custom_limits) == (False, None, {})
+        assert (row.plan_id, row.ends_at) == (world.plans["pro"], ends_at)
+        kept = await service.change_plan(user_id, "pro", custom_limits={FEATURE: 9})
+        assert (kept.custom_limits, kept.ends_at) == ({FEATURE: 9}, ends_at)
+
+    async def test_refuses_what_it_cannot_do(self, kit: IdentityPlanKit, world: World) -> None:
+        service = kit.plan_service
+        user_id = await world.user("free")
+        with pytest.raises(PlanNotFoundError):
+            await service.change_plan(user_id, "no-such-plan")
+        with pytest.raises(InvalidPlanDatesError):
+            await service.change_plan(user_id, "pro", ends_at=today() - days(1))
+        with pytest.raises(InvalidCustomLimitsError):
+            await service.change_plan(user_id, "pro", custom_limits={FEATURE: -2})
+        with pytest.raises(UserPlanNotFoundError):
+            await service.change_plan(await world.user(), "pro")
+        assert (await service.get_user_plan(user_id)).plan_code == "free"
+
+    async def test_in_the_callers_transaction(self, kit: IdentityPlanKit, world: World) -> None:
+        service = kit.plan_service
+        user_id = await world.user("free")
+        await service.check_and_consume_quota(user_id, FEATURE)  # warms the cache
+
+        async with kit.session_factory() as session:
+            await service.change_plan(user_id, "pro", session=session)
+            assert (await service.get_user_plan(user_id, session=session)).plan_code == "pro"
+            await session.rollback()
+        # From the database: the cached plan would hide a wrong commit.
+        assert (await world.user_plans(user_id))[0].plan_id == world.plans["free"]
+
+        async with kit.session_factory() as session, session.begin():
+            await service.change_plan(user_id, "pro", session=session)
+        await service.invalidate_user_plan_cache(user_id)
+        assert (await service.get_usage_info(user_id, FEATURE)).limit == PRO_LIMIT
+
+    async def test_keeps_a_renewal_committed_after_the_caller_read_the_plan(
+        self, kit: IdentityPlanKit, world: World
+    ) -> None:
+        service = kit.plan_service
+        user_id = await world.user("free", ends_at=today() + days(10))
+        renewed = today() + days(40)
+
+        async with kit.session_factory() as session, session.begin():
+            mine = select(UserPlanModel).where(UserPlanModel.user_id == user_id)
+            # Stays in the session's identity map, with its plan loaded.
+            held = await session.scalar(mine.options(selectinload(UserPlanModel.plan)))
+            await service.extend_plan(user_id, renewed)
+            changed = await service.change_plan(user_id, "pro", session=session)
+
+        assert held is not None
+        assert changed.ends_at == renewed
+        assert (await world.user_plans(user_id))[0].ends_at == renewed
+
+    async def test_keeps_custom_limits_committed_after_the_caller_read_the_plan(
+        self, kit: IdentityPlanKit, world: World
+    ) -> None:
+        service = kit.plan_service
+        user_id = await world.user("free")
+
+        async with kit.session_factory() as session, session.begin():
+            mine = select(UserPlanModel).where(UserPlanModel.user_id == user_id)
+            held = await session.scalar(mine)
+            await service.update_plan_limits(user_id, {FEATURE: 7})
+            await service.update_plan_limits(user_id, {"other": 1}, session=session)
+
+        assert held is not None
+        assert (await world.user_plans(user_id))[0].custom_limits == {FEATURE: 7, "other": 1}
+
+    async def test_leaves_a_plan_the_caller_holds_with_its_limits(
+        self, kit: IdentityPlanKit, world: World
+    ) -> None:
+        service = kit.plan_service
+        user_id = await world.user("free")
+
+        async with kit.session_factory() as session, session.begin():
+            held = await session.scalar(
+                select(PlanModel)
+                .where(PlanModel.code == "free")
+                .options(
+                    selectinload(PlanModel.permissions),
+                    selectinload(PlanModel.limits).selectinload(PlanLimitModel.feature),
+                )
+            )
+            await service.extend_plan(user_id, today() + days(3), session=session)
+            assert held is not None
+            assert len(held.limits) == 1
+            usage = await service.check_and_consume_quota(user_id, FEATURE, session=session)
+
+        assert usage.used == 1
+
+    @pytest.mark.parametrize("call", ["resume_plan", "cancel_plan"])
+    async def test_cancel_and_resume_see_what_was_committed_meanwhile(
+        self, kit: IdentityPlanKit, world: World, call: str
+    ) -> None:
+        service = kit.plan_service
+        user_id = await world.user("free")
+        # What the caller's session reads, then what another request commits.
+        if call == "cancel_plan":
+            await service.cancel_plan(user_id)
+        meanwhile = service.resume_plan if call == "cancel_plan" else service.cancel_plan
+
+        async with kit.session_factory() as session, session.begin():
+            mine = select(UserPlanModel).where(UserPlanModel.user_id == user_id)
+            held = await session.scalar(mine.options(selectinload(UserPlanModel.plan)))
+            await meanwhile(user_id)
+            done = await getattr(service, call)(user_id, session=session)
+            assert held is not None
+            assert held.plan is not None
+
+        assert done is True
+        row = (await world.user_plans(user_id))[0]
+        assert row.is_cancelled is (call == "cancel_plan")
+
+
 class TestCallerOwnedTransaction:
     async def test_rollback_undoes_the_change_and_the_cache_never_saw_it(
         self, kit: IdentityPlanKit, world: World
@@ -311,6 +482,7 @@ async def test_the_authorization_callback_guards_every_write(start_kit: KitFacto
     service = kit.plan_service
     for operation in (
         service.assign_plan(user_id, "pro"),
+        service.change_plan(user_id, "pro"),
         service.cancel_plan(user_id, immediate=True),
         service.resume_plan(user_id),
         service.extend_plan(user_id, today() + days(400)),
@@ -321,6 +493,7 @@ async def test_the_authorization_callback_guards_every_write(start_kit: KitFacto
             await operation
     assert asked == [
         "assign_plan",
+        "change_plan",
         "cancel_plan",
         "resume_plan",
         "extend_plan",

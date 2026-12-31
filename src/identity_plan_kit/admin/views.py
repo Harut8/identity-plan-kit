@@ -779,6 +779,7 @@ class FeatureAdmin(_PlanCachesInvalidationMixin, BaseAdminView, model=FeatureMod
         FeatureModel.id,
         FeatureModel.code,
         FeatureModel.name,
+        FeatureModel.credit_cost,
     ]
     column_searchable_list = [FeatureModel.code, FeatureModel.name]
     column_sortable_list = [FeatureModel.code, FeatureModel.name]
@@ -787,18 +788,35 @@ class FeatureAdmin(_PlanCachesInvalidationMixin, BaseAdminView, model=FeatureMod
         FeatureModel.id,
         FeatureModel.code,
         FeatureModel.name,
+        FeatureModel.credit_cost,
     ]
 
     form_columns = [
         FeatureModel.code,
         FeatureModel.name,
+        FeatureModel.credit_cost,
     ]
 
     # Form validation
     form_args = {
         "code": {"validators": [validators.DataRequired(), validators.Length(max=255)]},
         "name": {"validators": [validators.DataRequired(), validators.Length(max=255)]},
+        "credit_cost": {
+            "validators": [validators.Optional(), validators.NumberRange(min=1, max=2_147_483_647)],
+            "description": "Credits one use takes from the plan's 'credits' limit. "
+            "Leave empty for none.",
+        },
     }
+
+    async def on_model_change(
+        self, data: dict[str, Any], model: Any, is_created: bool, request: Request
+    ) -> None:
+        """Reject a cost on the ``credits`` feature, which is the balance itself."""
+        await super().on_model_change(data, model, is_created, request)
+        if data.get("code") == "credits" and data.get("credit_cost") is not None:
+            raise AdminValidationError(
+                "The 'credits' feature is the balance itself, so it cannot have a credit cost."
+            )
 
 
 class PlanLimitAdmin(_PlanCachesInvalidationMixin, BaseAdminView, model=PlanLimitModel):
@@ -936,6 +954,7 @@ class UserPlanAdmin(BaseAdminView, model=UserPlanModel):
         UserPlanModel.plan,
         UserPlanModel.started_at,
         UserPlanModel.ends_at,
+        UserPlanModel.paid_until,
     ]
     column_sortable_list = [
         UserPlanModel.started_at,
@@ -949,6 +968,7 @@ class UserPlanAdmin(BaseAdminView, model=UserPlanModel):
         UserPlanModel.plan,
         UserPlanModel.started_at,
         UserPlanModel.ends_at,
+        UserPlanModel.paid_until,
         UserPlanModel.custom_limits,
     ]
 
@@ -961,6 +981,7 @@ class UserPlanAdmin(BaseAdminView, model=UserPlanModel):
         UserPlanModel.plan,
         UserPlanModel.started_at,
         UserPlanModel.ends_at,
+        UserPlanModel.paid_until,
         UserPlanModel.custom_limits,
     ]
 
@@ -978,13 +999,23 @@ class UserPlanAdmin(BaseAdminView, model=UserPlanModel):
         "plan": {"validators": [validators.DataRequired()]},
         "started_at": {"validators": [validators.DataRequired()]},
         "ends_at": {"validators": [validators.DataRequired()]},
+        "paid_until": {
+            "description": "Only with a grace period: monthly limits don't start over from "
+            "this date on. Empty means the same as ends_at; update both on a renewal.",
+        },
     }
 
     async def on_model_change(
         self, data: dict[str, Any], model: Any, is_created: bool, request: Request
     ) -> None:
-        """Reject custom limits that quota checks can't use."""
+        """Reject a paid_until past ends_at, and custom limits that quota checks can't use."""
         await super().on_model_change(data, model, is_created, request)
+        paid_until, ends_at = data.get("paid_until"), data.get("ends_at")
+        # As PlanService does: a later date would refill monthly limits on the last day.
+        if paid_until is not None and ends_at is not None and paid_until > ends_at:
+            raise AdminValidationError(
+                f"Paid until ({paid_until}) can't be after ends_at ({ends_at})."
+            )
         if "custom_limits" not in data:
             return
         limits = data["custom_limits"]

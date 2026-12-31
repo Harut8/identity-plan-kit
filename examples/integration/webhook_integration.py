@@ -225,13 +225,20 @@ async def handle_subscription_updated(data: dict[str, Any]) -> None:
     # Check if this is a plan change or just a period extension
     current_plan = await kit.plan_service.get_user_plan_or_none(user_id)
 
-    if current_plan is None or current_plan.plan_code != plan_code:
-        # Plan changed - assign new plan
+    if current_plan is None or current_plan.plan_code == "free":  # your default_plan_code
+        # First purchase, or bought again after the plan ended: usage starts fresh
         await kit.plan_service.assign_plan(
             user_id=user_id,
             plan_code=plan_code,
             ends_at=ends_at,
             expire_current=True,
+        )
+    elif current_plan.plan_code != plan_code:
+        # Upgrade or downgrade: usage and the reset day carry over
+        await kit.plan_service.change_plan(
+            user_id=user_id,
+            plan_code=plan_code,
+            ends_at=ends_at,
         )
     else:
         # Same plan - just extend the period
@@ -288,7 +295,6 @@ async def handle_invoice_paid(data: dict[str, Any]) -> None:
         - Renewal payment succeeds
 
     This is a good place to:
-        - Reset usage counters for new billing period
         - Extend plan if not already extended by subscription.updated
     """
     customer_id = data["customer"]
@@ -302,11 +308,11 @@ async def handle_invoice_paid(data: dict[str, Any]) -> None:
     if user_id is None:
         return
 
-    # Option 1: Reset usage on new billing period
-    # This is useful for monthly quotas that reset each billing cycle
-    await kit.plan_service.reset_usage(user_id)
+    # Usage needs nothing here: monthly limits reset by themselves on the day the
+    # plan started. Resetting on every invoice would also wipe usage on the
+    # invoice of a mid-cycle upgrade.
 
-    # Option 2: If you need to sync period end from invoice
+    # If you need to sync period end from invoice
     # (Usually subscription.updated handles this, but just in case)
     # period_end = data.get("period_end")
     # if period_end:
@@ -326,7 +332,10 @@ async def handle_payment_failed(data: dict[str, Any]) -> None:
 
     You might want to:
         - Send notification to user
-        - Set a grace period before cancelling
+        - Set a grace period before cancelling: keep access open without new limits with
+          extend_plan(user_id, paid_end + timedelta(days=3), paid_until=paid_end).
+          Then pass paid_until on every renewal too, and only for a paid period (Stripe
+          moves current_period_end forward while the invoice is still unpaid).
         - Downgrade to limited functionality
 
     Note: Stripe has built-in dunning (retry logic). The subscription
@@ -499,12 +508,15 @@ STRIPE WEBHOOK FLOW:
    - kit.plan_service.check_and_consume_quota(user_id, "api_calls")
 
 6. Monthly renewal:
-   - Stripe sends: invoice.paid
-   - You call: kit.plan_service.reset_usage(user_id)
    - Stripe sends: customer.subscription.updated
    - You call: kit.plan_service.extend_plan(user_id, new_period_end)
+   - Monthly limits reset by themselves on the day the plan started
 
-7. User cancels:
+7. Upgrade or downgrade:
+   - Stripe sends: customer.subscription.updated
+   - You call: kit.plan_service.change_plan(user_id, "business", ends_at=...)
+
+8. User cancels:
    - Stripe sends: customer.subscription.deleted
    - You call: kit.plan_service.cancel_plan(user_id, immediate=True)
 

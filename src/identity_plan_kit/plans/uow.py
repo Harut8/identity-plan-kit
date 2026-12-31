@@ -17,7 +17,14 @@ class PlansUnitOfWork(BaseUnitOfWork):
         ```python
         async with PlansUnitOfWork(session_factory) as uow:
             user_plan = await uow.plans.get_user_active_plan(user_id)
-            await uow.usage.record_usage(user_plan.id, feature_id, amount)
+            await uow.usage.record_usage(
+                user_plan.id,
+                feature_id,
+                amount,
+                PeriodType.MONTHLY,
+                anchor=user_plan.started_at,
+                paid_through=user_plan.paid_through,
+            )
             # Commits automatically on successful exit
         ```
 

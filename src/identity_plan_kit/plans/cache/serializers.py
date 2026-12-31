@@ -25,6 +25,7 @@ def plan_to_dict(plan: Plan) -> dict:
                 "feature_code": limit.feature_code,
                 "limit": limit.limit,
                 "period": limit.period.value if limit.period else None,
+                "credit_cost": limit.credit_cost,
             }
             for code, limit in plan.limits.items()
         },
@@ -42,6 +43,9 @@ def dict_to_plan(data: dict) -> Plan:
             feature_code=limit_data["feature_code"],
             limit=limit_data["limit"],
             period=parse_period(limit_data["period"]),
+            # The previous version's entries lack it: a KeyError is a cache miss,
+            # so the cost is read from the database instead of being taken as none.
+            credit_cost=limit_data["credit_cost"],
         )
     return Plan(
         id=UUID(data["id"]),
@@ -62,6 +66,7 @@ def user_plan_to_dict(user_plan: UserPlan) -> dict:
         "started_at": user_plan.started_at.isoformat(),
         "ends_at": user_plan.ends_at.isoformat(),
         "custom_limits": user_plan.custom_limits,
+        "paid_until": user_plan.paid_until.isoformat() if user_plan.paid_until else None,
     }
 
 
@@ -75,4 +80,6 @@ def dict_to_user_plan(data: dict) -> UserPlan:
         started_at=date.fromisoformat(data["started_at"]),
         ends_at=date.fromisoformat(data["ends_at"]),
         custom_limits=data.get("custom_limits", {}),
+        # A KeyError (an older entry) is a cache miss, like credit_cost above.
+        paid_until=date.fromisoformat(data["paid_until"]) if data["paid_until"] else None,
     )

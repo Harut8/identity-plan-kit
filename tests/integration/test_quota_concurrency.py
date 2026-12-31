@@ -135,6 +135,8 @@ class TestConcurrentQuotaEnforcement:
                             amount=10,
                             limit=100,
                             period=PeriodType.DAILY,
+                            anchor=date.today(),
+                            paid_through=date.max,
                         )
                         return (True, new_usage)
                     except QuotaExceededInRepoError:
@@ -210,6 +212,8 @@ class TestConcurrentQuotaEnforcement:
                         amount=150,  # Exceeds limit of 100
                         limit=100,
                         period=PeriodType.DAILY,
+                        anchor=date.today(),
+                        paid_through=date.max,
                     )
 
                 assert exc_info.value.current_usage == 0
@@ -246,6 +250,8 @@ class TestConcurrentQuotaEnforcement:
                     amount=1000000,  # Very large amount
                     limit=-1,  # Unlimited
                     period=PeriodType.DAILY,
+                    anchor=date.today(),
+                    paid_through=date.max,
                 )
 
                 assert new_usage == 1000000
@@ -283,6 +289,8 @@ class TestQuotaEdgeCases:
                     amount=100,  # Exactly the limit
                     limit=100,
                     period=PeriodType.DAILY,
+                    anchor=date.today(),
+                    paid_through=date.max,
                 )
 
                 assert new_usage == 100
@@ -295,6 +303,8 @@ class TestQuotaEdgeCases:
                         amount=1,  # Even 1 more should fail
                         limit=100,
                         period=PeriodType.DAILY,
+                        anchor=date.today(),
+                        paid_through=date.max,
                     )
 
     async def test_incremental_consumption_to_limit(
@@ -328,6 +338,8 @@ class TestQuotaEdgeCases:
                         amount=20,
                         limit=100,
                         period=PeriodType.DAILY,
+                        anchor=date.today(),
+                        paid_through=date.max,
                     )
                     assert new_usage == (i + 1) * 20
 
@@ -339,6 +351,8 @@ class TestQuotaEdgeCases:
                         amount=20,
                         limit=100,
                         period=PeriodType.DAILY,
+                        anchor=date.today(),
+                        paid_through=date.max,
                     )
 
                 assert exc_info.value.current_usage == 100

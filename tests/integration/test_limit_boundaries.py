@@ -115,6 +115,8 @@ class TestZeroLimitBehavior:
                         amount=1,
                         limit=0,
                         period=PeriodType.DAILY,
+                        anchor=date.today(),
+                        paid_through=date.max,
                     )
 
                 assert exc_info.value.limit == 0
@@ -151,6 +153,8 @@ class TestZeroLimitBehavior:
                     amount=0,
                     limit=100,
                     period=PeriodType.DAILY,
+                    anchor=date.today(),
+                    paid_through=date.max,
                 )
 
                 assert new_usage == 0
@@ -191,6 +195,8 @@ class TestLargeNumberHandling:
                     amount=1_000_000_000,  # 1 billion
                     limit=large_limit,
                     period=PeriodType.DAILY,
+                    anchor=date.today(),
+                    paid_through=date.max,
                 )
 
                 assert new_usage == 1_000_000_000
@@ -202,6 +208,8 @@ class TestLargeNumberHandling:
                     amount=500_000_000,  # 500 million
                     limit=large_limit,
                     period=PeriodType.DAILY,
+                    anchor=date.today(),
+                    paid_through=date.max,
                 )
 
                 assert new_usage == 1_500_000_000
@@ -238,6 +246,8 @@ class TestLargeNumberHandling:
                     amount=large_limit,
                     limit=large_limit,
                     period=PeriodType.DAILY,
+                    anchor=date.today(),
+                    paid_through=date.max,
                 )
 
                 assert new_usage == large_limit
@@ -250,6 +260,8 @@ class TestLargeNumberHandling:
                         amount=1,
                         limit=large_limit,
                         period=PeriodType.DAILY,
+                        anchor=date.today(),
+                        paid_through=date.max,
                     )
 
 
@@ -286,6 +298,8 @@ class TestBoundaryConditions:
                     amount=90,
                     limit=100,
                     period=PeriodType.DAILY,
+                    anchor=date.today(),
+                    paid_through=date.max,
                 )
 
                 # Consume exactly remaining 10
@@ -295,6 +309,8 @@ class TestBoundaryConditions:
                     amount=10,
                     limit=100,
                     period=PeriodType.DAILY,
+                    anchor=date.today(),
+                    paid_through=date.max,
                 )
 
                 assert new_usage == 100
@@ -307,6 +323,8 @@ class TestBoundaryConditions:
                         amount=1,
                         limit=100,
                         period=PeriodType.DAILY,
+                        anchor=date.today(),
+                        paid_through=date.max,
                     )
 
                 assert exc_info.value.current_usage == 100
@@ -342,6 +360,8 @@ class TestBoundaryConditions:
                     amount=95,
                     limit=100,
                     period=PeriodType.DAILY,
+                    anchor=date.today(),
+                    paid_through=date.max,
                 )
 
                 # Try to consume 6 (only 5 remaining) - should fail
@@ -352,6 +372,8 @@ class TestBoundaryConditions:
                         amount=6,
                         limit=100,
                         period=PeriodType.DAILY,
+                        anchor=date.today(),
+                        paid_through=date.max,
                     )
 
                 assert exc_info.value.current_usage == 95
@@ -365,6 +387,8 @@ class TestBoundaryConditions:
                     amount=5,
                     limit=100,
                     period=PeriodType.DAILY,
+                    anchor=date.today(),
+                    paid_through=date.max,
                 )
 
                 assert new_usage == 100
@@ -403,6 +427,8 @@ class TestUnlimitedQuota:
                     amount=1_000_000_000,
                     limit=-1,  # Unlimited
                     period=PeriodType.DAILY,
+                    anchor=date.today(),
+                    paid_through=date.max,
                 )
 
                 assert new_usage == 1_000_000_000
@@ -414,6 +440,8 @@ class TestUnlimitedQuota:
                     amount=1_000_000_000,
                     limit=-1,
                     period=PeriodType.DAILY,
+                    anchor=date.today(),
+                    paid_through=date.max,
                 )
 
                 assert new_usage == 2_000_000_000
@@ -447,6 +475,8 @@ class TestUnlimitedQuota:
                         amount=1000,
                         limit=-1,
                         period=PeriodType.DAILY,
+                        anchor=date.today(),
+                        paid_through=date.max,
                     )
 
         # Fire 50 concurrent requests
@@ -505,6 +535,8 @@ class TestIncrementalConsumption:
                         amount=1,
                         limit=100,
                         period=PeriodType.DAILY,
+                        anchor=date.today(),
+                        paid_through=date.max,
                     )
                     assert new_usage == i + 1
 
@@ -516,6 +548,8 @@ class TestIncrementalConsumption:
                         amount=1,
                         limit=100,
                         period=PeriodType.DAILY,
+                        anchor=date.today(),
+                        paid_through=date.max,
                     )
 
     async def test_concurrent_incremental_consumption(
@@ -548,6 +582,8 @@ class TestIncrementalConsumption:
                             amount=1,
                             limit=100,
                             period=PeriodType.DAILY,
+                            anchor=date.today(),
+                            paid_through=date.max,
                         )
                         return (True, new_usage)
                     except QuotaExceededInRepoError:
@@ -632,6 +668,8 @@ class TestUsageRecordCreation:
                     amount=10,
                     limit=100,
                     period=PeriodType.DAILY,
+                    anchor=date.today(),
+                    paid_through=date.max,
                 )
                 assert new_usage == 10
 
@@ -676,6 +714,8 @@ class TestUsageRecordCreation:
                             amount=10,
                             limit=100,
                             period=PeriodType.DAILY,
+                            anchor=date.today(),
+                            paid_through=date.max,
                         )
                         return (True, new_usage)
                     except Exception:

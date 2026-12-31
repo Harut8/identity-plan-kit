@@ -6,7 +6,13 @@ from identity_plan_kit.plans.dependencies import (
     requires_feature,
     requires_plan,
 )
-from identity_plan_kit.plans.domain.entities import Feature, Plan, PlanLimit, UserPlan
+from identity_plan_kit.plans.domain.entities import (
+    CREDITS_FEATURE_CODE,
+    Feature,
+    Plan,
+    PlanLimit,
+    UserPlan,
+)
 from identity_plan_kit.plans.domain.exceptions import (
     FeatureNotAvailableError,
     FeatureNotFoundError,
@@ -28,6 +34,8 @@ from identity_plan_kit.plans.repositories.usage_repo import UsageRepository
 from identity_plan_kit.plans.uow import PlansUnitOfWork
 
 __all__ = [
+    # Constants
+    "CREDITS_FEATURE_CODE",
     # Entities
     "Feature",
     # Exceptions

@@ -14,6 +14,7 @@ from alembic.config import Config
 from alembic.script import ScriptDirectory
 from sqlalchemy import create_engine, inspect, pool, text
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import IntegrityError
 from testcontainers.postgres import PostgresContainer
 from typer.testing import CliRunner
 
@@ -81,6 +82,88 @@ def test_migrations_match_the_models_and_round_trip(db_url: str) -> None:
     _alembic(db_url, "check")
 
 
+def test_credit_cost_must_be_positive_and_never_on_credits(db_url: str, engine: Engine) -> None:
+    assert _ipk(db_url, "upgrade") == 0
+    insert = text(
+        "INSERT INTO features (id, code, name, credit_cost) "
+        "VALUES (gen_random_uuid(), :code, 'Feature', :cost)"
+    )
+    with engine.begin() as conn:
+        conn.execute(insert, {"code": "exports", "cost": 5})
+        conn.execute(insert, {"code": "api_calls", "cost": None})
+
+    for code, cost in [("zero", 0), ("negative", -1), ("credits", 1)]:
+        with pytest.raises(IntegrityError, match="ck_features_credit_cost"), engine.begin() as conn:
+            conn.execute(insert, {"code": code, "cost": cost})
+
+    with engine.begin() as conn:  # the balance itself, without a cost
+        conn.execute(insert, {"code": "credits", "cost": None})
+
+
+def test_counters_that_start_together_survive_and_the_downgrade_keeps_the_longer(
+    db_url: str, engine: Engine
+) -> None:
+    assert _ipk(db_url, "upgrade") == 0
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "WITH r AS (INSERT INTO roles (id, code, name) "
+                "  VALUES (gen_random_uuid(), 'u', 'U') RETURNING id), "
+                "u AS (INSERT INTO users (id, email, role_id, display_name, is_active, is_verified) "
+                "  SELECT gen_random_uuid(), 'a@example.com', id, 'A', true, true FROM r RETURNING id), "
+                "p AS (INSERT INTO plans (id, code, name) "
+                "  VALUES (gen_random_uuid(), 'p', 'P') RETURNING id), "
+                "f AS (INSERT INTO features (id, code, name) "
+                "  VALUES (gen_random_uuid(), 'credits', 'C') RETURNING id), "
+                "up AS (INSERT INTO user_plans "
+                "  (id, user_id, plan_id, started_at, ends_at, custom_limits, is_cancelled) "
+                "  SELECT gen_random_uuid(), u.id, p.id, '2030-03-10', '2031-03-10', '{}', false "
+                "  FROM u, p RETURNING id) "
+                "INSERT INTO feature_usage "
+                "(id, user_plan_id, feature_id, feature_usage, start_period, end_period) "
+                "SELECT gen_random_uuid(), up.id, f.id, w.used, '2030-03-10', w.until "
+                "FROM up, f, (VALUES (4, date '2030-03-10'), (90, date '2030-04-09')) AS w(used, until)"
+            )
+        )
+
+    _alembic(db_url, "downgrade", "ipk_010_align_schema")
+
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT feature_usage FROM feature_usage")).scalars().all() == [90]
+    _alembic(db_url, "upgrade", "heads")
+
+
+def test_a_failed_revision_leaves_no_part_of_itself_and_keeps_the_ones_before(
+    db_url: str, engine: Engine
+) -> None:
+    """Each revision commits on its own (``transaction_per_migration``), and ipk_011 is one."""
+    _alembic(db_url, "upgrade", "ipk_009_token_family_id")
+    with engine.begin() as conn:  # makes the last step of ipk_011 fail
+        conn.execute(text("DROP INDEX ix_feature_usage_period_lookup"))
+
+    assert _ipk(db_url, "upgrade") != 0
+
+    with engine.connect() as conn:
+        assert conn.execute(text(f"SELECT version_num FROM {VERSION_TABLE}")).scalar_one() == (  # noqa: S608
+            "ipk_010_align_schema"
+        )
+    assert "paid_until" not in {c["name"] for c in inspect(engine).get_columns("user_plans")}
+    assert "credit_cost" not in {c["name"] for c in inspect(engine).get_columns("features")}
+
+
+def test_the_new_columns_are_added_nullable_and_dropped_again(db_url: str, engine: Engine) -> None:
+    added = {"user_plans": "paid_until", "features": "credit_cost"}
+    assert _ipk(db_url, "upgrade") == 0
+    for table, column in added.items():
+        columns = {c["name"]: c for c in inspect(engine).get_columns(table)}
+        assert columns[column]["nullable"] is True
+
+    _alembic(db_url, "downgrade", "ipk_010_align_schema")
+
+    for table, column in added.items():
+        assert column not in {c["name"] for c in inspect(engine).get_columns(table)}
+
+
 def test_revision_lives_in_its_own_version_table(db_url: str, engine: Engine) -> None:
     assert _ipk(db_url, "upgrade") == 0
     tables = set(inspect(engine).get_table_names())
@@ -107,7 +190,7 @@ def test_moves_a_pre_1_11_revision_out_of_alembic_version(db_url: str, engine: E
     assert "alembic_version" not in tables
     with engine.connect() as conn:
         assert conn.execute(text(f"SELECT version_num FROM {VERSION_TABLE}")).scalar_one() == (  # noqa: S608
-            "ipk_010_align_schema"
+            "ipk_011_credits_and_periods"
         )
 
 

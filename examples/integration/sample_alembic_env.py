@@ -37,7 +37,13 @@ target_metadata = [Base.metadata, get_ipk_metadata()]
 def run_migrations_online() -> None:
     engine = create_engine(DATABASE_URL.replace("+asyncpg", ""), poolclass=pool.NullPool)
     with engine.connect() as connection:
-        context.configure(connection=connection, target_metadata=target_metadata, compare_type=True)
+        context.configure(
+            connection=connection,
+            target_metadata=target_metadata,
+            compare_type=True,
+            # IPK's revisions each lock a table: don't hold one lock through the next.
+            transaction_per_migration=True,
+        )
         with context.begin_transaction():
             context.run_migrations()
     engine.dispose()

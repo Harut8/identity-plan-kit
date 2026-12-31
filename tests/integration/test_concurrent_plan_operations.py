@@ -210,6 +210,8 @@ class TestConcurrentPlanAssignment:
                             amount=amount,
                             limit=limit,
                             period=PeriodType.DAILY,
+                            anchor=date.today(),
+                            paid_through=date.max,
                         )
                         return (True, new_usage)
                     except QuotaExceededInRepoError:
@@ -289,6 +291,8 @@ class TestConcurrentUsageReset:
                     feature_id=feature_id,
                     amount=50,
                     period=PeriodType.DAILY,
+                    anchor=date.today(),
+                    paid_through=date.max,
                 )
 
         async def reset_usage() -> bool:
@@ -296,7 +300,9 @@ class TestConcurrentUsageReset:
             async with session_factory() as session:
                 async with session.begin():
                     repo = UsageRepository(session)
-                    await repo.reset_usage(user_plan_id, feature_id)
+                    await repo.reset_usage(
+                        user_plan_id, feature_id, anchor=date.today(), paid_through=date.max
+                    )
                     return True
 
         async def consume_quota() -> tuple[bool, int | None]:
@@ -311,6 +317,8 @@ class TestConcurrentUsageReset:
                             amount=10,
                             limit=100,
                             period=PeriodType.DAILY,
+                            anchor=date.today(),
+                            paid_through=date.max,
                         )
                         return (True, new_usage)
                     except QuotaExceededInRepoError:
@@ -408,6 +416,8 @@ class TestConcurrentMultiFeatureUsage:
                             amount=amount,
                             limit=100,
                             period=PeriodType.DAILY,
+                            anchor=date.today(),
+                            paid_through=date.max,
                         )
                         return (feature_id, True, new_usage)
                     except QuotaExceededInRepoError:
@@ -557,6 +567,8 @@ class TestHighConcurrencyScenarios:
                             amount=15,
                             limit=1000,
                             period=PeriodType.DAILY,
+                            anchor=date.today(),
+                            paid_through=date.max,
                         )
                         return (True, new_usage)
                     except QuotaExceededInRepoError:
