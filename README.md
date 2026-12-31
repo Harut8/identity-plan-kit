@@ -290,12 +290,22 @@ await kit.plan_service.extend_plan(
 
 - Grace days continue the last paid month: same counters, no new credits.
 - A plan with nothing paid (`paid_until` on or before its start, `ends_at` later) gives access,
-  but its monthly limits are 0 until a later `paid_until` is set.
+  but its finite monthly limits are 0 until a later `paid_until` is set. Unlimited, daily and
+  lifetime limits are unchanged.
 - Sending the same renewal again changes nothing.
 - Once a plan has `paid_until`, `extend_plan` and `change_plan` need it with every new `ends_at`
   (pass the old value to only extend access). Without it they raise `InvalidPlanDatesError`, so a
   stale date can neither hold back a renewal nor be dropped and refill a grace period.
 - `change_plan` without `ends_at` keeps both dates. `assign_plan` without `paid_until` stores none.
+
+Also good to know:
+
+- `extend_plan` stores what you pass: an old renewal delivered late undoes a newer one, so skip
+  events older than the last one you applied.
+- `extend_plan` running at the same moment as `assign_plan` for the same user can raise
+  `UserPlanNotFoundError` ("no active plan"). Retry it.
+- After a plan lapses, `assign_plan` starts a new one: the monthly reset day follows its start date,
+  not your provider's billing day.
 
 ### Credits
 

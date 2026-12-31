@@ -674,9 +674,11 @@ class PlanService:
         When the pool runs out, ``QuotaExceededError`` names the feature
         ``"credits"``. For a variable cost, charge ``"credits"`` itself.
 
-        Several charges in one transaction of your own (``session``): charge the
-        features with a cost first. After one without, a charge with a cost can
-        deadlock with a concurrent ``reset_usage`` of the same user.
+        Several charges in one transaction of your own (``session``): charge a
+        feature with a cost, or ``"credits"``, first. After a charge without a
+        cost, any further one (the same feature too) can deadlock with a
+        concurrent ``reset_usage`` of the same user. Without a costed one, charge
+        each feature once with its total ``amount``, one feature per transaction.
 
         **Idempotency Support:**
 
@@ -1422,7 +1424,7 @@ class PlanService:
                 period (None: same as ``ends_at``). Monthly limits don't start
                 over on or after it. On or before ``started_at`` with a later
                 ``ends_at``, nothing is paid: the plan gives access, and its
-                monthly limits are 0 until a later ``paid_until`` is set.
+                finite monthly limits are 0 until a later ``paid_until`` is set.
 
         Returns:
             Created UserPlan entity
@@ -1736,6 +1738,12 @@ class PlanService:
         new billing cycle on the day it is made can open two allowances here: the
         period running then, and the next one on the plan's reset day. For that,
         use :meth:`assign_plan`, once per payment (deduplicate on your side).
+
+        The dates are stored as given, so an old renewal delivered late undoes a
+        newer one. Running at the same moment as :meth:`assign_plan` for the
+        user, this can raise ``UserPlanNotFoundError``; a retry works. After a
+        plan has lapsed, the one ``assign_plan`` creates resets monthly limits on
+        the day it starts, not on the provider's billing day.
 
         A plan with a grace period carries two dates: ``new_ends_at`` for access
         and ``paid_until`` for what was paid. Monthly limits start over only for

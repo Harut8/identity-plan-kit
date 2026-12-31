@@ -1008,8 +1008,14 @@ class UserPlanAdmin(BaseAdminView, model=UserPlanModel):
     async def on_model_change(
         self, data: dict[str, Any], model: Any, is_created: bool, request: Request
     ) -> None:
-        """Reject custom limits that quota checks can't use."""
+        """Reject a paid_until past ends_at, and custom limits that quota checks can't use."""
         await super().on_model_change(data, model, is_created, request)
+        paid_until, ends_at = data.get("paid_until"), data.get("ends_at")
+        # As PlanService does: a later date would refill monthly limits on the last day.
+        if paid_until is not None and ends_at is not None and paid_until > ends_at:
+            raise AdminValidationError(
+                f"Paid until ({paid_until}) can't be after ends_at ({ends_at})."
+            )
         if "custom_limits" not in data:
             return
         limits = data["custom_limits"]

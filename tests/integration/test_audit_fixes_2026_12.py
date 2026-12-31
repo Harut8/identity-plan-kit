@@ -941,6 +941,34 @@ class TestAdminForms:
             await world.plans.invalidate_user_plan_cache(user_id)
             assert (await world.plans.get_user_plan(user_id)).paid_until == stored
 
+    @pytest.mark.parametrize("action", ["create", "edit"])
+    async def test_a_paid_until_after_ends_at_is_refused(
+        self, world: World, client: AsyncClient, action: str
+    ) -> None:
+        user_id = await world.user("free")
+        plan = await world.plans.get_user_plan(user_id)
+        assert await admin_login(client)
+        path = "/admin/user-plan-model/create"
+        if action == "edit":
+            path = f"/admin/user-plan-model/edit/{plan.id}"
+
+        response = await submit(
+            client,
+            path,
+            user_id=str(user_id),
+            plan=str(world.ids["pro"]),
+            started_at=str(today()),
+            ends_at=str(today() + days(30)),
+            paid_until=str(today() + days(31)),
+            custom_limits="{}",
+        )
+
+        assert response.status_code == 400, response.text
+        assert "can&#39;t be after ends_at" in response.text
+        await world.plans.invalidate_user_plan_cache(user_id)
+        stored = await world.plans.get_user_plan(user_id)
+        assert (stored.id, stored.plan_code, stored.paid_until) == (plan.id, "free", None)
+
     async def test_editing_a_plan_keeps_its_owner(self, world: World, client: AsyncClient) -> None:
         user_id = await world.user("free")
         plan = await world.plans.get_user_plan(user_id)

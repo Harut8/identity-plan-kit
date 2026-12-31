@@ -22,8 +22,8 @@ data. Lines marked **Action** need something from you.
   plan's last day nor a grace day gives a new allowance; the last paid month's counters go on, and
   `resets_on` is `None` until the next month is paid for (with `ends_at` set to the billing date,
   that is until you record the renewal). Once a plan has `paid_until`, a new `ends_at` without it is
-  refused. A plan with `paid_until` on or before its start and a later `ends_at` has monthly limits
-  of 0. **Action:** if you add grace days to `ends_at`, start passing `paid_until`. Existing rows
+  refused. A plan with `paid_until` on or before its start and a later `ends_at` has finite monthly
+  limits of 0; unlimited ones stay unlimited. **Action:** if you add grace days to `ends_at`, start passing `paid_until`. Existing rows
   have none, so one whose `ends_at` already includes grace can still refill during it until a call
   passes `paid_until`.
 - **Changed:** `monthly` limits reset on the day of the month the user's plan started, not on the
@@ -54,9 +54,11 @@ data. Lines marked **Action** need something from you.
   Alembic `env.py`, set `transaction_per_migration=True` there. **Action:** run the migrations
   before starting the new code, and set credit costs only once every instance runs this version:
   older ones don't charge credits.
-- **Known limit:** in your own transaction, charging a feature without a `credit_cost` and then one
-  with a cost can deadlock with a concurrent `reset_usage` of that user. Charge the one with a cost
-  first. Postgres aborts one side and no counter is corrupted.
+- **Known limit:** in your own transaction, once you have charged a feature without a
+  `credit_cost`, any further charge can deadlock with a concurrent `reset_usage` of that user: the
+  same feature again, another one, or `credits`. Charge a feature with a cost, or `credits`, first.
+  Without either, charge each feature once with its total `amount`, one feature per transaction.
+  Postgres aborts one side and no counter is corrupted.
 
 ## [1.12.4] - 2026-12-29
 
