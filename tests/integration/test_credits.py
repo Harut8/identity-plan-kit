@@ -392,9 +392,7 @@ class TestMidnight:
 
         clock.set("2030-02-15T00:00:05")
         await kit.plan_service.check_and_consume_quota(user_id, "export")
-        released = await kit.plan_service.release_quota(
-            user_id, "export", amount=3, charge=charge
-        )
+        released = await kit.plan_service.release_quota(user_id, "export", amount=3, charge=charge)
 
         assert released.credits is not None
         assert (released.used, released.credits.used) == (0, 0)  # the old period
@@ -694,9 +692,7 @@ class TestSwitchingPlans:
         self, kit: IdentityPlanKit, shop: World
     ) -> None:
         user_id = await shop.user("pro")
-        charges = [
-            kit.plan_service.check_and_consume_quota(user_id, "export") for _ in range(30)
-        ]
+        charges = [kit.plan_service.check_and_consume_quota(user_id, "export") for _ in range(30)]
         results = await asyncio.gather(
             *charges[:15],
             kit.plan_service.change_plan(user_id, "max"),
@@ -863,9 +859,7 @@ class TestIdempotency:
         self, kit: IdentityPlanKit, shop: World
     ) -> None:
         user_id = await shop.user("pro")
-        first, charged = await kit.plan_service.charge_quota(
-            user_id, "export", idempotency_key="k"
-        )
+        first, charged = await kit.plan_service.charge_quota(user_id, "export", idempotency_key="k")
         again, charged_again = await kit.plan_service.charge_quota(
             user_id, "export", idempotency_key="k"
         )
@@ -876,7 +870,6 @@ class TestIdempotency:
         assert again.resets_on == first.resets_on is not None
         assert again.credits.resets_on == first.credits.resets_on
         assert await used(shop, user_id, CREDITS) == EXPORT_COST
-
 
     async def test_a_refunded_key_charges_both_counters_again(
         self, kit: IdentityPlanKit, shop: World
@@ -934,9 +927,7 @@ class TestHttp:
         pro = next(plan for plan in plans if plan["code"] == "pro")
         assert {limit["featureCode"]: limit["creditCost"] for limit in pro["limits"]} == expected
 
-    async def test_headers_refund_and_the_429_body(
-        self, kit: IdentityPlanKit, shop: World
-    ) -> None:
+    async def test_headers_refund_and_the_429_body(self, kit: IdentityPlanKit, shop: World) -> None:
         user_id = await shop.user("pro")
         headers = bearer(user_id)
         async with browser(_app(kit)) as client:
@@ -966,3 +957,76 @@ class TestHttp:
             assert "'credits': 95/100" in error["message"]
             assert refused.headers["x-quota-limit"] == "100"
             assert refused.headers["x-quota-remaining"] == "5"
+
+
+async def pool_rows(shop: World, user_id: UUID) -> list[int]:
+    """What each month's credits counter holds, oldest first."""
+    return [amount for code, amount in await counters(shop, user_id) if code == CREDITS]
+
+
+class TestMonthBoundaryRaces:
+    async def test_first_charges_of_a_new_month_share_one_fresh_pool(
+        self, kit: IdentityPlanKit, shop: World, clock: Clock
+    ) -> None:
+        clock.set("2030-03-10T12:00:00")
+        user_id = await shop.user("pro", ends_at=date(2030, 12, 31))
+        await kit.plan_service.check_and_consume_quota(user_id, CREDITS, amount=POOL)
+        clock.set("2030-04-10T00:00:00")
+
+        results = await asyncio.gather(
+            *(
+                kit.plan_service.check_and_consume_quota(user_id, CREDITS, amount=5)
+                for _ in range(30)
+            ),
+            return_exceptions=True,
+        )
+
+        errors = [result for result in results if isinstance(result, BaseException)]
+        assert all(isinstance(error, QuotaExceededError) for error in errors), errors
+        assert len(results) - len(errors) == POOL // 5
+        assert await pool_rows(shop, user_id) == [POOL, POOL]
+
+    async def test_a_renewal_racing_charges_opens_one_new_month(
+        self, kit: IdentityPlanKit, shop: World, clock: Clock
+    ) -> None:
+        clock.set("2030-03-10T12:00:00")
+        user_id = await shop.user()
+        service = kit.plan_service
+        await service.assign_plan(
+            user_id, "pro", ends_at=date(2030, 4, 15), paid_until=date(2030, 4, 10)
+        )
+        await service.check_and_consume_quota(user_id, CREDITS, amount=90)
+        clock.set("2030-04-10T12:00:00")  # grace: not paid, so still March's pool
+
+        def charge() -> Any:
+            return service.check_and_consume_quota(user_id, CREDITS, amount=5)
+
+        def renewal() -> Any:
+            return service.extend_plan(user_id, date(2030, 5, 15), paid_until=date(2030, 5, 10))
+
+        results = await asyncio.wait_for(
+            asyncio.gather(
+                *(charge() for _ in range(15)),
+                renewal(),
+                renewal(),  # the provider delivers the webhook twice
+                *(charge() for _ in range(15)),
+                return_exceptions=True,
+            ),
+            timeout=30,
+        )
+
+        errors = [result for result in results if isinstance(result, BaseException)]
+        assert all(isinstance(error, QuotaExceededError) for error in errors), errors
+        march, *april = await pool_rows(shop, user_id)
+        assert 90 <= march <= POOL
+        assert len(april) <= 1
+        succeeded = 30 + 2 - len(errors) - 2
+        assert march - 90 + sum(april) == succeeded * 5
+
+        # Whatever ran first, the renewal is in force for the next request.
+        usage = await service.check_and_consume_quota(user_id, CREDITS, amount=5)
+        april_now = await pool_rows(shop, user_id)
+        assert len(april_now) == 2
+        assert usage.used == april_now[1] <= POOL
+        await renewal()
+        assert await pool_rows(shop, user_id) == april_now
