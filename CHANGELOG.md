@@ -7,6 +7,8 @@ data. Lines marked **Action** need something from you.
 
 ## [Unreleased]
 
+## [1.13.0] - 2026-12-31
+
 - **Credits:** set `credit_cost` on a feature and using it also takes that many credits from the
   plan's `credits` limit, both or neither. A plan needs a limit for the feature (`-1`: capped only
   by credits) and one for `credits`. Refunds return the credits charged, `UsageInfo` has
