@@ -920,6 +920,27 @@ class TestAdminForms:
         current = await world.plans.get_user_plan(user_id)
         assert (current.plan_code, current.ends_at) == ("free", today() + days(4))
 
+    async def test_a_paid_until_date_can_be_set_and_left_empty(
+        self, world: World, client: AsyncClient
+    ) -> None:
+        user_id = await world.user("free")
+        plan = await world.plans.get_user_plan(user_id)
+        assert await admin_login(client)
+        form = {
+            "user_id": str(user_id),
+            "plan": str(world.ids["pro"]),
+            "started_at": str(today()),
+            "ends_at": str(today() + days(33)),
+            "custom_limits": "{}",
+        }
+        path = f"/admin/user-plan-model/edit/{plan.id}"
+
+        for typed, stored in ((str(today() + days(30)), today() + days(30)), ("", None)):
+            response = await submit(client, path, paid_until=typed, **form)
+            assert response.status_code == 302, response.text
+            await world.plans.invalidate_user_plan_cache(user_id)
+            assert (await world.plans.get_user_plan(user_id)).paid_until == stored
+
     async def test_editing_a_plan_keeps_its_owner(self, world: World, client: AsyncClient) -> None:
         user_id = await world.user("free")
         plan = await world.plans.get_user_plan(user_id)

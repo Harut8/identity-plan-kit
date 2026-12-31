@@ -122,6 +122,19 @@ class UserPlan:
     started_at: date
     ends_at: date
     custom_limits: dict[str, Any] = field(default_factory=dict)
+    paid_until: date | None = None  # None means the same as ends_at
+
+    @property
+    def paid_through(self) -> date:
+        """Monthly limits don't start over on or after this date."""
+        return self.paid_until or self.ends_at
+
+    @property
+    def is_unpaid(self) -> bool:
+        """Access only: ``paid_until`` says no part of the plan is paid for."""
+        if self.paid_until is None:
+            return False
+        return self.paid_until <= self.started_at and self.paid_until < self.ends_at
 
     @property
     def is_active(self) -> bool:

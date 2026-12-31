@@ -12,12 +12,15 @@ are correct across all date edge cases.
 """
 
 from calendar import monthrange
+from dataclasses import replace
 from datetime import date, timedelta
 from unittest.mock import patch
+from uuid import uuid4
 
 import pytest
 
-from identity_plan_kit.plans.domain.entities import PeriodType
+from identity_plan_kit.plans.cache.serializers import dict_to_user_plan, user_plan_to_dict
+from identity_plan_kit.plans.domain.entities import PeriodType, UserPlan
 from identity_plan_kit.plans.repositories.usage_repo import (
     DEFAULT_LIFETIME_END_YEAR,
     DEFAULT_LIFETIME_START_YEAR,
@@ -529,3 +532,58 @@ class TestAnchoredMonthlyPeriod:
         anchor = date(2030, 1, 31)
         assert period_range(PeriodType.DAILY, on=day, anchor=anchor) == (day, day)
         assert period_range(None, on=day, anchor=anchor) == period_range(None, on=day)
+
+
+class TestPaidThrough:
+    """A monthly period opens only if it starts before ``paid_through``."""
+
+    @pytest.mark.parametrize(
+        ("day", "anchor", "paid_through", "expected"),
+        [
+            # the plan's last day, and grace days after it
+            ("2030-03-09", "2030-02-09", "2030-03-09", ("2030-02-09", "2030-03-08")),
+            ("2030-05-20", "2030-02-09", "2030-03-09", ("2030-02-09", "2030-03-08")),
+            # paid one day into the next month: it opens
+            ("2030-03-09", "2030-02-09", "2030-03-10", ("2030-03-09", "2030-04-08")),
+            # the first month exists even for a one-day plan
+            ("2030-02-09", "2030-02-09", "2030-02-09", ("2030-02-09", "2030-03-08")),
+            # month-end anchor: the exact earlier window, no drift
+            ("2030-02-28", "2030-01-31", "2030-02-28", ("2030-01-31", "2030-02-27")),
+            ("2030-04-02", "2030-01-31", "2030-03-31", ("2030-02-28", "2030-03-30")),
+        ],
+    )
+    def test_no_window_opens_on_or_after_it(
+        self, day: str, anchor: str, paid_through: str, expected: tuple[str, str]
+    ) -> None:
+        window = period_range(
+            PeriodType.MONTHLY,
+            on=date.fromisoformat(day),
+            anchor=date.fromisoformat(anchor),
+            paid_through=date.fromisoformat(paid_through),
+        )
+        assert window == tuple(date.fromisoformat(value) for value in expected)
+
+    def test_daily_and_lifetime_ignore_it(self) -> None:
+        day, past = date(2030, 3, 10), date(2030, 1, 1)
+        for period in (PeriodType.DAILY, None):
+            assert period_range(period, on=day, anchor=past, paid_through=past) == period_range(
+                period, on=day
+            )
+
+
+def test_a_cached_user_plan_keeps_paid_until_and_older_entries_are_misses() -> None:
+    plan = UserPlan(
+        id=uuid4(),
+        user_id=uuid4(),
+        plan_id=uuid4(),
+        plan_code="pro",
+        started_at=date(2030, 1, 1),
+        ends_at=date(2030, 2, 5),
+        paid_until=date(2030, 2, 1),
+    )
+    for stored in (plan, replace(plan, paid_until=None)):
+        assert dict_to_user_plan(user_plan_to_dict(stored)) == stored
+    entry = user_plan_to_dict(plan)
+    del entry["paid_until"]  # written by the previous version
+    with pytest.raises(KeyError):
+        dict_to_user_plan(entry)

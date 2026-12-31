@@ -88,6 +88,8 @@ def run_migrations_offline() -> None:
         version_table=VERSION_TABLE,
         compare_type=True,
         compare_server_default=True,
+        # Each revision commits on its own, so its locks don't last into the next one.
+        transaction_per_migration=True,
     )
 
     with context.begin_transaction():
@@ -134,6 +136,8 @@ def do_run_migrations(connection: Connection) -> None:
         version_table=VERSION_TABLE,
         compare_type=True,
         compare_server_default=True,
+        # Each revision commits on its own, so its locks don't last into the next one.
+        transaction_per_migration=True,
     )
 
     with context.begin_transaction():

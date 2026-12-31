@@ -30,6 +30,7 @@ from identity_plan_kit.plans.models.user_plan import UserPlanModel
 from identity_plan_kit.plans.repositories.usage_repo import (
     QuotaExceededInRepoError,
     UsageRepository,
+    utc_today,
 )
 
 # Skip if testcontainers not available
@@ -68,8 +69,8 @@ async def create_test_data(session: AsyncSession, suffix: str) -> tuple[UUID, in
     user_plan = UserPlanModel(
         user_id=user.id,
         plan_id=plan.id,
-        started_at=date.today(),
-        ends_at=date.today() + timedelta(days=365),
+        started_at=utc_today(),
+        ends_at=utc_today() + timedelta(days=365),
     )
     session.add(user_plan)
     await session.flush()
@@ -106,7 +107,8 @@ class TestDailyPeriodBehavior:
                     amount=10,
                     limit=100,
                     period=PeriodType.DAILY,
-                    anchor=date.today(),
+                    anchor=utc_today(),
+                    paid_through=date.max,
                 )
 
         # Verify the period boundaries
@@ -119,7 +121,7 @@ class TestDailyPeriodBehavior:
             )
             record = result.scalar_one()
 
-        today = date.today()
+        today = utc_today()
         assert record.start_period == today, f"Start should be today: {today}"
         assert record.end_period == today, f"End should be today: {today}"
 
@@ -146,7 +148,7 @@ class TestDailyPeriodBehavior:
                 )
 
                 # Manually create a usage record for yesterday
-                yesterday = date.today() - timedelta(days=1)
+                yesterday = utc_today() - timedelta(days=1)
                 yesterday_usage = FeatureUsageModel(
                     user_plan_id=user_plan_id,
                     feature_id=feature_id,
@@ -167,7 +169,8 @@ class TestDailyPeriodBehavior:
                     amount=50,
                     limit=100,
                     period=PeriodType.DAILY,
-                    anchor=date.today(),
+                    anchor=utc_today(),
+                    paid_through=date.max,
                 )
 
         # Should start fresh today
@@ -203,7 +206,8 @@ class TestMonthlyPeriodBehavior:
                     amount=10,
                     limit=100,
                     period=PeriodType.MONTHLY,
-                    anchor=date.today(),
+                    anchor=utc_today(),
+                    paid_through=date.max,
                 )
 
         # Verify the period boundaries
@@ -216,7 +220,7 @@ class TestMonthlyPeriodBehavior:
             )
             record = result.scalar_one()
 
-        today = date.today()  # the anchor the call passed
+        today = utc_today()  # the anchor the call passed
         year, month = (today.year, today.month + 1) if today.month < 12 else (today.year + 1, 1)
         next_start = date(year, month, min(today.day, monthrange(year, month)[1]))
 
@@ -252,7 +256,8 @@ class TestMonthlyPeriodBehavior:
                         amount=20,
                         limit=100,
                         period=PeriodType.MONTHLY,
-                        anchor=date.today(),
+                        anchor=utc_today(),
+                        paid_through=date.max,
                     )
                     assert new_usage == (i + 1) * 20
 
@@ -289,7 +294,7 @@ class TestMonthlyPeriodBehavior:
                 )
 
                 # Create usage record for the window that ended yesterday
-                today = date.today()
+                today = utc_today()
                 year, month = (
                     (today.year, today.month - 1) if today.month > 1 else (today.year - 1, 12)
                 )
@@ -316,7 +321,8 @@ class TestMonthlyPeriodBehavior:
                     amount=50,
                     limit=100,
                     period=PeriodType.MONTHLY,
-                    anchor=date.today(),
+                    anchor=utc_today(),
+                    paid_through=date.max,
                 )
 
         assert new_usage == 50, f"This month should start fresh, got {new_usage}"
@@ -351,7 +357,8 @@ class TestLifetimePeriodBehavior:
                     amount=10,
                     limit=100,
                     period=None,  # Lifetime
-                    anchor=date.today(),
+                    anchor=utc_today(),
+                    paid_through=date.max,
                 )
 
         # Verify the period boundaries
@@ -395,7 +402,8 @@ class TestLifetimePeriodBehavior:
                     amount=30,
                     limit=100,
                     period=None,
-                    anchor=date.today(),
+                    anchor=utc_today(),
+                    paid_through=date.max,
                 )
                 assert new_usage == 30
 
@@ -409,7 +417,8 @@ class TestLifetimePeriodBehavior:
                     amount=40,
                     limit=100,
                     period=None,
-                    anchor=date.today(),
+                    anchor=utc_today(),
+                    paid_through=date.max,
                 )
                 assert new_usage == 70
 
@@ -423,7 +432,8 @@ class TestLifetimePeriodBehavior:
                     amount=30,
                     limit=100,
                     period=None,
-                    anchor=date.today(),
+                    anchor=utc_today(),
+                    paid_through=date.max,
                 )
                 assert new_usage == 100
 
@@ -435,7 +445,8 @@ class TestLifetimePeriodBehavior:
                         amount=1,
                         limit=100,
                         period=None,
-                        anchor=date.today(),
+                        anchor=utc_today(),
+                        paid_through=date.max,
                     )
 
 
@@ -462,7 +473,7 @@ class TestConcurrentPeriodOperations:
                 )
 
         # A plan started earlier: on the day a monthly window starts it shares the daily row.
-        started_at = date.today() - timedelta(days=1)
+        started_at = utc_today() - timedelta(days=1)
 
         async def consume_with_period(period: PeriodType | None) -> tuple[PeriodType | None, int]:
             async with session_factory() as session:
@@ -475,6 +486,7 @@ class TestConcurrentPeriodOperations:
                         limit=100,
                         period=period,
                         anchor=started_at,
+                        paid_through=date.max,
                     )
                     return (period, new_usage)
 
@@ -530,7 +542,7 @@ class TestUsageResetBehavior:
                 )
 
                 # Create usage records for different periods
-                today = date.today()
+                today = utc_today()
                 _, last_day = monthrange(today.year, today.month)
 
                 # Daily record
@@ -562,7 +574,12 @@ class TestUsageResetBehavior:
         async with session_factory() as test_session:
             async with test_session.begin():
                 repo = UsageRepository(test_session)
-                await repo.reset_usage(user_plan_id, feature_id)
+                await repo.reset_usage(
+                    user_plan_id,
+                    feature_id,
+                    anchor=utc_today().replace(day=1),
+                    paid_through=date.max,
+                )
 
         # Verify daily was reset but monthly preserved
         async with session_factory() as verify_session:
@@ -578,7 +595,7 @@ class TestUsageResetBehavior:
             }
 
         # At least the current period should be reset
-        today = date.today()
+        today = utc_today()
         if (today, today) in records:
             assert records[(today, today)] == 0, "Daily should be reset to 0"
 
@@ -604,7 +621,7 @@ class TestUsageQueryBehavior:
                 )
 
                 # Create yesterday's usage (should not be returned for daily)
-                yesterday = date.today() - timedelta(days=1)
+                yesterday = utc_today() - timedelta(days=1)
                 old_usage = FeatureUsageModel(
                     user_plan_id=user_plan_id,
                     feature_id=feature_id,
@@ -620,7 +637,12 @@ class TestUsageQueryBehavior:
             async with test_session.begin():
                 repo = UsageRepository(test_session)
                 current = await repo.get_current_usage(
-                    user_plan_id, feature_id, PeriodType.DAILY, anchor=date.today())
+                    user_plan_id,
+                    feature_id,
+                    PeriodType.DAILY,
+                    anchor=utc_today(),
+                    paid_through=date.max,
+                )
 
         assert current == 0, f"Today's usage should be 0, got {current}"
 
@@ -642,7 +664,7 @@ class TestUsageQueryBehavior:
                 )
 
                 # Create old usage (yesterday, should be excluded for daily)
-                yesterday = date.today() - timedelta(days=1)
+                yesterday = utc_today() - timedelta(days=1)
                 old_usage = FeatureUsageModel(
                     user_plan_id=user_plan_id,
                     feature_id=feature_id,
@@ -653,7 +675,7 @@ class TestUsageQueryBehavior:
                 setup_session.add(old_usage)
 
                 # Create current usage (today)
-                today = date.today()
+                today = utc_today()
                 current_usage = FeatureUsageModel(
                     user_plan_id=user_plan_id,
                     feature_id=feature_id,
@@ -668,7 +690,9 @@ class TestUsageQueryBehavior:
         async with session_factory() as test_session:
             async with test_session.begin():
                 repo = UsageRepository(test_session)
-                all_usage = await repo.get_all_usage(user_plan_id)
+                all_usage = await repo.get_all_usage(
+                    user_plan_id, anchor=utc_today(), paid_through=date.max
+                )
 
         # Should only include today's record
         assert len(all_usage) == 1, f"Expected 1 current record, got {len(all_usage)}"

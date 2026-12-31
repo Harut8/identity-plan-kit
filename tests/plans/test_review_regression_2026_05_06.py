@@ -241,12 +241,12 @@ class TestNegativeAmountQuotaBypass:
     async def test_record_usage_rejects_zero(self) -> None:
         repo = UsageRepository(AsyncMock())
         with pytest.raises(ValidationError, match="positive integer"):
-            await repo.record_usage(uuid4(), uuid4(), amount=0, period=PeriodType.DAILY, anchor=date.today())
+            await repo.record_usage(uuid4(), uuid4(), amount=0, period=PeriodType.DAILY, anchor=date.today(), paid_through=date.max)
 
     async def test_record_usage_rejects_negative(self) -> None:
         repo = UsageRepository(AsyncMock())
         with pytest.raises(ValidationError, match="positive integer"):
-            await repo.record_usage(uuid4(), uuid4(), amount=-5, period=PeriodType.DAILY, anchor=date.today())
+            await repo.record_usage(uuid4(), uuid4(), amount=-5, period=PeriodType.DAILY, anchor=date.today(), paid_through=date.max)
 
     async def test_atomic_check_and_consume_zero_is_readonly_noop(self) -> None:
         """amount=0 peeks at current usage without touching the counter."""
@@ -261,6 +261,7 @@ class TestNegativeAmountQuotaBypass:
             limit=100,
             period=PeriodType.DAILY,
             anchor=date.today(),
+            paid_through=date.max,
         )
 
         assert result == 42
@@ -279,6 +280,7 @@ class TestNegativeAmountQuotaBypass:
                 limit=-1,
                 period=PeriodType.DAILY,
                 anchor=date.today(),
+                paid_through=date.max,
             )
 
     async def test_atomic_check_and_consume_rejects_negative_when_limited(
@@ -293,6 +295,7 @@ class TestNegativeAmountQuotaBypass:
                 limit=100,
                 period=PeriodType.DAILY,
                 anchor=date.today(),
+                paid_through=date.max,
             )
 
     async def test_service_check_and_consume_quota_rejects_zero(

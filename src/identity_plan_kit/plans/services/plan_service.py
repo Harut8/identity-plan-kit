@@ -6,7 +6,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
-from datetime import date
+from datetime import date, timedelta
 from typing import Any, TypeVar
 from uuid import UUID
 
@@ -19,6 +19,7 @@ from identity_plan_kit.plans.cache.user_plan_cache import UserPlanCache
 from identity_plan_kit.plans.domain.entities import (
     CREDITS_FEATURE_CODE,
     Feature,
+    PeriodType,
     Plan,
     PlanLimit,
     UserPlan,
@@ -122,7 +123,13 @@ def _usage_info(user_plan: UserPlan, limit: PlanLimit, used: int, today: date) -
     # Explicit None check: a custom limit of 0 is a limit.
     custom_limit = user_plan.get_custom_limit(limit.feature_code)
     effective_limit = custom_limit if custom_limit is not None else limit.limit
-    period_start, period_end = period_range(limit.period, on=today, anchor=user_plan.started_at)
+    # The first monthly period exists for every plan; unpaid, it holds no allowance.
+    if limit.period == PeriodType.MONTHLY and user_plan.is_unpaid and effective_limit > 0:
+        effective_limit = 0
+    paid_through = user_plan.paid_through
+    period_start, period_end = period_range(
+        limit.period, on=today, anchor=user_plan.started_at, paid_through=paid_through
+    )
     return UsageInfo(
         feature_code=limit.feature_code,
         used=used,
@@ -131,7 +138,36 @@ def _usage_info(user_plan: UserPlan, limit: PlanLimit, used: int, today: date) -
         remaining=_remaining(effective_limit, used),
         period_start=period_start,
         period_end=period_end,
+        no_reset=limit.period == PeriodType.MONTHLY
+        and period_end + timedelta(days=1) >= paid_through,
     )
+
+
+def _paid_until_for(user_plan: UserPlan, ends_at: date, paid_until: date | None) -> date | None:
+    """The ``paid_until`` to store when a plan's end date is set.
+
+    Once a plan has one, a new end date must say what is paid: the old date kept
+    silently could hold back a renewal, and dropped silently it would refill the
+    limits of a grace period.
+    """
+    if paid_until is None:
+        if user_plan.paid_until is not None and ends_at != user_plan.ends_at:
+            raise InvalidPlanDatesError(
+                message=(
+                    "this plan has a paid_until date: pass paid_until with the new ends_at "
+                    f"({user_plan.paid_until} to only extend access, a later date for a renewal)"
+                ),
+                started_at=user_plan.started_at,
+                ends_at=ends_at,
+            )
+        return user_plan.paid_until
+    if paid_until > ends_at:
+        raise InvalidPlanDatesError(
+            message=f"paid_until ({paid_until}) can't be after ends_at ({ends_at})",
+            started_at=user_plan.started_at,
+            ends_at=ends_at,
+        )
+    return paid_until
 
 
 def _credit_pool(user_plan: UserPlan, plan: Plan, limit: PlanLimit) -> PlanLimit | None:
@@ -162,6 +198,7 @@ def _usage_info_to_cached(info: UsageInfo) -> dict[str, object]:
         "remaining": info.remaining,
         "period_end": info.period_end.isoformat() if info.period_end else None,
         "credit_cost": info.credit_cost,
+        "no_reset": info.no_reset,
         "credits": _usage_info_to_cached(info.credits) if info.credits else None,
     }
 
@@ -214,6 +251,7 @@ def _usage_info_from_cached(cached: dict[str, object], feature_code: str) -> Usa
         period=period,
         remaining=remaining,
         period_end=end,
+        no_reset=cached.get("no_reset") is True,
         credit_cost=credit_cost,
         credits=pool,
     )
@@ -636,6 +674,10 @@ class PlanService:
         When the pool runs out, ``QuotaExceededError`` names the feature
         ``"credits"``. For a variable cost, charge ``"credits"`` itself.
 
+        Several charges in one transaction of your own (``session``): charge the
+        features with a cost first. After one without, a charge with a cost can
+        deadlock with a concurrent ``reset_usage`` of the same user.
+
         **Idempotency Support:**
 
         When ``idempotency_key`` is provided and a state store is configured,
@@ -892,6 +934,7 @@ class PlanService:
                 limit=info.limit,
                 period=limit.period,
                 anchor=user_plan.started_at,
+                paid_through=user_plan.paid_through,
                 on=today,
             )
         except QuotaExceededInRepoError as e:
@@ -1095,6 +1138,7 @@ class PlanService:
             remaining=_remaining(row.limit, new_usage),
             period_start=row.period_start,
             period_end=row.period_end,
+            no_reset=row.no_reset,
         )
 
     def _idempotency_store(self) -> StateStore | None:
@@ -1238,6 +1282,7 @@ class PlanService:
             limit.feature_id,
             limit.period,
             anchor=user_plan.started_at,
+            paid_through=user_plan.paid_through,
             on=today,
         )
         return _usage_info(user_plan, limit, used, today)
@@ -1250,6 +1295,7 @@ class PlanService:
         self,
         started_at: date | None,
         ends_at: date | None,
+        paid_until: date | None = None,
     ) -> None:
         """
         Validate plan date range.
@@ -1257,6 +1303,7 @@ class PlanService:
         Args:
             started_at: Plan start date
             ends_at: Plan end date
+            paid_until: End of the paid time
 
         Raises:
             InvalidPlanDatesError: If dates are invalid
@@ -1264,6 +1311,12 @@ class PlanService:
         if started_at is not None and ends_at is not None and ends_at < started_at:
             raise InvalidPlanDatesError(
                 message=f"ends_at ({ends_at}) must be after started_at ({started_at})",
+                started_at=started_at,
+                ends_at=ends_at,
+            )
+        if paid_until is not None and ends_at is not None and paid_until > ends_at:
+            raise InvalidPlanDatesError(
+                message=f"paid_until ({paid_until}) can't be after ends_at ({ends_at})",
                 started_at=started_at,
                 ends_at=ends_at,
             )
@@ -1301,6 +1354,8 @@ class PlanService:
         expire_current: bool = True,
         session: AsyncSession | None = None,
         auth_context: dict[str, Any] | None = None,
+        *,
+        paid_until: date | None = None,
     ) -> UserPlan:
         """
         Assign a user to a plan.
@@ -1363,6 +1418,11 @@ class PlanService:
             session: Optional external session for transaction participation
             auth_context: Optional dict with caller info for authorization callback.
                 Common keys: ``caller_user_id``, ``is_admin``, ``is_webhook``
+            paid_until: End of the paid time, when ``ends_at`` includes a grace
+                period (None: same as ``ends_at``). Monthly limits don't start
+                over on or after it. On or before ``started_at`` with a later
+                ``ends_at``, nothing is paid: the plan gives access, and its
+                monthly limits are 0 until a later ``paid_until`` is set.
 
         Returns:
             Created UserPlan entity
@@ -1384,7 +1444,7 @@ class PlanService:
         # Check authorization if callback is configured
         await self._check_authorization("assign_plan", user_id, auth_context)
         # Validate inputs before hitting database
-        self._validate_plan_dates(started_at, ends_at)
+        self._validate_plan_dates(started_at, ends_at, paid_until)
         self._validate_custom_limits(custom_limits)
 
         async with self._create_uow(session=session) as uow:
@@ -1419,6 +1479,7 @@ class PlanService:
                     ends_at=ends_at,
                     custom_limits=custom_limits,
                     plan_code=plan.code,
+                    paid_until=paid_until,
                 )
             except ForeignKeyViolationError as e:
                 # Translate technical exception to business exception
@@ -1453,6 +1514,8 @@ class PlanService:
         custom_limits: dict[str, Any] | None = None,
         session: AsyncSession | None = None,
         auth_context: dict[str, Any] | None = None,
+        *,
+        paid_until: date | None = None,
     ) -> UserPlan:
         """
         Switch the user's active plan to another one, in place.
@@ -1476,6 +1539,8 @@ class PlanService:
             custom_limits: Custom limits for the new plan (None clears them)
             session: Optional external session for transaction participation
             auth_context: Optional dict with caller info for authorization callback
+            paid_until: New end of the paid time (None keeps it; required with a
+                new ``ends_at`` once the plan has one)
 
         Returns:
             Updated UserPlan entity
@@ -1483,7 +1548,8 @@ class PlanService:
         Raises:
             UserPlanNotFoundError: If user has no active plan
             PlanNotFoundError: If plan_code doesn't exist
-            InvalidPlanDatesError: If ends_at is before the plan's started_at
+            InvalidPlanDatesError: If ends_at is before the plan's started_at, or
+                paid_until is missing or outside the plan's dates
             InvalidCustomLimitsError: If custom_limits values are invalid
             PlanAuthorizationError: If authorization callback returns False
         """
@@ -1505,6 +1571,7 @@ class PlanService:
 
             new_ends_at = ends_at if ends_at is not None else user_plan.ends_at
             self._validate_plan_dates(user_plan.started_at, new_ends_at)
+            new_paid_until = _paid_until_for(user_plan, new_ends_at, paid_until)
 
             updated_plan = await uow.plans.change_user_plan(
                 user_plan,
@@ -1512,6 +1579,7 @@ class PlanService:
                 plan_code=plan.code,
                 ends_at=new_ends_at,
                 custom_limits=custom_limits or {},
+                paid_until=new_paid_until,
             )
 
         # After commit; with an external session the caller owns the
@@ -1655,11 +1723,24 @@ class PlanService:
         new_ends_at: date,
         session: AsyncSession | None = None,
         auth_context: dict[str, Any] | None = None,
+        *,
+        paid_until: date | None = None,
     ) -> UserPlan:
         """
         Extend user's current plan end date.
 
-        Use this when a payment webhook indicates subscription renewal.
+        Use this when a payment webhook indicates subscription renewal, or to keep
+        access open for a grace period.
+
+        It is for renewals that keep the billing day. A late payment that starts a
+        new billing cycle on the day it is made can open two allowances here: the
+        period running then, and the next one on the plan's reset day. For that,
+        use :meth:`assign_plan`, once per payment (deduplicate on your side).
+
+        A plan with a grace period carries two dates: ``new_ends_at`` for access
+        and ``paid_until`` for what was paid. Monthly limits start over only for
+        paid time, so moving ``paid_until`` forward opens the next period, once:
+        repeating the same call changes nothing.
 
         .. warning:: **SECURITY: Privileged Operation**
 
@@ -1680,12 +1761,15 @@ class PlanService:
             new_ends_at: New plan end date
             session: Optional external session for transaction participation
             auth_context: Optional dict with caller info for authorization callback
+            paid_until: End of the paid time (None keeps it; required with a new
+                end date once the plan has one)
 
         Returns:
             Updated UserPlan entity
 
         Raises:
             UserPlanNotFoundError: If user has no active plan
+            InvalidPlanDatesError: If paid_until is missing or outside the plan's dates
             PlanAuthorizationError: If authorization callback returns False
 
         Example:
@@ -1706,6 +1790,7 @@ class PlanService:
             updated_plan = await uow.plans.update_user_plan(
                 user_plan,
                 ends_at=new_ends_at,
+                paid_until=_paid_until_for(user_plan, new_ends_at, paid_until),
             )
 
             if updated_plan is None:
@@ -1878,7 +1963,12 @@ class PlanService:
                 if feature is None:
                     raise FeatureNotFoundError(feature_code)
 
-                await uow.usage.reset_usage(user_plan.id, feature.id)
+                await uow.usage.reset_usage(
+                    user_plan.id,
+                    feature.id,
+                    anchor=user_plan.started_at,
+                    paid_through=user_plan.paid_through,
+                )
 
                 logger.info(
                     "usage_reset",
@@ -1887,7 +1977,11 @@ class PlanService:
                 )
             else:
                 # Reset all usage for this user plan in a single query
-                reset_count = await uow.usage.reset_all_usage(user_plan.id)
+                reset_count = await uow.usage.reset_all_usage(
+                    user_plan.id,
+                    anchor=user_plan.started_at,
+                    paid_through=user_plan.paid_through,
+                )
 
                 logger.info(
                     "all_usage_reset",

@@ -153,8 +153,17 @@ Pick the method by what was bought:
 
 | Event | Call | Usage and reset day |
 | ----- | ---- | ------------------- |
-| First purchase, or buying again after the plan ended | `assign_plan(user_id, "pro", ends_at=...)` | Start fresh: usage is zero and the month starts today |
-| Upgrade or downgrade of the active plan | `change_plan(user_id, "business")` | Kept: 80 of 100 used becomes 80 of 500 |
+| First purchase (also from the free default plan), or buying again after the plan ended | `assign_plan(user_id, "pro", ends_at=...)` | Start fresh: usage is zero and the month starts today |
+| Upgrade or downgrade between paid plans | `change_plan(user_id, "business", ends_at=...)` | Kept: 80 of 100 used becomes 80 of 500 |
+| Renewal that keeps the billing day | `extend_plan(user_id, new_ends_at)` | Kept. The next month starts on the reset day |
+| A late payment that starts a new billing cycle | `assign_plan(user_id, "pro", ends_at=...)`, once per payment | Start fresh |
+
+Don't use `extend_plan` for a new cycle: a plan started on February 9, paid on May 1 for May 1 to
+June 1, would open a month on May 1 and another on May 9. `assign_plan` doesn't deduplicate, so do
+that yourself.
+
+New users are on the default plan, which ends in 100 years. `change_plan` without `ends_at` keeps
+that date, so a first purchase made with it would never end.
 
 Usage carries over per period: give a feature (and `credits`) the same `period` in every plan users
 can switch between, because a daily and a monthly limit are counted separately.
@@ -252,10 +261,41 @@ is charged again.
 | `period` | Usage starts over |
 | -------- | ----------------- |
 | `daily` | Every day at 00:00 UTC |
-| `monthly` | On the day of the month the user's plan started (`user_plans.started_at`, UTC). A shorter month uses its last day: a plan started on January 30 resets on February 28, then March 30 |
+| `monthly` | On the day of the month the user's plan started (`user_plans.started_at`, UTC). A shorter month uses its last day: a plan started on January 30 resets on February 28, then March 30. Only for [paid time](#last-day-and-grace-periods) |
 | none (lifetime) | Never |
 
-`UsageInfo.resets_on` is the next reset date (`None` for lifetime limits).
+`UsageInfo.resets_on` is the next reset date. It is `None` for lifetime limits, and for a monthly
+limit whose next month is not paid for yet.
+
+#### Last day and grace periods
+
+`ends_at` is the last day of access, inclusive. A new month opens only if it starts **before** the
+paid-through date, which is `ends_at` unless `paid_until` says otherwise. So a plan from
+February 9 to March 9 gets nothing new on March 9: what is used that day still counts against the
+month that began on February 9, even if the user cancelled.
+
+To keep access open while a payment is late, give both dates:
+
+```python
+paid = date(2030, 3, 9)  # your provider's current period end
+await kit.plan_service.assign_plan(
+    user_id, "pro", ends_at=paid + timedelta(days=3), paid_until=paid
+)
+
+# The renewal is paid, on time or during the grace days: the next month opens, once.
+await kit.plan_service.extend_plan(
+    user_id, date(2030, 4, 12), paid_until=date(2030, 4, 9)
+)
+```
+
+- Grace days continue the last paid month: same counters, no new credits.
+- A plan with nothing paid (`paid_until` on or before its start, `ends_at` later) gives access,
+  but its monthly limits are 0 until a later `paid_until` is set.
+- Sending the same renewal again changes nothing.
+- Once a plan has `paid_until`, `extend_plan` and `change_plan` need it with every new `ends_at`
+  (pass the old value to only extend access). Without it they raise `InvalidPlanDatesError`, so a
+  stale date can neither hold back a renewal nor be dropped and refill a grace period.
+- `change_plan` without `ends_at` keeps both dates. `assign_plan` without `paid_until` stores none.
 
 ### Credits
 
@@ -593,6 +633,7 @@ A full `env.py` is in [`examples/integration/sample_alembic_env.py`](https://git
 | `ipk_010_align_schema` | The schema exactly as the models declare it: foreign-key `ON DELETE` rules, indexes, constraint names |
 | `ipk_011_feature_credit_cost` | `features.credit_cost` |
 | `ipk_012_usage_period_key` | `end_period` in the unique key of `feature_usage` |
+| `ipk_013_user_plan_paid_until` | `user_plans.paid_until` |
 
 [CHANGELOG.md](https://github.com/Harut8/identity-plan-kit/blob/main/CHANGELOG.md) lists each release's migrations, the locks they take, and
 whether their downgrade loses data. Migrations only ship in minor and major releases, never

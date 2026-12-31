@@ -47,7 +47,11 @@ class UsageInfo:
     """First day of the period these numbers are for. Refunds match the charged period by it."""
 
     period_end: date | None = field(default=None, repr=False, compare=False)
-    """Last day of the period these numbers are for."""
+    """Last day of the period these numbers are for. A monthly period goes on past it on a
+    plan's last day and in a grace period, when no new one is paid for."""
+
+    no_reset: bool = field(default=False, repr=False, compare=False)
+    """No paid period follows this one, so ``resets_on`` is None."""
 
     credit_cost: int | None = None
     """Credits one use of the feature takes, as charged. None when it takes none."""
@@ -57,8 +61,12 @@ class UsageInfo:
 
     @property
     def resets_on(self) -> date | None:
-        """The day usage starts over. None for lifetime limits, or when unknown."""
-        if self.period is None or self.period_end is None:
+        """The day usage starts over, as the plan stands now.
+
+        None for lifetime limits, when unknown, and for a monthly limit whose next
+        period is not paid for (it opens once a renewal moves the paid date on).
+        """
+        if self.no_reset or self.period is None or self.period_end is None:
             return None
         return self.period_end + timedelta(days=1)
 

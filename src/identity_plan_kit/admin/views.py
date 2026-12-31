@@ -954,6 +954,7 @@ class UserPlanAdmin(BaseAdminView, model=UserPlanModel):
         UserPlanModel.plan,
         UserPlanModel.started_at,
         UserPlanModel.ends_at,
+        UserPlanModel.paid_until,
     ]
     column_sortable_list = [
         UserPlanModel.started_at,
@@ -967,6 +968,7 @@ class UserPlanAdmin(BaseAdminView, model=UserPlanModel):
         UserPlanModel.plan,
         UserPlanModel.started_at,
         UserPlanModel.ends_at,
+        UserPlanModel.paid_until,
         UserPlanModel.custom_limits,
     ]
 
@@ -979,6 +981,7 @@ class UserPlanAdmin(BaseAdminView, model=UserPlanModel):
         UserPlanModel.plan,
         UserPlanModel.started_at,
         UserPlanModel.ends_at,
+        UserPlanModel.paid_until,
         UserPlanModel.custom_limits,
     ]
 
@@ -996,6 +999,10 @@ class UserPlanAdmin(BaseAdminView, model=UserPlanModel):
         "plan": {"validators": [validators.DataRequired()]},
         "started_at": {"validators": [validators.DataRequired()]},
         "ends_at": {"validators": [validators.DataRequired()]},
+        "paid_until": {
+            "description": "Only with a grace period: monthly limits don't start over from "
+            "this date on. Empty means the same as ends_at; update both on a renewal.",
+        },
     }
 
     async def on_model_change(

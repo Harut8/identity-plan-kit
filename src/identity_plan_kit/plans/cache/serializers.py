@@ -66,6 +66,7 @@ def user_plan_to_dict(user_plan: UserPlan) -> dict:
         "started_at": user_plan.started_at.isoformat(),
         "ends_at": user_plan.ends_at.isoformat(),
         "custom_limits": user_plan.custom_limits,
+        "paid_until": user_plan.paid_until.isoformat() if user_plan.paid_until else None,
     }
 
 
@@ -79,4 +80,6 @@ def dict_to_user_plan(data: dict) -> UserPlan:
         started_at=date.fromisoformat(data["started_at"]),
         ends_at=date.fromisoformat(data["ends_at"]),
         custom_limits=data.get("custom_limits", {}),
+        # A KeyError (an older entry) is a cache miss, like credit_cost above.
+        paid_until=date.fromisoformat(data["paid_until"]) if data["paid_until"] else None,
     )

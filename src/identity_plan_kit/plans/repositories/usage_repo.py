@@ -5,7 +5,7 @@ from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import func, select, update
+from sqlalchemy import ColumnElement, and_, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -46,6 +46,7 @@ def period_range(
     period: PeriodType | None,
     on: date | None = None,
     anchor: date | None = None,
+    paid_through: date | None = None,
 ) -> tuple[date, date]:
     """
     First and last day of the period that contains ``on`` (default: today, UTC).
@@ -59,6 +60,10 @@ def period_range(
     Each start is computed from ``anchor``, so it never drifts: an anchor on
     Jan 31 gives Jan 31, Feb 28, Mar 31. Without ``anchor`` it is the calendar
     month.
+
+    A monthly period opens only if it starts before ``paid_through`` (the plan's
+    ``paid_through``): from that date on, on a last day or in a grace period, the
+    last paid period goes on, with the same dates. The first one always exists.
     """
     day = on or utc_today()
 
@@ -66,6 +71,9 @@ def period_range(
         return day, day
     if period == PeriodType.MONTHLY:
         anchor_day = anchor.day if anchor else 1
+        if paid_through is not None:
+            last_day = paid_through - timedelta(days=1)
+            day = min(day, max(last_day, anchor) if anchor else last_day)
         months = day.year * 12 + day.month - 1
         if day < _month_start(months, anchor_day):
             months -= 1
@@ -93,6 +101,18 @@ class QuotaExceededInRepoError(BaseError):
         self.limit = limit
         self.requested = requested
         super().__init__(message="Quota exceeded")
+
+
+def _current_counters(anchor: date, paid_through: date) -> ColumnElement[bool]:
+    """The counters in use today: their period contains today, or it is the last paid month."""
+    today = utc_today()
+    start, end = period_range(
+        PeriodType.MONTHLY, on=today, anchor=anchor, paid_through=paid_through
+    )
+    return or_(
+        and_(FeatureUsageModel.start_period <= today, FeatureUsageModel.end_period >= today),
+        and_(FeatureUsageModel.start_period == start, FeatureUsageModel.end_period == end),
+    )
 
 
 class UsageRepository(BaseRepository[FeatureUsageModel, FeatureUsage]):
@@ -128,6 +148,7 @@ class UsageRepository(BaseRepository[FeatureUsageModel, FeatureUsage]):
         period: PeriodType | None,
         *,
         anchor: date,
+        paid_through: date,
         on: date | None = None,
     ) -> int:
         """
@@ -138,12 +159,13 @@ class UsageRepository(BaseRepository[FeatureUsageModel, FeatureUsage]):
             feature_id: Feature UUID
             period: Period type (daily/monthly/None)
             anchor: The plan's ``started_at``; monthly periods start on its day
+            paid_through: The plan's ``paid_through``; no month opens from it on
             on: The day whose period this is (default: today, UTC)
 
         Returns:
             Current usage count
         """
-        start, end = self._get_period_range(period, anchor, on)
+        start, end = self._get_period_range(period, anchor, on, paid_through=paid_through)
 
         stmt = select(FeatureUsageModel.feature_usage).where(
             FeatureUsageModel.user_plan_id == user_plan_id,
@@ -164,6 +186,7 @@ class UsageRepository(BaseRepository[FeatureUsageModel, FeatureUsage]):
         period: PeriodType | None,
         *,
         anchor: date,
+        paid_through: date,
         on: date | None = None,
     ) -> int:
         """
@@ -177,6 +200,7 @@ class UsageRepository(BaseRepository[FeatureUsageModel, FeatureUsage]):
             amount: Amount to add
             period: Period type
             anchor: The plan's ``started_at``; monthly periods start on its day
+            paid_through: The plan's ``paid_through``; no month opens from it on
             on: The day whose period this is (default: today, UTC)
 
         Returns:
@@ -190,7 +214,7 @@ class UsageRepository(BaseRepository[FeatureUsageModel, FeatureUsage]):
         if amount <= 0:
             raise ValidationError(message=f"amount must be a positive integer, got {amount}")
 
-        start, end = self._get_period_range(period, anchor, on)
+        start, end = self._get_period_range(period, anchor, on, paid_through=paid_through)
 
         # Upsert usage record
         stmt = insert(FeatureUsageModel).values(
@@ -221,6 +245,7 @@ class UsageRepository(BaseRepository[FeatureUsageModel, FeatureUsage]):
         period: PeriodType | None,
         *,
         anchor: date,
+        paid_through: date,
         on: date | None = None,
     ) -> int:
         """
@@ -238,6 +263,7 @@ class UsageRepository(BaseRepository[FeatureUsageModel, FeatureUsage]):
             limit: Usage limit (-1 for unlimited)
             period: Period type
             anchor: The plan's ``started_at``; monthly periods start on its day
+            paid_through: The plan's ``paid_through``; no month opens from it on
             on: The day whose period this is (default: today, UTC)
 
         Returns:
@@ -253,15 +279,21 @@ class UsageRepository(BaseRepository[FeatureUsageModel, FeatureUsage]):
         # amount=0 is a no-op: return current usage without touching the counter.
         if amount == 0:
             return await self.get_current_usage(
-                user_plan_id, feature_id, period, anchor=anchor, on=on
+                user_plan_id, feature_id, period, anchor=anchor, paid_through=paid_through, on=on
             )
 
-        start, end = self._get_period_range(period, anchor, on)
+        start, end = self._get_period_range(period, anchor, on, paid_through=paid_through)
 
         # For unlimited, just record usage without checking
         if limit == -1:
             return await self.record_usage(
-                user_plan_id, feature_id, amount, period, anchor=anchor, on=on
+                user_plan_id,
+                feature_id,
+                amount,
+                period,
+                anchor=anchor,
+                paid_through=paid_through,
+                on=on,
             )
 
         # Check if initial amount alone exceeds limit (fast fail).
@@ -269,7 +301,7 @@ class UsageRepository(BaseRepository[FeatureUsageModel, FeatureUsage]):
         # to clients instead of a misleading current_usage=0.
         if amount > limit:
             current = await self.get_current_usage(
-                user_plan_id, feature_id, period, anchor=anchor, on=on
+                user_plan_id, feature_id, period, anchor=anchor, paid_through=paid_through, on=on
             )
             raise QuotaExceededInRepoError(current_usage=current, limit=limit, requested=amount)
 
@@ -308,7 +340,7 @@ class UsageRepository(BaseRepository[FeatureUsageModel, FeatureUsage]):
         # didn't match (limit would be exceeded)
         # Get current usage for the error message
         current = await self.get_current_usage(
-            user_plan_id, feature_id, period, anchor=anchor, on=on
+            user_plan_id, feature_id, period, anchor=anchor, paid_through=paid_through, on=on
         )
         raise QuotaExceededInRepoError(current_usage=current, limit=limit, requested=amount)
 
@@ -363,24 +395,27 @@ class UsageRepository(BaseRepository[FeatureUsageModel, FeatureUsage]):
     async def get_all_usage(
         self,
         user_plan_id: UUID,
+        *,
+        anchor: date,
+        paid_through: date,
     ) -> list[FeatureUsage]:
         """
         Get all current usage for a user plan.
 
         Args:
             user_plan_id: User plan UUID
+            anchor: The plan's ``started_at``
+            paid_through: The plan's ``paid_through``
 
         Returns:
             List of current usage records
         """
-        today = datetime.now(UTC).date()
         stmt = (
             select(FeatureUsageModel)
             .options(selectinload(FeatureUsageModel.feature))
             .where(
                 FeatureUsageModel.user_plan_id == user_plan_id,
-                FeatureUsageModel.start_period <= today,
-                FeatureUsageModel.end_period >= today,
+                _current_counters(anchor, paid_through),
             )
         )
         result = await self._session.execute(stmt)
@@ -392,6 +427,9 @@ class UsageRepository(BaseRepository[FeatureUsageModel, FeatureUsage]):
         self,
         user_plan_id: UUID,
         feature_id: UUID,
+        *,
+        anchor: date,
+        paid_through: date,
     ) -> None:
         """
         Reset usage for a feature (manual reset).
@@ -399,15 +437,15 @@ class UsageRepository(BaseRepository[FeatureUsageModel, FeatureUsage]):
         Args:
             user_plan_id: User plan UUID
             feature_id: Feature UUID
+            anchor: The plan's ``started_at``
+            paid_through: The plan's ``paid_through``
         """
-        today = datetime.now(UTC).date()
         stmt = (
             update(FeatureUsageModel)
             .where(
                 FeatureUsageModel.user_plan_id == user_plan_id,
                 FeatureUsageModel.feature_id == feature_id,
-                FeatureUsageModel.start_period <= today,
-                FeatureUsageModel.end_period >= today,
+                _current_counters(anchor, paid_through),
             )
             .values(feature_usage=0)
         )
@@ -417,6 +455,9 @@ class UsageRepository(BaseRepository[FeatureUsageModel, FeatureUsage]):
     async def reset_all_usage(
         self,
         user_plan_id: UUID,
+        *,
+        anchor: date,
+        paid_through: date,
     ) -> int:
         """
         Reset all usage for a user plan in a single query.
@@ -425,17 +466,17 @@ class UsageRepository(BaseRepository[FeatureUsageModel, FeatureUsage]):
 
         Args:
             user_plan_id: User plan UUID
+            anchor: The plan's ``started_at``
+            paid_through: The plan's ``paid_through``
 
         Returns:
             Number of usage records reset
         """
-        today = datetime.now(UTC).date()
         stmt = (
             update(FeatureUsageModel)
             .where(
                 FeatureUsageModel.user_plan_id == user_plan_id,
-                FeatureUsageModel.start_period <= today,
-                FeatureUsageModel.end_period >= today,
+                _current_counters(anchor, paid_through),
             )
             .values(feature_usage=0)
         )
@@ -444,10 +485,15 @@ class UsageRepository(BaseRepository[FeatureUsageModel, FeatureUsage]):
         return affected_rows(result)
 
     def _get_period_range(
-        self, period: PeriodType | None, anchor: date, on: date | None = None
+        self,
+        period: PeriodType | None,
+        anchor: date,
+        on: date | None = None,
+        *,
+        paid_through: date | None = None,
     ) -> tuple[date, date]:
-        """Get start and end dates of the period that contains ``on``."""
-        return period_range(period, on=on, anchor=anchor)
+        """Get start and end dates of the period that ``on`` is counted in."""
+        return period_range(period, on=on, anchor=anchor, paid_through=paid_through)
 
     def _to_entity(
         self,

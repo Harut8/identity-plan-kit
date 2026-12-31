@@ -48,8 +48,8 @@ class QuotaTestMetrics:
         if self.total_time_ms == 0:
             return 0.0
         return (
-            self.successful_consumptions + self.quota_exceeded_errors
-        ) * 1000 / self.total_time_ms
+            (self.successful_consumptions + self.quota_exceeded_errors) * 1000 / self.total_time_ms
+        )
 
 
 class DirectQuotaTest:
@@ -131,6 +131,8 @@ class DirectQuotaTest:
                         amount=amount_per_request,
                         limit=limit,
                         period=PeriodType.DAILY,
+                        anchor=date.today(),
+                        paid_through=date.max,
                     )
                     return ("success", new_usage)
             except QuotaExceededInRepoError:
@@ -158,7 +160,9 @@ class DirectQuotaTest:
                 self.metrics.other_errors += 1
 
         # Verify correctness
-        expected_success = min(concurrent_requests * amount_per_request, limit) // amount_per_request
+        expected_success = (
+            min(concurrent_requests * amount_per_request, limit) // amount_per_request
+        )
         if self.metrics.successful_consumptions > expected_success:
             self.metrics.race_conditions_detected = (
                 self.metrics.successful_consumptions - expected_success
@@ -197,6 +201,8 @@ class DirectQuotaTest:
                         amount=1,
                         limit=limit,
                         period=PeriodType.DAILY,
+                        anchor=date.today(),
+                        paid_through=date.max,
                     )
                     consumed += 1
             except QuotaExceededInRepoError:

@@ -225,7 +225,7 @@ async def handle_subscription_updated(data: dict[str, Any]) -> None:
     # Check if this is a plan change or just a period extension
     current_plan = await kit.plan_service.get_user_plan_or_none(user_id)
 
-    if current_plan is None:
+    if current_plan is None or current_plan.plan_code == "free":  # your default_plan_code
         # First purchase, or bought again after the plan ended: usage starts fresh
         await kit.plan_service.assign_plan(
             user_id=user_id,
@@ -332,7 +332,10 @@ async def handle_payment_failed(data: dict[str, Any]) -> None:
 
     You might want to:
         - Send notification to user
-        - Set a grace period before cancelling
+        - Set a grace period before cancelling: keep access open without new limits with
+          extend_plan(user_id, paid_end + timedelta(days=3), paid_until=paid_end).
+          Then pass paid_until on every renewal too, and only for a paid period (Stripe
+          moves current_period_end forward while the invoice is still unpaid).
         - Downgrade to limited functionality
 
     Note: Stripe has built-in dunning (retry logic). The subscription

@@ -426,6 +426,7 @@ class TestQuotaAtomicity:
             limit=100,
             period=PeriodType.DAILY,
             anchor=mock_user_plan.started_at,
+            paid_through=mock_user_plan.paid_through,
             on=ANY,
         )
 

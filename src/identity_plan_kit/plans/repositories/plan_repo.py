@@ -10,6 +10,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
+from sqlalchemy.orm.interfaces import LoaderOption
 
 from identity_plan_kit.plans.domain.entities import (
     Feature,
@@ -36,6 +37,19 @@ logger = get_logger(__name__)
 # Default "lifetime" plan duration in years from today
 # Used when no ends_at is provided for plan assignment
 LIFETIME_PLAN_YEARS = 100
+
+
+def _plan_with_details() -> LoaderOption:
+    """A user plan's ``plan`` with everything an entity needs.
+
+    Both relationships below it are ``lazy="noload"``: a query that loads less
+    leaves them empty on the plan object. Built per query, because building it at
+    import time would configure the mappers before all models are registered.
+    """
+    return selectinload(UserPlanModel.plan).options(
+        selectinload(PlanModel.permissions).selectinload(PlanPermissionModel.permission),
+        selectinload(PlanModel.limits).selectinload(PlanLimitModel.feature),
+    )
 
 
 class PlanRepository(BaseRepository[PlanModel, Plan]):
@@ -210,7 +224,6 @@ class PlanRepository(BaseRepository[PlanModel, Plan]):
         today = datetime.now(UTC).date()
         stmt = (
             select(UserPlanModel)
-            .options(selectinload(UserPlanModel.plan))
             .where(
                 UserPlanModel.user_id == user_id,
                 UserPlanModel.started_at <= today,
@@ -222,7 +235,18 @@ class PlanRepository(BaseRepository[PlanModel, Plan]):
 
         # Apply row-level lock if requested (prevents race conditions)
         if for_update:
-            stmt = stmt.with_for_update()
+            # The caller's session may already hold this row: read what is stored now,
+            # not the copy in its identity map. Flush first to keep its own edits.
+            await self._session.flush()
+            # It reloads the plan too, so load all of it: a plan object the caller holds
+            # must not come back without its limits.
+            stmt = (
+                stmt.options(_plan_with_details())
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        else:
+            stmt = stmt.options(selectinload(UserPlanModel.plan))
 
         result = await self._session.execute(stmt)
         model = result.scalar_one_or_none()
@@ -255,14 +279,7 @@ class PlanRepository(BaseRepository[PlanModel, Plan]):
         today = datetime.now(UTC).date()
         stmt = (
             select(UserPlanModel)
-            .options(
-                selectinload(UserPlanModel.plan).options(
-                    selectinload(PlanModel.permissions).selectinload(
-                        PlanPermissionModel.permission
-                    ),
-                    selectinload(PlanModel.limits).selectinload(PlanLimitModel.feature),
-                )
-            )
+            .options(_plan_with_details())
             .where(
                 UserPlanModel.user_id == user_id,
                 UserPlanModel.started_at <= today,
@@ -401,6 +418,7 @@ class PlanRepository(BaseRepository[PlanModel, Plan]):
             started_at=model.started_at,
             ends_at=model.ends_at,
             custom_limits=model.custom_limits or {},
+            paid_until=model.paid_until,
         )
 
     def _limit_to_entity(self, model: PlanLimitModel) -> PlanLimit:
@@ -439,6 +457,7 @@ class PlanRepository(BaseRepository[PlanModel, Plan]):
         ends_at: date | None = None,
         custom_limits: dict[str, Any] | None = None,
         plan_code: str | None = None,
+        paid_until: date | None = None,
     ) -> UserPlan:
         """
         Create a user plan assignment.
@@ -449,6 +468,7 @@ class PlanRepository(BaseRepository[PlanModel, Plan]):
             started_at: Plan start date (defaults to today)
             ends_at: Plan end date (defaults to LIFETIME_PLAN_YEARS from now)
             custom_limits: Optional custom limits override
+            paid_until: End of the paid time (None: same as ends_at)
 
         Returns:
             Created UserPlan entity
@@ -472,6 +492,7 @@ class PlanRepository(BaseRepository[PlanModel, Plan]):
             started_at=started_at or today,
             ends_at=ends_at or default_ends_at,
             custom_limits=custom_limits or {},
+            paid_until=paid_until,
         )
 
         # Use nested transaction (savepoint) to avoid corrupting outer UoW transaction
@@ -537,6 +558,7 @@ class PlanRepository(BaseRepository[PlanModel, Plan]):
                 started_at=model.started_at,
                 ends_at=model.ends_at,
                 custom_limits=model.custom_limits or {},
+                paid_until=model.paid_until,
             )
 
         # Fallback: reload with relationships. ``session.refresh(model,
@@ -580,6 +602,7 @@ class PlanRepository(BaseRepository[PlanModel, Plan]):
         user_plan: UserPlan,
         ends_at: date | None = None,
         custom_limits: dict[str, Any] | None = None,
+        paid_until: date | None = None,
     ) -> UserPlan | None:
         """
         Update a user plan.
@@ -593,6 +616,7 @@ class PlanRepository(BaseRepository[PlanModel, Plan]):
             user_plan: Already-loaded UserPlan entity to update
             ends_at: New end date (None to keep current)
             custom_limits: New custom limits (None to keep current)
+            paid_until: New end of the paid time (None to keep current)
 
         Returns:
             Updated UserPlan entity or None if the row no longer exists
@@ -603,6 +627,8 @@ class PlanRepository(BaseRepository[PlanModel, Plan]):
             values["ends_at"] = ends_at
         if custom_limits is not None:
             values["custom_limits"] = custom_limits
+        if paid_until is not None:
+            values["paid_until"] = paid_until
 
         if not values:
             # Nothing to update, just return current
@@ -637,6 +663,7 @@ class PlanRepository(BaseRepository[PlanModel, Plan]):
         plan_code: str,
         ends_at: date,
         custom_limits: dict[str, Any],
+        paid_until: date | None,
     ) -> UserPlan:
         """
         Point an assignment at another plan, clearing a scheduled cancellation.
@@ -650,6 +677,7 @@ class PlanRepository(BaseRepository[PlanModel, Plan]):
             plan_code: New plan's code, for the returned entity
             ends_at: End date to store
             custom_limits: Custom limits to store
+            paid_until: End of the paid time to store
 
         Returns:
             Updated UserPlan entity
@@ -661,6 +689,7 @@ class PlanRepository(BaseRepository[PlanModel, Plan]):
                 plan_id=plan_id,
                 ends_at=ends_at,
                 custom_limits=custom_limits,
+                paid_until=paid_until,
                 is_cancelled=False,
                 cancelled_at=None,
             )
@@ -674,6 +703,7 @@ class PlanRepository(BaseRepository[PlanModel, Plan]):
             plan_code=plan_code,
             ends_at=ends_at,
             custom_limits=custom_limits,
+            paid_until=paid_until,
         )
 
     async def cancel_user_plan(
@@ -708,12 +738,13 @@ class PlanRepository(BaseRepository[PlanModel, Plan]):
         # can be converted to immediate cancellation when the caller passes
         # immediate=True on an already-scheduled-cancel plan.
         #
-        # We need the model (not just the entity) to inspect is_cancelled
-        # without re-querying — but get_user_active_plan returns the entity.
-        # Use a direct query for the lock and inspect the model fields.
+        # get_user_active_plan returns the entity, which has no is_cancelled: lock the
+        # row with a query of its own. It selects columns, not the model, so a copy the
+        # caller's session holds can't answer with an old flag.
+        await self._session.flush()
         today = datetime.now(UTC).date()
         stmt_select = (
-            select(UserPlanModel)
+            select(UserPlanModel.id, UserPlanModel.is_cancelled)
             .where(
                 UserPlanModel.user_id == user_id,
                 UserPlanModel.started_at <= today,
@@ -724,7 +755,7 @@ class PlanRepository(BaseRepository[PlanModel, Plan]):
             .with_for_update()
         )
         result = await self._session.execute(stmt_select)
-        model = result.scalar_one_or_none()
+        model = result.one_or_none()
         if model is None:
             return False
 
@@ -770,9 +801,10 @@ class PlanRepository(BaseRepository[PlanModel, Plan]):
             True if a cancelled plan was resumed, False if the active plan is
             not cancelled or there is no active plan
         """
+        await self._session.flush()
         today = datetime.now(UTC).date()
         stmt_select = (
-            select(UserPlanModel)
+            select(UserPlanModel.id, UserPlanModel.is_cancelled)
             .where(
                 UserPlanModel.user_id == user_id,
                 UserPlanModel.started_at <= today,
@@ -782,7 +814,7 @@ class PlanRepository(BaseRepository[PlanModel, Plan]):
             .limit(1)
             .with_for_update()
         )
-        model = (await self._session.execute(stmt_select)).scalar_one_or_none()
+        model = (await self._session.execute(stmt_select)).one_or_none()
         if model is None or not model.is_cancelled:
             return False
 

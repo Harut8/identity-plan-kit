@@ -55,6 +55,11 @@ class UserPlanModel(BaseModel):
         Date,
         nullable=False,
     )
+    # The end of the paid time when the plan stays open longer (grace). NULL: ends_at.
+    paid_until: Mapped[date | None] = mapped_column(
+        Date,
+        nullable=True,
+    )
     custom_limits: Mapped[dict[str, Any]] = mapped_column(
         JSONB,
         nullable=False,

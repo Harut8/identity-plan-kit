@@ -16,24 +16,47 @@ data. Lines marked **Action** need something from you.
 - `plan_service.change_plan()` switches the active plan in place, keeping usage and the reset day,
   for upgrades and downgrades. `assign_plan` still starts fresh.
 - `UsageInfo.resets_on` is the date a limit next resets.
+- **Grace periods:** `assign_plan`, `extend_plan` and `change_plan` take `paid_until`, the end of
+  the paid time when `ends_at` is later. Monthly limits (credits included) start over only for paid
+  time: a month opens only if it starts before `paid_until`, or `ends_at` without one. So neither a
+  plan's last day nor a grace day gives a new allowance; the last paid month's counters go on, and
+  `resets_on` is `None` until the next month is paid for (with `ends_at` set to the billing date,
+  that is until you record the renewal). Once a plan has `paid_until`, a new `ends_at` without it is
+  refused. A plan with `paid_until` on or before its start and a later `ends_at` has monthly limits
+  of 0. **Action:** if you add grace days to `ends_at`, start passing `paid_until`. Existing rows
+  have none, so one whose `ends_at` already includes grace can still refill during it until a call
+  passes `paid_until`.
 - **Changed:** `monthly` limits reset on the day of the month the user's plan started, not on the
   1st (a plan started on January 30 resets on February 28, then March 30). This applies to every
   monthly limit; daily and lifetime limits are unchanged. **Action:** after upgrading, a user whose
   plan did not start on the 1st gets a fresh monthly allowance once, because the period dates move.
   Code that computes monthly periods itself, or imports `period_range`, must pass the plan's
-  `started_at` as `anchor`; so must direct callers of `UsageRepository`, where `anchor` is now a
-  required keyword (`release_usage` takes `period_start` and `period_end` instead of `period`).
+  `started_at` as `anchor` and its `paid_through` to `period_range`; so must direct callers of
+  `UsageRepository`, where `anchor` and `paid_through` are now required keywords (also on
+  `reset_usage`, `reset_all_usage` and `get_all_usage`; `release_usage` takes `period_start` and
+  `period_end` instead of `period`).
 - **Fix:** a daily and a monthly period that start on the same day no longer share a counter, so
   changing a limit's period there and back does not start the monthly usage over.
 - **Fix:** a charge that runs across midnight UTC reports the period it charged, so its refund goes
   to the right one.
+- **Fix:** `change_plan` and `update_plan_limits` in your own session read the stored plan, not a
+  copy the session loaded earlier, so they no longer undo a renewal or a limit set meanwhile.
+  `cancel_plan` and `resume_plan` likewise see a cancellation made meanwhile.
 - **Database:** `ipk_011_feature_credit_cost` adds the nullable `features.credit_cost` with a check
   constraint. It locks `features` for the time it takes to check its rows. The downgrade drops the
   column, so configured costs are lost. `ipk_012_usage_period_key` adds `end_period` to the unique
   key of `feature_usage` and drops `ix_feature_usage_period_lookup`, which the key now covers. It
   locks `feature_usage` while the index builds. Its downgrade keeps the longer period's counter
-  where two start on the same day. **Action:** run the migrations before starting the new code, and
-  set credit costs only once every instance runs this version: older ones don't charge credits.
+  where two start on the same day. `ipk_013_user_plan_paid_until` adds the nullable
+  `user_plans.paid_until` (a brief lock; the downgrade drops the dates). `ipk db upgrade` now
+  commits each revision on its own, so one revision's locks are released before the next starts; a
+  failed upgrade keeps the revisions already applied. If you run these migrations from your own
+  Alembic `env.py`, set `transaction_per_migration=True` there. **Action:** run the migrations
+  before starting the new code, and set credit costs only once every instance runs this version:
+  older ones don't charge credits.
+- **Known limit:** in your own transaction, charging a feature without a `credit_cost` and then one
+  with a cost can deadlock with a concurrent `reset_usage` of that user. Charge the one with a cost
+  first. Postgres aborts one side and no counter is corrupted.
 
 ## [1.12.4] - 2026-12-29
 

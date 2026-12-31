@@ -22,6 +22,7 @@ from identity_plan_kit.auth.dependencies import CurrentUser
 from identity_plan_kit.plans import (
     CREDITS_FEATURE_CODE,
     FeatureNotAvailableError,
+    InvalidPlanDatesError,
     QuotaExceededError,
     feature_usage,
 )
@@ -30,6 +31,7 @@ from identity_plan_kit.plans.models.feature_usage import FeatureUsageModel
 from identity_plan_kit.plans.models.plan import PlanModel
 from identity_plan_kit.plans.models.plan_limit import PlanLimitModel
 from identity_plan_kit.plans.models.user_plan import UserPlanModel
+from identity_plan_kit.plans.repositories.usage_repo import UsageRepository
 from identity_plan_kit.shared.exceptions import ValidationError
 
 # Imported fixtures: every test gets its own migrated database and a started kit.
@@ -220,6 +222,45 @@ class TestCharging:
         assert usage.credits is not None
         assert (usage.used, usage.credits.used) == (1, EXPORT_COST)
 
+    async def test_a_daily_cap_on_top_of_a_monthly_pool(
+        self, kit: IdentityPlanKit, shop: World, clock: Clock
+    ) -> None:
+        """README's video: 16 credits and at most 3 a day, out of 100 credits a month."""
+        video = FeatureModel(code="video", name="Video", credit_cost=16)
+        await shop.add(video)
+        await shop.add(
+            PlanLimitModel(
+                plan_id=shop.plans["pro"], feature_id=video.id, feature_limit=3, period="daily"
+            )
+        )
+        service = kit.plan_service
+        clock.set("2030-03-10T12:00:00")
+        user_id = await shop.user("pro")
+
+        for _ in range(3):
+            usage = await service.check_and_consume_quota(user_id, "video")
+        assert usage.credits is not None
+        assert (usage.used, usage.remaining, usage.resets_on) == (3, 0, date(2030, 3, 11))
+        assert (usage.credits.used, usage.credits.resets_on) == (48, date(2030, 4, 10))
+        with pytest.raises(QuotaExceededError) as capped:
+            await service.check_and_consume_quota(user_id, "video")
+        assert capped.value.feature_code == "video"
+        assert await used(shop, user_id, CREDITS) == 48
+
+        clock.set("2030-03-11T00:00:00")  # the cap resets, the pool does not
+        for _ in range(3):
+            usage = await service.check_and_consume_quota(user_id, "video")
+        assert usage.credits is not None
+        assert (usage.used, usage.credits.used) == (3, 96)
+
+        clock.set("2030-03-12T00:00:00")
+        with pytest.raises(QuotaExceededError) as broke:
+            await service.check_and_consume_quota(user_id, "video")
+        assert broke.value.feature_code == CREDITS
+        info = await service.get_usage_info(user_id, "video")
+        assert info.credits is not None
+        assert (info.used, info.credits.used) == (0, 96)
+
 
 class TestLimits:
     async def test_a_custom_limit_on_credits(self, kit: IdentityPlanKit, shop: World) -> None:
@@ -360,6 +401,279 @@ class TestMidnight:
         current = await kit.plan_service.get_usage_info(user_id, "export")
         assert current.credits is not None
         assert (current.used, current.credits.used) == (1, EXPORT_COST)
+
+
+class TestLastDay:
+    """A plan from Feb 9 to Mar 9: Mar 9 opens no new month unless the plan is renewed."""
+
+    @staticmethod
+    async def subscribe(shop: World, clock: Clock) -> UUID:
+        """Spend 96 of the 100 credits, then go to the plan's last day."""
+        clock.set("2030-02-09T12:00:00")
+        user_id = await shop.user("pro", ends_at=date(2030, 3, 9))
+        await shop.kit.plan_service.check_and_consume_quota(user_id, "render", amount=6)
+        clock.set("2030-03-09T12:00:00")
+        return user_id
+
+    @pytest.mark.parametrize("cancelled", [False, True])
+    async def test_the_last_day_gives_no_new_allowance(
+        self, kit: IdentityPlanKit, shop: World, clock: Clock, cancelled: bool
+    ) -> None:
+        user_id = await self.subscribe(shop, clock)
+        service = kit.plan_service
+        if cancelled:
+            await service.cancel_plan(user_id)
+
+        with pytest.raises(QuotaExceededError) as error:
+            await service.check_and_consume_quota(user_id, "export")
+        assert (error.value.feature_code, error.value.used) == (CREDITS, 96)
+
+        info = await service.get_usage_info(user_id, "render")
+        assert info.credits is not None
+        assert (info.used, info.credits.used) == (6, 96)
+        assert (info.period_start, info.period_end) == (date(2030, 2, 9), date(2030, 3, 8))
+        assert info.resets_on is info.credits.resets_on is None
+
+        await service.check_and_consume_quota(user_id, CREDITS, amount=4)  # what was left
+        assert await counters(shop, user_id) == [(CREDITS, 100), ("render", 6)]
+
+    async def test_no_reset_is_announced_before_it_either(
+        self, kit: IdentityPlanKit, shop: World, clock: Clock
+    ) -> None:
+        clock.set("2030-02-09T12:00:00")
+        ending = await shop.user("pro", ends_at=date(2030, 3, 9))
+        going_on = await shop.user("pro", ends_at=date(2030, 3, 10))
+        service = kit.plan_service
+
+        last = await service.charge_quota(ending, "export", idempotency_key="k")
+        replay = await service.charge_quota(ending, "export", idempotency_key="k")
+        assert last[0].resets_on is replay[0].resets_on is None
+        usage = await service.check_and_consume_quota(going_on, "export")
+        assert usage.resets_on == date(2030, 3, 9)
+
+    async def test_a_renewal_on_the_last_day_opens_the_new_period(
+        self, kit: IdentityPlanKit, shop: World, clock: Clock
+    ) -> None:
+        user_id = await self.subscribe(shop, clock)
+        service = kit.plan_service
+        before, _ = await service.charge_quota(user_id, CREDITS, amount=4)
+
+        await service.extend_plan(user_id, date(2030, 5, 9))
+        usage = await service.check_and_consume_quota(user_id, "render")
+
+        assert usage.credits is not None
+        assert (usage.used, usage.credits.used) == (1, RENDER_COST)
+        assert (usage.period_start, usage.resets_on) == (date(2030, 3, 9), date(2030, 4, 9))
+        # A refund of the charge made before the renewal stays in the period it was taken from.
+        released = await service.release_quota(user_id, CREDITS, amount=4, charge=before)
+        assert released.used == 96
+        current = await service.get_usage_info(user_id, CREDITS)
+        assert current.used == RENDER_COST
+
+    @pytest.mark.parametrize("with_charge", [True, False])
+    async def test_a_refund_on_the_last_day_returns_to_the_running_period(
+        self, kit: IdentityPlanKit, shop: World, clock: Clock, with_charge: bool
+    ) -> None:
+        user_id = await self.subscribe(shop, clock)
+        service = kit.plan_service
+        await service.update_plan_limits(user_id, {CREDITS: 200})
+        charge, _ = await service.charge_quota(user_id, "export")
+
+        released = await service.release_quota(
+            user_id, "export", charge=charge if with_charge else None
+        )
+
+        assert released.credits is not None
+        assert (released.used, released.credits.used) == (0, 96)
+        assert released.resets_on is None
+
+    @pytest.mark.parametrize("feature_code", [None, "render"])
+    async def test_a_reset_on_the_last_day_clears_the_running_period(
+        self, kit: IdentityPlanKit, shop: World, clock: Clock, feature_code: str | None
+    ) -> None:
+        user_id = await self.subscribe(shop, clock)
+
+        await kit.plan_service.reset_usage(user_id, feature_code)
+
+        pool = 0 if feature_code is None else 96
+        assert await counters(shop, user_id) == [(CREDITS, pool), ("render", 0)]
+        async with kit.session_factory() as session:
+            plan = (await shop.user_plans(user_id))[0]
+            current = await UsageRepository(session).get_all_usage(
+                plan.id, anchor=plan.started_at, paid_through=plan.ends_at
+            )
+        assert sorted(row.feature_code for row in current) == [CREDITS, "render"]
+
+
+class TestGracePeriod:
+    """Paid Feb 9 to Mar 9, access until Mar 12: only paid time refills the limits."""
+
+    PAID = date(2030, 3, 9)
+    ACCESS = date(2030, 3, 12)
+    NEXT_PAID = date(2030, 4, 9)
+    NEXT_ACCESS = date(2030, 4, 12)
+
+    async def subscribe(self, shop: World, clock: Clock, today: str = "2030-03-10") -> UUID:
+        """Spend 96 of the 100 credits in the paid month, then move to ``today``."""
+        clock.set("2030-02-09T12:00:00")
+        user_id = await shop.user()
+        service = shop.kit.plan_service
+        await service.assign_plan(user_id, "pro", ends_at=self.ACCESS, paid_until=self.PAID)
+        await service.check_and_consume_quota(user_id, "render", amount=6)
+        clock.set(f"{today}T12:00:00")
+        return user_id
+
+    async def assert_not_refilled(self, kit: IdentityPlanKit, shop: World, user_id: UUID) -> None:
+        with pytest.raises(QuotaExceededError) as error:
+            await kit.plan_service.check_and_consume_quota(user_id, "export")
+        assert (error.value.feature_code, error.value.used) == (CREDITS, 96)
+        info = await kit.plan_service.get_usage_info(user_id, "render")
+        assert info.credits is not None
+        assert (info.used, info.credits.used) == (6, 96)
+        assert (info.period_start, info.period_end) == (date(2030, 2, 9), date(2030, 3, 8))
+        assert info.resets_on is info.credits.resets_on is None
+        assert await counters(shop, user_id) == [(CREDITS, 96), ("render", 6)]
+
+    @pytest.mark.parametrize("today", ["2030-03-09", "2030-03-10", "2030-03-12"])
+    @pytest.mark.parametrize("cancelled", [False, True], ids=["past_due", "cancelled"])
+    async def test_grace_days_give_no_new_allowance(
+        self, kit: IdentityPlanKit, shop: World, clock: Clock, today: str, cancelled: bool
+    ) -> None:
+        user_id = await self.subscribe(shop, clock, today)
+        if cancelled:
+            await kit.plan_service.cancel_plan(user_id)
+
+        await self.assert_not_refilled(kit, shop, user_id)
+
+    async def test_a_renewal_during_grace_fills_once(
+        self, kit: IdentityPlanKit, shop: World, clock: Clock
+    ) -> None:
+        user_id = await self.subscribe(shop, clock)
+        service = kit.plan_service
+
+        async def renew() -> None:
+            await service.extend_plan(user_id, self.NEXT_ACCESS, paid_until=self.NEXT_PAID)
+
+        await renew()
+        first = await service.check_and_consume_quota(user_id, "render")
+        assert first.credits is not None
+        assert (first.period_start, first.resets_on) == (date(2030, 3, 9), None)
+        assert first.credits.used == RENDER_COST
+
+        await renew()  # the provider sends it again
+        again = await service.check_and_consume_quota(user_id, "render")
+        assert again.credits is not None
+        assert (again.used, again.credits.used) == (2, 2 * RENDER_COST)
+
+        # A late copy of the previous invoice, then the newest one once more.
+        await service.extend_plan(user_id, self.ACCESS, paid_until=self.PAID)
+        assert (await service.get_usage_info(user_id, CREDITS)).used == 96
+        await renew()
+        assert (await service.get_usage_info(user_id, CREDITS)).used == 2 * RENDER_COST
+
+    async def test_extending_only_access_gives_nothing(
+        self, kit: IdentityPlanKit, shop: World, clock: Clock
+    ) -> None:
+        user_id = await self.subscribe(shop, clock)
+        service = kit.plan_service
+        longer = date(2030, 3, 20)
+
+        with pytest.raises(InvalidPlanDatesError, match="paid_until"):
+            await service.extend_plan(user_id, longer)  # would have to guess what was paid
+        assert (await service.get_user_plan(user_id)).ends_at == self.ACCESS
+
+        await service.extend_plan(user_id, longer, paid_until=self.PAID)
+        await service.extend_plan(user_id, longer)  # same date: nothing to say
+        assert (await service.get_user_plan(user_id)).paid_until == self.PAID
+        clock.set("2030-03-20T12:00:00")
+        await self.assert_not_refilled(kit, shop, user_id)
+
+    async def test_paid_until_cannot_outlast_the_plan(
+        self, kit: IdentityPlanKit, shop: World, clock: Clock
+    ) -> None:
+        user_id = await self.subscribe(shop, clock)
+        service = kit.plan_service
+        too_late = self.ACCESS + timedelta(days=1)
+        with pytest.raises(InvalidPlanDatesError):
+            await service.extend_plan(user_id, self.ACCESS, paid_until=too_late)
+        with pytest.raises(InvalidPlanDatesError):
+            await service.change_plan(user_id, "max", paid_until=too_late)
+        with pytest.raises(InvalidPlanDatesError):
+            await service.assign_plan(user_id, "pro", ends_at=self.PAID, paid_until=self.ACCESS)
+
+    @pytest.mark.parametrize("paid_days_ago", [1, 0])
+    async def test_a_plan_with_nothing_paid_gives_access_but_no_monthly_allowance(
+        self, kit: IdentityPlanKit, shop: World, clock: Clock, paid_days_ago: int
+    ) -> None:
+        clock.set("2030-03-10T12:00:00")
+        user_id = await shop.user()
+        service = kit.plan_service
+        ends_at = clock.today + timedelta(days=2)
+        paid_until = clock.today - timedelta(days=paid_days_ago)
+        await service.assign_plan(user_id, "pro", ends_at=ends_at, paid_until=paid_until)
+
+        # The webhook again, and the other methods with the same dates: all accept them.
+        await service.extend_plan(user_id, ends_at, paid_until=paid_until)
+        await service.change_plan(user_id, "pro", ends_at=ends_at, paid_until=paid_until)
+
+        assert await service.check_feature_access(user_id, "render") is True
+        for code in ("export", CREDITS, "api_calls"):
+            with pytest.raises(QuotaExceededError):
+                await service.check_and_consume_quota(user_id, code)
+        info = await service.get_usage_info(user_id, CREDITS)
+        assert (info.limit, info.remaining, info.resets_on) == (0, 0, None)
+        assert await counters(shop, user_id) == []
+
+        await service.extend_plan(user_id, date(2030, 4, 12), paid_until=date(2030, 4, 10))
+        usage = await service.check_and_consume_quota(user_id, "export")
+        assert usage.credits is not None
+        assert (usage.credits.limit, usage.credits.used) == (POOL, EXPORT_COST)
+
+    async def test_a_one_day_plan_paid_to_its_end_has_its_allowance(
+        self, kit: IdentityPlanKit, shop: World, clock: Clock
+    ) -> None:
+        clock.set("2030-03-10T12:00:00")
+        user_id = await shop.user()
+        await kit.plan_service.assign_plan(
+            user_id, "pro", ends_at=clock.today, paid_until=clock.today
+        )
+        assert (await kit.plan_service.get_usage_info(user_id, CREDITS)).remaining == POOL
+
+    async def test_a_plan_change_keeps_the_paid_date(
+        self, kit: IdentityPlanKit, shop: World, clock: Clock
+    ) -> None:
+        user_id = await self.subscribe(shop, clock)
+        service = kit.plan_service
+
+        changed = await service.change_plan(user_id, "max")
+        assert changed.paid_until == self.PAID
+        usage = await service.get_usage_info(user_id, CREDITS)
+        assert (usage.used, usage.remaining, usage.resets_on) == (96, 500 - 96, None)
+
+        with pytest.raises(InvalidPlanDatesError, match="paid_until"):
+            await service.change_plan(user_id, "max", ends_at=self.NEXT_ACCESS)
+        await service.change_plan(
+            user_id, "max", ends_at=self.NEXT_ACCESS, paid_until=self.NEXT_PAID
+        )
+        usage = await service.get_usage_info(user_id, CREDITS)
+        assert (usage.used, usage.remaining) == (0, 500)
+
+    @pytest.mark.parametrize("with_charge", [True, False])
+    async def test_a_refund_in_grace_returns_to_the_paid_month(
+        self, kit: IdentityPlanKit, shop: World, clock: Clock, with_charge: bool
+    ) -> None:
+        user_id = await self.subscribe(shop, clock)
+        service = kit.plan_service
+        await service.update_plan_limits(user_id, {CREDITS: 200})
+        charge, _ = await service.charge_quota(user_id, "export")
+
+        released = await service.release_quota(
+            user_id, "export", charge=charge if with_charge else None
+        )
+
+        assert released.credits is not None
+        assert (released.used, released.credits.used, released.resets_on) == (0, 96, None)
+        assert await counters(shop, user_id) == [(CREDITS, 96), ("export", 0), ("render", 6)]
 
 
 async def counters(shop: World, user_id: UUID) -> list[tuple[str, int]]:
@@ -608,6 +922,18 @@ def _headers(response: Any, prefix: str) -> dict[str, str]:
 
 
 class TestHttp:
+    async def test_plans_and_features_list_the_credit_cost(
+        self, kit: IdentityPlanKit, shop: World
+    ) -> None:
+        async with browser(_app(kit)) as client:
+            plans = (await client.get("/plans")).json()["data"]["plans"]
+            features = (await client.get("/plans/features")).json()["data"]["features"]
+
+        expected = {"export": EXPORT_COST, "render": RENDER_COST, CREDITS: None, "api_calls": None}
+        assert {f["code"]: f["creditCost"] for f in features} == expected
+        pro = next(plan for plan in plans if plan["code"] == "pro")
+        assert {limit["featureCode"]: limit["creditCost"] for limit in pro["limits"]} == expected
+
     async def test_headers_refund_and_the_429_body(
         self, kit: IdentityPlanKit, shop: World
     ) -> None:

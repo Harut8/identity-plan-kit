@@ -136,6 +136,7 @@ class TestConcurrentQuotaEnforcement:
                             limit=100,
                             period=PeriodType.DAILY,
                             anchor=date.today(),
+                            paid_through=date.max,
                         )
                         return (True, new_usage)
                     except QuotaExceededInRepoError:
@@ -212,6 +213,7 @@ class TestConcurrentQuotaEnforcement:
                         limit=100,
                         period=PeriodType.DAILY,
                         anchor=date.today(),
+                        paid_through=date.max,
                     )
 
                 assert exc_info.value.current_usage == 0
@@ -249,6 +251,7 @@ class TestConcurrentQuotaEnforcement:
                     limit=-1,  # Unlimited
                     period=PeriodType.DAILY,
                     anchor=date.today(),
+                    paid_through=date.max,
                 )
 
                 assert new_usage == 1000000
@@ -287,6 +290,7 @@ class TestQuotaEdgeCases:
                     limit=100,
                     period=PeriodType.DAILY,
                     anchor=date.today(),
+                    paid_through=date.max,
                 )
 
                 assert new_usage == 100
@@ -300,6 +304,7 @@ class TestQuotaEdgeCases:
                         limit=100,
                         period=PeriodType.DAILY,
                         anchor=date.today(),
+                        paid_through=date.max,
                     )
 
     async def test_incremental_consumption_to_limit(
@@ -334,6 +339,7 @@ class TestQuotaEdgeCases:
                         limit=100,
                         period=PeriodType.DAILY,
                         anchor=date.today(),
+                        paid_through=date.max,
                     )
                     assert new_usage == (i + 1) * 20
 
@@ -346,6 +352,7 @@ class TestQuotaEdgeCases:
                         limit=100,
                         period=PeriodType.DAILY,
                         anchor=date.today(),
+                        paid_through=date.max,
                     )
 
                 assert exc_info.value.current_usage == 100
